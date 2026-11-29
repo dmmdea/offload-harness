@@ -1528,6 +1528,23 @@ placement is unknown, which is on the list). A whole-node lease, a lease with no
 once-per-lease election. Holding one lease across a batch (`--detach --for`) is still what keeps a text seat from loading between
 two SEPARATE leases: with no lease held there is nothing to fence.
 
+**During a render (2026-11-29).** A third door is open by timing: a request that was already inside llama-swap when the lease came
+up is past the fence, and llama-swap starts its model the moment the model it waited behind is gone, which is the lease's own
+unload. On a workstation a 2.3 GiB speech model loaded that way on a compute card 41 s after the lease's clear, under the render.
+A 5 s clip had the room; a 20 s 1080p clip does not (its cards peak at 14.4 and 15.3 of 15.9 GiB). So under the same condition as
+the between-renders check (a media-class card lease with a non-empty list), every job reads its list against `/running` once more just
+before it submits and then every 15 s while it runs (`withGpuSlot`, `watchTick`). A card that is still clear costs two reads. A
+listed model found resident is unloaded after at most one period of grace for a request in flight on it; that request is cut, as
+the lease's first unload cuts one, and the runner says `GPU-LEASE-RECLEAR: <model> was loaded on this lease's card(s) while the
+render was running and was unloaded` on stderr. Each check first proves the lease is still this process's, never overlaps the one
+before it, and the watch stops on every exit path of the job. `GPU_LEASE_RECLEAR_SEC` sets the period and `0` turns the watch
+off, for a holder whose own children load a listed model on the leased cards on purpose while a render runs. Measured, one clip
+with a client outside the harness asking for the speech model mid-render: both of its loads were cut while still starting (after
+6.7 and 14.9 s, the caller got http 500, `matrix: model unloaded`) and the clip is bit for bit the reference; without the watch the
+model stayed for the rest of the render and its card peaked at 15.0 of 15.9 GiB against 13.0. Not covered: an engine llama-swap
+does not list (the vLLM seat's launcher closes that one itself, see the operator guide), the seconds between two checks, and a
+render under a text-class lease (`gpu reserve` without `--class media`), where the runner unloads nothing by design.
+
 **A single-card seat's run-cap line is its card's.** The cap (`fleet_max_concurrent_jobs`, the local run line) counted the runs
 registered on the seat by name. For a seat pinned to one card it now counts the runs on that card, whatever seat they run on
 (`gpuactivity.Registry.OnSeatPinned`), in the node's gate and in the delegator's reading of its room

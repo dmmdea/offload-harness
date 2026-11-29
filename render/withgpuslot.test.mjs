@@ -198,6 +198,27 @@ test("a LATER job under a card lease with a list re-clears what came back (betwe
     "a seat that reloaded onto the leased cards must leave before the next render");
 });
 
+// DURING A RENDER (2026-11-29). A request that was inside llama-swap before the lease came up is past the load
+// fence; its model started on a leased card 41 s after the lease's clear, under the render. So a job under a
+// card lease with a list reads the list again just before it submits and then on a period while it runs.
+test("a job under a card lease with a list re-checks its cards while it runs, one check at a time, and stops with the job", async () => {
+  const h = harness();
+  let tick = null, stopped = 0, n = 0, release;
+  const slow = new Promise((r) => { release = r; });
+  const every = (_ms, f) => { tick = f; return () => { stopped++; }; };
+  const freeLlamaSwap = async () => { n++; h.calls.push("freeLlamaSwap"); if (n === 3) { await slow; return ["whisper-stt"]; } };
+  await withGpuSlot({ ...h.opts, ...h.deps, freeLlamaSwap, reclear: () => true, every, reclearEveryMs: 15000 }, async () => {
+    h.calls.push("fn");
+    assert.equal(n, 2, "the lease's clear, then one more read just before the job submits");
+    tick(); tick(); // two periods pass while the first check is still waiting on its unload
+    assert.equal(n, 3, "a check never overlaps the one before it");
+    release();
+  });
+  assert.equal(stopped, 1, "the watch ends with the job");
+  tick();
+  assert.equal(n, 3, "and a late tick after the job checks nothing");
+});
+
 test("a LATER job under a whole-node lease (or one with no list) does not re-clear", async () => {
   const h = harness();
   await withGpuSlot({ ...h.opts, ...h.deps, claimUnload: () => false, reclear: () => false },
