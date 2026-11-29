@@ -7,6 +7,97 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.240.0] - 2026-11-28 - LTX-2.5 runs on up to four cards, the two-card image recipes release the text encoder before the DiT, and a lease no longer cuts calls in progress
+
+### Added - LTX-2.5 runs on up to four cards, so a 20 s 1080p clip fits a box of three 16 GB cards, and a box with more than two non-display cards is no longer refused by card-only placement
+
+- **What was missing.** The card-only placement took exactly two non-display cards. A box with three or four of them was refused outright,
+  and two 16 GB cards cannot hold a 1920x1088x481 LTX-2.5 clip at all: the sampler and the latent upscaler take the whole compute card, so the
+  20 GiB DiT would have to sit on one storage card with 14.9 GiB usable (22.7 GiB needed with both VAEs and the context).
+- **The typed doors.** Card-only placement no longer refuses a box with more than two non-display cards. A two-card recipe (Wan 2.2
+  video, WAN-Animate-2, the image, edit and music recipes) takes the two preferred cards and runs as before; LTX-2.5 takes up to four. The new config key
+  `gpu_multicard_order` orders the preference. Under a parent lease LTX-2.5 runs on all the cards the lease holds, two to four non-display cards; a two-card recipe still needs exactly two. The host-RAM sizing has an
+  LTX-2.5 rule for three or four cards: on Windows it declares 24 GiB touched and 46 GiB of commit, the figures measured on 2026-11-28 (below). The typed door never
+  uses a display card.
+- **The runner** (`render/comfy-video.mjs --model ltx25 --wan-placement multicard`). More cards add storage for the weights, never compute: one card computes
+  (cuda:0, chosen by size, then board power, then the wider PCIe link) and the others hold the DiT's donor blocks, widest link first, with both VAEs on the last. With no
+  `--wan-resident-gb` the default 9 GiB share is lowered to what the clip leaves the compute card, down to 0 at 1920x1088x481 (`LTX-RESIDENT-NOTE`), sized from the two measured
+  clips. A clip the compute card cannot compute is refused before ComfyUI starts, a clip above the largest measured one is noted as unmeasured (`LTX-GEOMETRY-NOTE`), and a
+  long clip is decoded one temporal tile at a time with the finished frames kept on a card (`OffloadVAEDecodeTiledOnCards`), because the stock tiled decode would build 15.0 GiB beside the
+  VAE. A display card joins only with the runner's own `--wan-display-gb <GiB>`, as the last storage card and inside 60 percent of it. Detail: `docs/systems/media-generation.md`,
+  "LTX-2.5 on three or four cards".
+- **Measured** on 2026-11-28 on one Windows workstation with three RTX 5060 Ti 16 GB cards (two on 8 PCIe lanes, one on 4 lanes in an external dock), image to video at 24 fps, the int8 DiT,
+  ComfyUI `--gpu-only`, no weights streamed from host RAM. 1280x704x121: 130.0 s of ComfyUI time warm (180.5 s cold), peaks 11.06 GiB on the compute card and 11.09 and 6.50 GiB on the storage
+  cards; with a 12 GiB share 123.2 s and 14.34, 8.06 and 6.50 GiB. 1920x1088x481 (20 s) with no share on the compute card: 1,414.5 s, peaks 15.31, 14.28 and 7.97 GiB, the decoded frames 11.23 GiB on the
+  compute card. ComfyUI's working set peaked at 22.8 GiB for about 25 s while the text encoder was built, and system commit rose by 45.5 GiB at the long clip; shared GPU memory stayed flat, so nothing
+  spilled. Three cards buy capability (the long clip), not speed: one card computes, and about 44 percent of the 130 s is weight placement. A game was running on the display card during timing, so the times are an
+  upper bound for this hardware. Not measured: four cards, a display card as storage, any size between or above the two clips, a Linux host.
+
+### Fixed - a GPU lease no longer cuts the calls in progress on the models it unloads, a call whose model was taken away is sent again, and "no speech" is only read from an answer
+
+- **What happened.** `gpu reserve --drain --unload-seat` waited for the agent seat only and then unloaded every other resident
+  model at once. On 2026-11-25 a grant ended four transcriptions one second later (`whisper-server 500: matrix: model unloaded`),
+  and they were filed as failed although the same request would have loaded the model back. Nothing could have seen them either:
+  whisper-server publishes no in-flight count, and the call was recorded nowhere outside its own process.
+- **What changed.** A transcription and a forecast are marked in the run registry while they are on their engine
+  (`gpu status` shows them). A lease names the models it is clearing, so new calls to them queue at the fence, and it unloads a
+  model only when the engine's own count and the registry say nothing is running on it, the agent seat included. The wait is the lease's own
+  queue budget; when it ends, nothing is cut and the reservation fails (the detached form keeps the lease and says `gpu release` frees it). A render waits the same way for the marked calls (its own window,
+  60 s at least) and answers busy instead of cutting one. The last transcription of a burst no longer unloads a model another
+  process is transcribing on.
+- **And when a model is taken away anyway** (another client's swap, a config reload, an unload by hand), the transcription, forecast,
+  embedding, text and vision calls are sent again: at most twice, inside the call's own timeout, behind the same fence. The evidence is
+  llama-swap's own words, or a 5xx with no body, which is what a call gets that the engine was already working on. A call under a contract
+  keeps the contract's own rules.
+- **Audio that has speech is no longer reported as silent.** A bare 5xx in a transcription that ran alone was read as "empty transcript
+  (no speech detected)", because whisper-server died on audio without speech and that looks the same; on a real run a recording full of
+  speech came back that way after an unload by another process. The verdict is now only ever an answer: 200 with an empty transcript.
+- **Audio without speech no longer fails the call.** whisper-server detects the language a second time just to list its probabilities, which nothing
+  here reads, and dies of it when there is no speech to detect one in: a 500 `basic_string: construction from null is not valid`, or
+  its process ends. The request now asks for no such list (`no_language_probabilities=true`), so such a clip is answered as what it is.
+- **Details.** [ADR 0104](docs/architecture/decisions/0104-a-lease-waits-for-the-calls-it-would-cut-and-a-cut-call-is-sent-again.md),
+  `docs/systems/gpu-lease.md`, `docs/systems/offload-pipeline.md`.
+
+### Fixed - the two-card image and edit recipes for krea2, Qwen-Image 2512 and Qwen-Image-Edit 2511 release the text encoder before the DiT is placed, and a GGUF image call no longer reuses an instance without ComfyUI-GGUF
+
+- **What happened.** On 2026-11-28 a krea2 render at 1024x1024 through the card-only placement on two 16 GiB cards ran out of memory at the
+  sampler (`Allocation on device 0 would exceed allowed memory`). The storage card still held the 8.27 GiB text encoder when 12.88 GiB of
+  the DiT arrived there. A `--gpu-only` launch never moves a loaded model off its card by itself; these three graphs had no release node and
+  ran only when ComfyUI dropped the encoder on its own. The Qwen-Image 2.1, Wan and LTX-2.5 graphs already release it through a node.
+  In the same session a Qwen-Image 2512 GGUF call that followed a krea2 call inside the instance's idle bound failed in 4 s with
+  `KeyError: 'unet_gguf'`: the kept instance had been launched without ComfyUI-GGUF, and the image planner did not mark a GGUF launch,
+  so the lifecycle reused it.
+- **What changed.** Under the multicard placement the krea2, 2512 and 2511 graphs route their conditioning through
+  `OffloadFreeAfterEncode`, so the encoder leaves the storage card before the sampler places the DiT. The single placement's graphs are
+  unchanged. The image planner marks the launch of a recipe that needs ComfyUI-GGUF, as the Wan planner does for a GGUF expert, so a kept
+  instance without that pack is replaced.
+- **Measured.** Through the typed doors on the same two cards (RTX 5060 Ti 16 GB): krea2 1024x1024 in 84.5 s of ComfyUI time (8.27 GiB
+  freed on the storage card), the 2511 fp8mixed edit of one 1024x1024 source in 134.1 s (7.72 GiB freed), and the 2512 Q5_1 GGUF at
+  1328x1328 in 612 s right after a krea2 render (the kept instance was replaced by one that imports ComfyUI-GGUF, 7.72 GiB freed).
+
+### Fixed - a call a fleet node refuses for capacity keeps its place in the fleet's line instead of leaving it
+
+- **What happened.** On 2026-11-25 nine `transcribe` calls on route `auto` ran while a GPU lease held this box's cards. The one
+  fleet node took four and refused four with `503 queue full (4 jobs accepted+running, limit 4): retry later ... (~183 s until
+  a worker frees)`. The four left the fleet's line at the first refusal and ran here, where the lease was, and the ninth ended
+  in `gpu busy: gpu-lease timeout after 1m29.82s`. Nothing asked the node again. The vision, text and forecast lanes had the same
+  shape.
+- **What changed.** The four single-shot lanes now share one placement loop (`internal/lanehold`). A dispatch refused with 503 or
+  429, or a roster whose only misses are temporary (card leased, queue full, cooling), keeps the call's place: the roster is read
+  again every 3 s, a node that refused is left alone for 10 s (stretched once by up to 30 % so a burst of callers does not return
+  together) and is then asked as soon as its fresh health shows room, and a node whose health reads full is no longer uploaded to
+  only to be refused. On route `auto` with this box's card leased the call runs on whichever frees first, a node or this box's
+  card, and keeps a seat waiter so a chained media acquire does not jump it. The bound is the lane's own budget (transcribe:
+  `stt_request_timeout_sec` less the run budget), at most half of a caller's remaining deadline; `agent_placement_wait_sec: -1`
+  restores the single try. The run half now gets its own full budget once a node accepts. A node publishes
+  `progress.phase` `queued` while an stt job waits at its stt gate, and the asker does not charge that time to its run budget.
+  Placements say what happened (`remote: local gpu busy, waited 41s in line`, `local: card freed after 41s in line, ...`); the
+  ledger still files a roster that ended full or cooling as `queue_full`. No config key, no other wire change.
+- **Check.** One run of `Run` on route `auto` with the local card leased and a node that answers the upload 503 with a
+  `Retry-After` and then accepts: the call came back transcribed by the node after two uploads, placed `remote: local gpu busy,
+  waited 1s in line`, with `transcribe: waiting in line: node-c refused it; this box's card is leased` and `transcribe: placed on
+  node-c after 1 s in line` on stderr. Decision: [ADR 0105](docs/architecture/decisions/0105-a-refused-single-shot-call-holds-its-place-in-both-lines.md).
+
 ## [0.239.1] - 2026-11-25 - an idle MCP server that leaves after a deploy really leaves
 
 ### Fixed - an idle MCP server that leaves after a deploy really leaves, and costs its session no call
