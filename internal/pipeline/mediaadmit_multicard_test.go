@@ -187,14 +187,13 @@ func TestAMulticardImageBindingWithOneFreeNonDisplayCardQueuesInsteadOfRunningOn
 	}
 }
 
-func TestAMulticardImageBindingOnABoxWithoutExactlyTwoNonDisplayCardsAnswersWithTheReason(t *testing.T) {
+func TestAMulticardImageBindingOnABoxWithFewerThanTwoNonDisplayCardsAnswersWithTheReason(t *testing.T) {
 	cases := map[string]struct {
 		spec admitSpec
 		fix  func(*admitFixture)
 		want string
 	}{
-		"one non-display card":    {spec: admitSpec{order: admitOrder, mutate: multicardBinding}, fix: func(f *admitFixture) { f.cards[2].Display = true }, want: "has 1"},
-		"three non-display cards": {spec: admitSpec{order: "1,0,2,3", fourCards: true, mutate: multicardBinding}, want: "has 3"},
+		"one non-display card": {spec: admitSpec{order: admitOrder, mutate: multicardBinding}, fix: func(f *admitFixture) { f.cards[2].Display = true }, want: "has 1"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -206,7 +205,7 @@ func TestAMulticardImageBindingOnABoxWithoutExactlyTwoNonDisplayCardsAnswersWith
 			if res.OK || res.Meta.ErrClass != core.ErrClassGPULeaseUnavailable {
 				t.Fatalf("want a refusal that ran nothing, got ok=%v class=%q: %s", res.OK, res.Meta.ErrClass, res.Reason)
 			}
-			for _, want := range []string{"exactly two non-display cards", tc.want, "imagegen_placement", "gpu reserve --devices"} {
+			for _, want := range []string{"at least two non-display cards", tc.want, "imagegen_placement", "gpu reserve --devices"} {
 				if !strings.Contains(res.Reason, want) {
 					t.Errorf("the reason must say %q: %s", want, res.Reason)
 				}
@@ -605,7 +604,7 @@ func TestPlanMediaNamesTheTwoNonDisplayCardsForAMulticardNeed(t *testing.T) {
 	}
 	unsure := append([]gpuprobe.Card(nil), f.cards...)
 	unsure[2].DisplayUnknown = true
-	if _, err := planMedia(imageNeed(f.cfg, ""), unsure, nil); err == nil || !strings.Contains(err.Error(), "exactly two non-display cards") {
+	if _, err := planMedia(imageNeed(f.cfg, ""), unsure, nil); err == nil || !strings.Contains(err.Error(), "at least two non-display cards") {
 		t.Errorf("a card that may be the screen is not a non-display card: %v", err)
 	}
 }

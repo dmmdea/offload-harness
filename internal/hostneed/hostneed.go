@@ -43,6 +43,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -317,6 +318,8 @@ const wanStorageOverheadGiB = 0.8
 
 // ltxResidentDefaultGiB is the share of the LTX-2.5 DiT the card-only placement keeps on the compute card when the call names none:
 // render/wf-ltx25-i2v.mjs LTX25_RESIDENT_GB_DEFAULT. Measured on one run at 1280x704x121: the compute card peaked at 11.54 GiB, the storage card at 12.71.
+// On three cards (2026-11-28, the same clip, a 9 GiB share) the peaks were 11.06 GiB on the compute card and 11.09 and 6.50 GiB on the two storage cards. The runner lowers a share the call does not name to
+// what the clip leaves the compute card, down to 0 at 1920x1088x481, so this default is the figure it starts from and no more.
 const ltxResidentDefaultGiB = 9.0
 
 // The WAN-Animate-2 card-only placement's figures (render/comfy-animate.mjs --placement multicard; render/wan-multicard.mjs ANIMATE_*, which states the arithmetic and which of them are
@@ -339,6 +342,10 @@ const (
 	ltxStorageVAEsGiB = 1.8
 )
 
+// LTXMaxCards is the most cards the card-only LTX-2.5 placement takes: render/wan-multicard.mjs LTX_MAX_CARDS. More than two cards add storage for the DiT's donor blocks, never compute:
+// one card (the largest) computes and the others hold the rest of the DiT, with both VAEs on the last of them. Every other card-only recipe runs on exactly two cards.
+const LTXMaxCards = 4
+
 // CardOnly is the card-only placement a call asked for (--wan-placement multicard on the Wan 2.2 graph, or on the LTX-2.5 one), and what the call says about it.
 type CardOnly struct {
 	// LTX is true for the LTX-2.5 graph: one DiT (not two experts) split over the pair with the compute card first, sized by ltx* above.
@@ -347,6 +354,10 @@ type CardOnly struct {
 	Animate bool
 	// ResidentGiB is --wan-resident-gb: the share of each expert (of the DiT, for LTX) kept on the compute card; 0 is the family's default.
 	ResidentGiB float64
+	// ResidentNamed says the call named that share (--wan-resident-gb, or videogen_wan_resident_gb / wan_resident_gb with a value) and did not leave it to the family's default. It
+	// matters on three or four cards for LTX-2.5 only: the runner lowers an UNNAMED share to what the clip leaves the compute card, so the storage cards are sized on the whole DiT
+	// then, and on the named share when there is one (ltxStorageShare).
+	ResidentNamed bool
 	// SageAttention is true when COMFY_EXTRA_ARGS carries --use-sage-attention (or an argparse prefix of it): the runner then sizes the compute card's
 	// activations at wanActivationsSageGiB. Read from the process environment only (Facts.Env): an `env COMFY_EXTRA_ARGS=...` prefix inside the wrapped
 	// command is not seen here, while the runner sees it.
@@ -367,7 +378,8 @@ func estimate(family string, files []mediacap.ModelFile, f Facts) (Need, bool) {
 // sampler's activations + the CUDA context and the
 // other holds the donor blocks (the rest of the expert + the VAE and the CUDA context). When both fit, the call declares 0 (measured on two
 // equal cards at film size: 15.18 and 10.86 GiB at the peak, 2.3 GiB of host growth over ComfyUI's idle). Anything that is not exactly that (one
-// card, three, no table, a card too small for its stage) is the ordinary estimate, which counts the whole set.
+// card, no table, a card too small for its stage, more than two cards for any graph but LTX-2.5) is the ordinary estimate, which counts the whole set.
+// The LTX-2.5 graph also takes three or four cards (ltxManyCards): the largest computes and the others store.
 func estimateWith(family string, files []mediacap.ModelFile, f Facts, co *CardOnly) (Need, bool) {
 	roots := mediacap.ModelRoots(f.Cfg.ComfyDir)
 	defaults := familySizes[family]
@@ -420,6 +432,15 @@ func estimateWith(family string, files []mediacap.ModelFile, f Facts, co *CardOn
 	set := strings.Join(parts, " + ")
 	sageNote := "" // what a sage call that missed the card-only stages adds to the ordinary detail
 	missNote := "" // what a call that asked for the card-only placement and did not get it adds to the ordinary detail: why, with the figures
+	if co != nil && co.LTX && len(f.CardsGiB) > 2 && len(f.CardsGiB) <= LTXMaxCards {
+		var expert float64
+		for _, s := range slots {
+			if s.role == mediacap.RoleDiffusion && s.gib > expert {
+				expert = s.gib
+			}
+		}
+		return ltxManyCards(src, family, set, total, f, co, expert), true
+	}
 	if co != nil && len(f.CardsGiB) == 2 {
 		var expert float64
 		for _, s := range slots {
@@ -487,7 +508,11 @@ func estimateWith(family string, files []mediacap.ModelFile, f Facts, co *CardOn
 			sageNote = fmt.Sprintf("; --use-sage-attention in COMFY_EXTRA_ARGS sizes the activations at the film's %.1f GiB for any clip, so a smaller clip's partial share is declared the ordinary set here: --ram 0 states the real figure (it is not seen when COMFY_EXTRA_ARGS is set by an `env` prefix inside the wrapped command)", wanActivationsSageGiB)
 		}
 	} else if co != nil {
-		missNote = fmt.Sprintf("; the card-only placement was asked for (--wan-placement multicard, videogen_placement), but it runs on exactly two leased cards and this lease reports %d, so the call declares the set", len(f.CardsGiB))
+		runsOn := "exactly two"
+		if co.LTX {
+			runsOn = "two to four" // LTXMaxCards
+		}
+		missNote = fmt.Sprintf("; the card-only placement was asked for (--wan-placement multicard, videogen_placement), but it runs on %s leased cards and this lease reports %d, so the call declares the set", runsOn, len(f.CardsGiB))
 	}
 	return fitToCard(src, family, set, total, f, missNote+sageNote), true
 }
@@ -549,6 +574,69 @@ func cardOnlyDeclares(zero Need, family, set string, total float64, f Facts, sma
 			Detail: fmt.Sprintf("%s: the card-only placement on 2 leased cards (%.1f + %.1f GiB): %s; on a Windows host the read-only map's pages sit in the working set while the DiT is copied to the card and WDDM commits the card allocations, measured at %.1f GiB touched and %.1f GiB of commit (a Linux host declares 0 for the same call)", family, small, large, peaks, w.HostGiB, w.CommitGiB)}
 	}
 	return fitToCard(zero.Source, family, set, total, f, fmt.Sprintf("; the card-only placement was asked for (--wan-placement multicard, videogen_placement) and the recipe fits the two leased cards (%.1f + %.1f GiB): %s; but its 0 was measured on a Linux host and no run has measured what a Windows host holds for it (the read-only map's pages in the working set, the card allocations in commit), so the call declares the set until a run has (videoWindowsFigures)", small, large, peaks))
+}
+
+// videoWindowsFiguresMany is videoWindowsFigures for a call on three or four leased cards (LTX-2.5 only, LTXMaxCards).
+//
+// ltx25: 2026-11-28, a Windows workstation with three RTX 5060 Ti 16 GiB cards leased (two on 8 PCIe lanes, one on 4 lanes in an external dock), the int8 DiT (20.03 GiB) and the int8
+// text encoder, one 1920x1088x481 clip (20 s at 24 fps) from a fresh instance: ComfyUI's working set peaked at 22.8 GiB for about 25 s while the text encoder was built (it is staged through
+// host RAM and then released: 3.5 GiB during sampling and decode) and system commit rose by 45.5 GiB, because WDDM charges the card allocations to commit. Rounded up to the next GiB. A smaller
+// clip holds less. No run was made on four cards: the weight bytes charged to commit are the same, so the three-card figures stand for four, and a measurement on four cards replaces them.
+var videoWindowsFiguresMany = map[string]WindowsFigures{
+	"ltx25": {HostGiB: 24, CommitGiB: 46, SetGiB: 34.35},
+}
+
+// ltxManyCards is estimateWith's card-only verdict for the LTX-2.5 graph on three or four leased cards (render/wan-multicard.mjs, LTX_MAX_CARDS). More cards add STORAGE for the DiT, never compute:
+// the largest card computes (cuda:0) and the others hold the DiT's donor blocks, with both VAEs on the last of them. Two stages are judged, as the two-card rule judges its two:
+//
+//   - the compute card holds its share of the DiT, the latent upscaler and the CUDA context, against the whole card (as the two-card rule does); the share is co.ResidentGiB, which is the
+//     family's default of 9 GiB when the call names none, so this stage is judged at the figure the runner starts from;
+//   - the storage cards TOGETHER hold the rest of the DiT and both VAEs, each card less the runner's reserve and the context and slack (wanStorageOverheadGiB). The rest of the DiT is
+//     the DiT less the share the call NAMED (co.ResidentNamed), and the whole DiT when it named none: the runner lowers an unnamed share to what the clip leaves the compute card, down to 0 for
+//     the largest clip, so the whole DiT is the worst case the storage cards must be able to take. A share the call names is held as it is, and the runner refuses one the clip cannot use.
+//
+// When both fit, the call declares 0 on a non-Windows host (the weights are mapped read-only, nothing streams from RAM) and the measured Windows figures on a Windows host
+// (videoWindowsFiguresMany). Anything else is the ordinary set, with the figures that missed. The compute card's activations are sized by the runner from the clip and are not counted here.
+func ltxManyCards(src Source, family, set string, total float64, f Facts, co *CardOnly, expert float64) Need {
+	cards := append([]float64(nil), f.CardsGiB...)
+	sort.Sort(sort.Reverse(sort.Float64Slice(cards)))
+	large, storageCards, smallest := cards[0], cards[1:], cards[len(cards)-1]
+	reserve := f.reserve()
+	var listing []string
+	for _, c := range cards {
+		listing = append(listing, fmt.Sprintf("%.1f", c))
+	}
+	cardList := fmt.Sprintf("%d leased cards (%s GiB)", len(cards), strings.Join(listing, " + "))
+	head := "; the card-only placement was asked for (--wan-placement multicard, videogen_placement)"
+	if expert <= 0 {
+		return fitToCard(src, family, set, total, f, head+fmt.Sprintf(", but no DiT file of %s could be sized for it, so the call declares the set", family))
+	}
+	if smallest <= 0 {
+		return fitToCard(src, family, set, total, f, head+", but a card of the lease reports no size, so the call declares the set")
+	}
+	compute := co.ResidentGiB + ltxUpscalerGiB + wanComputeContextGiB
+	share, restWord := 0.0, fmt.Sprintf("the whole %.1f GiB DiT (the runner lowers an unnamed share to what the clip leaves the compute card, so this is the worst case)", expert)
+	if co.ResidentNamed {
+		share, restWord = co.ResidentGiB, fmt.Sprintf("%.1f GiB of the %.1f GiB DiT", expert-co.ResidentGiB, expert)
+	}
+	storage := expert - share + ltxStorageVAEsGiB
+	var room float64
+	for _, c := range storageCards {
+		room += c - reserve - wanStorageOverheadGiB
+	}
+	peaks := fmt.Sprintf("the compute card peaks at %.1f GiB (of %.1f GiB) and the %d storage cards at %.1f GiB (of %.1f GiB usable together)", compute, large, len(storageCards), storage, room)
+	if storage > room || compute > large {
+		return fitToCard(src, family, set, total, f, head+fmt.Sprintf(" and %s does not fit the %s: %s, so the call declares the set", family, cardList, peaks))
+	}
+	if f.goos() == "windows" {
+		if w, ok := videoWindowsFiguresMany[family]; ok && w.covers(total) {
+			return Need{GiB: w.HostGiB, CommitGiB: w.CommitGiB, CommitStated: true, Source: SourceMeasured,
+				Detail: fmt.Sprintf("%s: the card-only placement on %s: %s; on a Windows host the read-only map's pages sit in the working set while the DiT is copied to the cards and WDDM commits the card allocations, measured 2026-11-28 at 1920x1088x481 on three 16 GiB cards at a working set of 22.8 GiB while the text encoder is built and 45.5 GiB of system commit, declared as %.1f GiB touched and %.1f GiB of commit (a smaller clip holds less; a Linux host declares 0 for the same call)", family, cardList, peaks, w.HostGiB, w.CommitGiB)}
+		}
+		return fitToCard(src, family, set, total, f, head+fmt.Sprintf(" and the recipe fits the %s: %s; but its 0 was measured on a Linux host and no run has measured what a Windows host holds for this weight set (the read-only map's pages in the working set, the card allocations in commit), so the call declares the set until a run has (videoWindowsFiguresMany)", cardList, peaks))
+	}
+	return Need{GiB: 0, Source: src, Detail: fmt.Sprintf("%s: the card-only placement (--wan-placement multicard) on %s: the compute card (the largest) holds %.1f GiB of the %.1f GiB DiT + %.1f GiB of latent upscaler + %.1f GiB of CUDA context = %.1f GiB (of the %.1f GiB card; the sampler's activations are sized by the runner from the clip and not counted) and the %d storage cards together hold %s + %.1f GiB of VAEs = %.1f GiB (of %.1f GiB usable, each card less %.1f GiB of reserve and %.1f GiB for the context), so each stage fits, the text encoder is taken off the cards before the DiT lands, and the weights are mapped read-only: no weights stream from RAM (the set is %s)",
+		family, cardList, co.ResidentGiB, expert, ltxUpscalerGiB, wanComputeContextGiB, compute, large, len(storageCards), restWord, ltxStorageVAEsGiB, storage, room, reserve, wanStorageOverheadGiB, set)}
 }
 
 // fitToCard is the one rule every weight-file estimate ends in (estimateWith, ForGraph): a set of files that together fit the
@@ -679,6 +767,7 @@ func forVideo(cfg config.Config, renderFamily string, over VideoOverrides, f Fac
 	if co != nil {
 		c := *co
 		c.LTX = family == "ltx25"
+		c.ResidentNamed = c.ResidentGiB > 0 // 0 is the family's default share: the call named none
 		if c.ResidentGiB <= 0 {
 			c.ResidentGiB = wanResidentDefaultGiB
 			if c.LTX {

@@ -825,7 +825,7 @@ dropped with one `note:` line (every card's order reads `?`, a command naming `-
 card-scoped media leases fall back to whole-node holds), and a llama-swap seat whose only pin is the missing UUID sees no CUDA
 device and loads on the CPU. `gpuprobe.CheckRefs` holds every setting that can name a card by UUID against the card table, and
 `gpu status`, `gpu cards`, `local-offload doctor` and `offload_status` with `section: "brief"` print the one verdict. The settings it
-reads (`Config.CardRefs`): `gpu_comfy_order` (an element that is not an index), `primary_gpu_uuid` (compared whole, as
+reads (`Config.CardRefs`): `gpu_comfy_order` and `gpu_multicard_order` (an element that is not an index; the second is the card-only placement's preference, [media-generation.md](media-generation.md), "Model bindings"), `primary_gpu_uuid` (compared whole, as
 `fleetnode.SelectHeadlineDevice` does), each layer's `display_device`, `devices` and seat `device` where they are written as UUIDs,
 and the `CUDA_VISIBLE_DEVICES` of every llama-swap seat in the serving config (`serving_config_path`, read by `internal/servingcfg`,
 one reference per distinct UUID with the seats that hold it). Plain indices are not judged (`comfy_cuda_device`, the `*_pool_*`

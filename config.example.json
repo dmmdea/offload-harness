@@ -271,6 +271,7 @@
   "gpu_card_scoped_leases": false,
   "gpu_legacy_scope_inference": false,
   "gpu_comfy_order": "",
+  "gpu_multicard_order": "",
   "gpu_host_ram_headroom_gib": 0,
   "gpu_hostram_hold_max_sec": null,
   "gpu_hostram_wsl_cache_drop": false,

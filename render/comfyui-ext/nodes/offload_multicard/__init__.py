@@ -2,7 +2,7 @@
 
 ComfyUI loads this folder through render/comfyui-ext/extra_model_paths.yaml (its `custom_nodes` key),
 which render/wan-multicard.mjs passes with --extra-model-paths-config. It is never copied into the
-shared install. Four parts:
+shared install. Six parts:
 
 1. A READ-ONLY safetensors reader, active only when the harness sets OFFLOAD_RO_LOAD=1 in the
    ComfyUI process. Stock ComfyUI (dynamic VRAM off, which --gpu-only implies) opens a safetensors file
@@ -84,6 +84,19 @@ shared install. Four parts:
    span a card other than its offload device: the model stays where its allocation put it, the new load
    takes the room that is free, and the model leaves the cards when its last reference goes (--cache-none),
    as it always did. A model wholly on its offload card, and a dead one, take ComfyUI's own path.
+
+6. OffloadVAEDecodeTiledOnCards, the tiled decode of a video clip whose frames do not fit beside the VAE.
+   Under --gpu-only ComfyUI's VAEDecodeTiled builds the whole clip's frames, and a one-channel weight map
+   beside them, on the VAE's card (comfy.utils.tiled_scale_multidim: 16 bytes per pixel per frame as
+   float32), which is 15.0 GiB for 481 frames of 1920x1088: more than a 16 GiB card holds beside the VAE,
+   and the same in system RAM without --gpu-only. This node cuts the same temporal tiles the stock node
+   cuts, decodes one at a time with the VAE's own tiled decode (so the spatial tiles and their blend are
+   ComfyUI's), and adds each, under the stock temporal feather, into a frame buffer on the card it is given
+   (`frames_device`: the compute card, which the DiT has left by then). One temporal tile's frames are all
+   that ever sit beside the VAE. The writer after it (ComfyUI's SaveVideo) reads the frames from the card
+   one at a time, so the clip is never whole in system RAM. It refuses a clip whose frames the card cannot
+   hold (OFFLOAD-DECODE-NOFIT) instead of falling back to system RAM. The result differs from the stock
+   node's only in where the clamp to [0, 1] falls (per tile here, after the blend there).
 """
 import gc
 import json
@@ -627,9 +640,98 @@ class OffloadFreeAfterEncode:
         return (positive, negative)
 
 
-NODE_CLASS_MAPPINGS = {"OffloadFreeForDecode": OffloadFreeForDecode, "OffloadCLIPLoaderDisTorch2": OffloadCLIPLoaderDisTorch2, "OffloadFreeAfterEncode": OffloadFreeAfterEncode}
+# ---------------------------------------------------------------------------------------------
+# 6. a tiled video decode whose frames stay on a card
+# ---------------------------------------------------------------------------------------------
+
+class OffloadVAEDecodeTiledOnCards:
+    """VAEDecodeTiled for a video VAE, one temporal tile at a time, the finished frames kept on `frames_device`."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "samples": ("LATENT",), "vae": ("VAE",),
+            "tile_size": ("INT", {"default": 512, "min": 64, "max": 4096, "step": 32}),
+            "overlap": ("INT", {"default": 64, "min": 0, "max": 4096, "step": 32}),
+            "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4}),
+            "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4}),
+            "frames_device": ("STRING", {"default": "cuda:0"}),
+        }}
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "decode"
+    CATEGORY = "offload"
+
+    def decode(self, samples, vae, tile_size, overlap, temporal_size, temporal_overlap, frames_device):
+        import torch
+        latent = samples["samples"]
+        if getattr(latent, "is_nested", False):
+            latent = latent.unbind()[0]
+        ratio_t = vae.temporal_compression_decode()
+        if ratio_t is None or latent.ndim != 5:
+            raise ValueError("OFFLOAD-DECODE-NOTVIDEO: this node decodes a video latent with a video VAE one temporal tile at a time; this VAE or latent is not one, so use VAEDecodeTiled")
+        target = torch.device(frames_device)
+        if target.type != "cuda" or target.index is None or target.index not in _cards():
+            raise ValueError(f"OFFLOAD-DECODE-DEVICE: frames_device must name a visible card (cuda:<n>), got {frames_device!r} with {len(_cards())} card(s) visible; the frames are kept on a card, never in system RAM")
+        # The arithmetic of nodes.VAEDecodeTiled, so the tiles are the ones the stock node cuts.
+        if tile_size < overlap * 4:
+            overlap = tile_size // 4
+        if temporal_size < temporal_overlap * 2:
+            temporal_overlap = temporal_overlap // 2
+        tile_t = max(2, temporal_size // ratio_t)
+        overlap_t = max(1, min(tile_t // 2, temporal_overlap // ratio_t))
+        ratio_xy = vae.spacial_compression_decode()
+        scale_t, index_t = vae.upscale_ratio[0], vae.upscale_index_formula[0]
+        frames_of = (lambda n: round(scale_t(n))) if callable(scale_t) else (lambda n: round(scale_t * n))
+        frame_at = (lambda n: round(index_t(n))) if callable(index_t) else (lambda n: round(index_t * n))
+        batch, total_t = latent.shape[0], latent.shape[2]
+        total = frames_of(total_t)
+        # comfy.utils.tiled_scale_multidim's positions along time, and its feather: a ramp of that many frames at both ends of every tile
+        starts = [0] if total_t <= tile_t else list(range(0, total_t - overlap_t, tile_t - overlap_t))
+        feather = frames_of(overlap_t)
+
+        started = time.time()
+        frames = None
+        weight = torch.zeros(total, device=target, dtype=torch.float32)
+        for start in starts:
+            pos = max(0, min(total_t - overlap_t, start))
+            length = min(tile_t, total_t - pos)
+            # One temporal tile, tiled in space by the VAE's own tiled decode: [batch, frames, height, width, channels] in [0, 1] on the VAE's output card.
+            piece = vae.decode_tiled(latent.narrow(2, pos, length), tile_x=tile_size // ratio_xy, tile_y=tile_size // ratio_xy, overlap=overlap // ratio_xy)
+            at = frame_at(pos)
+            count = min(piece.shape[1], total - at)
+            if frames is None:
+                shape = (batch, total) + tuple(piece.shape[2:])
+                need = 4 * batch * total * piece.shape[2] * piece.shape[3] * piece.shape[4] + 2 * 4 * piece.numel()
+                free, _ = torch.cuda.mem_get_info(target.index)
+                if need > free:
+                    raise RuntimeError(
+                        f"OFFLOAD-DECODE-NOFIT: the decoded clip is {shape[1]} frames of {shape[3]}x{shape[2]}, {need / GIB:.2f} GiB as float32 with one temporal tile beside it, "
+                        f"and {target} has {free / GIB:.2f} GiB free. The frames are kept on a card, never in system RAM, so the run stops here. cards: {json.dumps([_card_line(i) for i in _cards()])}")
+                frames = torch.zeros(shape, device=target, dtype=torch.float32)
+            ramp = torch.ones(count, device=target, dtype=torch.float32)
+            if feather < count:
+                for t in range(feather):
+                    ramp[t] *= (t + 1) / feather
+                    ramp[count - 1 - t] *= (t + 1) / feather
+            moved = piece[:, :count].to(device=target, dtype=torch.float32)
+            del piece
+            moved.mul_(ramp.view(1, -1, 1, 1, 1))
+            frames[:, at:at + count].add_(moved)
+            weight[at:at + count].add_(ramp)
+            del moved
+        if frames is None or bool((weight <= 0).any()):
+            raise RuntimeError(f"OFFLOAD-DECODE-GAP: the temporal tiles ({len(starts)} of {tile_t} latent frames, overlap {overlap_t}) left a frame of the {total} undecoded; the run stops here")
+        frames.div_(weight.view(1, -1, 1, 1, 1))
+        _say(f"decoded {len(starts)} temporal tile(s) of {tile_t} latent frames (overlap {overlap_t}, feather {feather} frames) in {time.time() - started:.1f} s; "
+             f"{total} frames, {frames.nbytes / GIB:.2f} GiB, kept on {target}; cards: {json.dumps([_card_line(i) for i in _cards()])}")
+        return (frames.reshape((-1,) + tuple(frames.shape[2:])),)
+
+
+NODE_CLASS_MAPPINGS = {"OffloadFreeForDecode": OffloadFreeForDecode, "OffloadCLIPLoaderDisTorch2": OffloadCLIPLoaderDisTorch2, "OffloadFreeAfterEncode": OffloadFreeAfterEncode, "OffloadVAEDecodeTiledOnCards": OffloadVAEDecodeTiledOnCards}
 NODE_DISPLAY_NAME_MAPPINGS = {
     "OffloadFreeForDecode": "Free the cards for a plain decode (harness)",
     "OffloadCLIPLoaderDisTorch2": "Load CLIP, built off the cards and split by DisTorch2 (harness)",
     "OffloadFreeAfterEncode": "Take the text encoder off the cards after the prompt is encoded (harness)",
+    "OffloadVAEDecodeTiledOnCards": "Decode a video tile by tile, the frames kept on a card (harness)",
 }

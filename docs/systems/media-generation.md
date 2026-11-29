@@ -524,10 +524,11 @@ Bound per machine through flat config keys, so the same code serves different ha
 |---|---|
 | Image | `imagegen_family`, `imagegen_ckpt`, `imagegen_vae`, `imagegen_steps/cfg/sampler/scheduler`, `imagegen_preset/clip/lora/lora_strength/shift` (qwen-image knobs), `imagegen_pool_vvram_gb/pool_compute/pool_donor` (krea2 pooled loading), `imagegen_refiner_model/refiner_timeout_sec` (opt-in prompt refiner), `imagegen_upsampler` (flux3-klein only: BFL's prompt upsampler, a `text_encoders` file run in-graph on ComfyUI or a llama-swap model id on sd.cpp) |
 | Inpaint | `inpaint_ckpt`, `inpaint_vae`, `inpaint_steps/cfg/sampler/scheduler` |
-| Card-only placement (opt-in, unset by default) | `imagegen_placement`, `gen_edit_placement`: `""`/`single` (the one-card lease every box has always taken) or `multicard` (the two non-display cards of the box; "Card-only image and edit"); both are family-overlay keys |
+| Card-only placement (opt-in, unset by default) | `imagegen_placement`, `gen_edit_placement`: `""`/`single` (the one-card lease every box has always taken) or `multicard` (two of the box's non-display cards, the two `gpu_multicard_order` prefers; "Card-only image and edit"); both are family-overlay keys |
+| Card-only preference (unset = lease-id order) | `gpu_multicard_order`: a comma list of nvidia-smi indices or UUID prefixes, in the element format of `gpu_comfy_order` (`"2,0,1"` or `"GPU-aaaaaaaa,GPU-bbbbbbbb"`), naming the non-display cards in the order the card-only placement prefers them. It matters on a box with more non-display cards than a recipe takes: the two-card recipes take the first two cards of the order and LTX-2.5 the first two to four. Cards the list does not name follow in lease-id order. An element that names no card, a display card or a card whose display state the driver did not report is skipped, not an error, and `doctor` reports a UUID of it that no live card has (`card refs:`). A flat key, not a family-overlay key; the display card is never in the placement whatever it says ("What the typed door does", below) |
 | Generative edit | `gen_edit_script`, `gen_edit_unet`, `gen_edit_preset` (`full`/`lightning8`/`lightning4`), `gen_edit_clip/vae/lora/lora_strength`, `gen_edit_steps/cfg/sampler/scheduler`, `gen_edit_megapixels` (0 = follow the source, held within 0.9-2.0), `gen_edit_timeout_sec` |
 | Upscale | `upscale_script` (shipped default `render/comfy-upscale.mjs`), `upscale_model` (ComfyUI `upscale_models/` filename; empty = `videogen_upscale_model`), `upscale_timeout_sec` (600) |
-| Video | `videogen_family` (`""`/`wan22` = Wan 2.2; `ltx25` = LTX-2.5 joint-AV), `videogen_unet_high`, `videogen_unet_low`, `videogen_text_encoder`, `videogen_upscale_model`, `videogen_wan_virtual_vram_gb`, `videogen_wan_decode` (`tiled` default; `plain`/`auto` opt-in), `videogen_placement` (`""`/`single` or `multicard`: the card-only Wan placement, "Card-only Wan") and `videogen_wan_resident_gb` (0 = the runner's 3; at most 64) (Wan keys; `placement` / `wan_resident_gb` in a `videogen_families` entry); `videogen_transformer`, `videogen_video_vae`, `videogen_audio_vae`, `videogen_latent_upscaler`, `videogen_fps`, `videogen_pool_vvram_gb/pool_compute/pool_donor` (LTX-2.5 keys) |
+| Video | `videogen_family` (`""`/`wan22` = Wan 2.2; `ltx25` = LTX-2.5 joint-AV), `videogen_unet_high`, `videogen_unet_low`, `videogen_text_encoder`, `videogen_upscale_model`, `videogen_wan_virtual_vram_gb`, `videogen_wan_decode` (`tiled` default; `plain`/`auto` opt-in), `videogen_placement` (`""`/`single` or `multicard`: the card-only Wan placement, "Card-only Wan", and the LTX-2.5 one on two to four cards, "LTX-2.5 on three or four cards") and `videogen_wan_resident_gb` (0 = the runner's 3; at most 64) (Wan keys; `placement` / `wan_resident_gb` in a `videogen_families` entry); `videogen_transformer`, `videogen_video_vae`, `videogen_audio_vae`, `videogen_latent_upscaler`, `videogen_fps`, `videogen_pool_vvram_gb/pool_compute/pool_donor` (LTX-2.5 keys) |
 | Animate (ComfyUI) | `animategen_script`, `animategen_unet`, `animategen_text_encoder`, `animategen_clip_vision`, `animategen_vae`, `animategen_width`/`animategen_height`, `animategen_placement` (`""`/`single` or `multicard`: the card-only WAN-Animate-2 placement on a node of two 16 GB cards, "Card-only animate"; a flat key) and `animategen_resident_gb` (0 = the runner's 5; at most 64); the `animategen_sdcpp_*` keys are the iGPU engine's |
 | Audio | `voicegen_*`, `musicgen_script`, `musicgen_placement` (`""`/`single` or `multicard`: the card-only ACE-Step placement on a node of two equal cards, "Card-only music"; a flat key, not a family-overlay key); `tts_endpoint` / `tts_model` (default `tts-1`) / `tts_voice` / `tts_api_key` (0.113.25: an OpenAI-compatible speech SERVER for `generate_audio kind=voice` — `voice: endpoint`, or the default on a box with no `voicegen_script`; `internal/ttsclient` POSTs `/v1/audio/speech`, writes the WAV atomically, defers naming the server's words on any non-audio answer, takes no media lease because the server owns its GPU; e.g. VoiceStudio on `http://127.0.0.1:3900`) |
 | Qwen-Image-2.1 (family `qwen-image-2.1`) | `imagegen_ckpt` + `imagegen_clip` + `imagegen_vae` (all three REQUIRED — the builder has no defaults), `imagegen_schedule` (`official` default / `comfy`), `imagegen_steps/cfg` (both or neither; official 40 / 1.0); edit: `gen_edit_family: "qwen-image-2.1"`, `gen_edit_unet/clip/vae`, `gen_edit_resolution` (0 = 1024), `gen_edit_cache_device` (`auto`/`gpu`/`cpu`/`off`) |
@@ -706,7 +707,7 @@ exactly two, a token that names no card, a `--wan-cards` card the lease does not
 Enabled or `display_attached` Yes, the harness's own rule, so a monitor on a sleeping screen counts) and a card whose display state the
 driver does not report (never assumed screenless). It also refuses what was not measured or cannot run, in the same place, before the
 lease slot is taken, llama-swap is unloaded or ComfyUI starts: `--fast`, an expert nobody named (`--high-unet` and
-`--low-unet` are required: the builder's defaults are the Q4_K GGUF files, which fit one card and were not measured split), another family (`--model h3|hunyuan|ace`, a `--graph` file; `--model ltx25` is placed by "LTX-2.5 on two cards" below), a `--wan-resident-gb`
+`--low-unet` are required: the builder's defaults are the Q4_K GGUF files, which fit one card and were not measured split), another family (`--model h3|hunyuan|ace`, a `--graph` file; `--model ltx25` is placed by "LTX-2.5 on two cards" and "LTX-2.5 on three or four cards" below), a `--wan-resident-gb`
 that one of the two cards cannot hold at the call's geometry (the compute card: its size less a chosen 0.5 GiB margin for the CUDA context, less the sampler's
 activations, the benchmark's reserved allocator peaks as an envelope of 0.31 GiB per 1,000 tokens (never under 2 GiB) capped at the film-size run's
 measured 12.2 GiB beyond the resident share (above the film's size nothing was measured: a bigger clip is held at 12.2 and a `WAN-GEOMETRY-NOTE` says so before the check, with what a proportional extrapolation gives, leaving the share and `--wait-sec` to the caller; the activations read the attention mode from `COMFY_EXTRA_ARGS`: 15.2 GiB at film size under `--use-sage-attention`, the line between the two measured sage points below it, 12.2 without it), so 3.2 GiB of an expert at most at film size (0.2 under sage) and 9.1 at the default 832x480x49; the storage card: the
@@ -736,11 +737,11 @@ frame by frame (no jumps, no flicker).
 
 The typed `video` door reaches the placement from config: `videogen_placement: "multicard"` (or `placement` in a `videogen_families` entry; an
 unknown value is a config error, as for `gen_edit_placement`) with `videogen_unet_high` / `videogen_unet_low` naming the experts, and
-`videogen_wan_resident_gb` (0 = the runner's default of 3). For the Wan 2.2 graph the door then leases the box's two non-display cards as a set
-(the same lease path as the edit door: gpu_lease_unavailable, never one card or the whole node when it cannot), declares the stage-rule host RAM
+`videogen_wan_resident_gb` (0 = the runner's default of 3). For the Wan 2.2 graph the door then leases two of the box's non-display cards as a set
+(the two `gpu_multicard_order` prefers, lease-id order when it is unset; the same lease path as the edit door: gpu_lease_unavailable, never one card or the whole node when it cannot), declares the stage-rule host RAM
 (0 when both cards hold their stage), passes `--wan-placement multicard` and, above 0, `--wan-resident-gb N`, and launches with no single-card pin and
 no dynamic VRAM. A binding that names no expert is refused before any lease. For `videogen_family: ltx25` (or a `videogen_families["ltx25"]` entry) the same keys
-place the LTX-2.5 graph, below. Another family renders as before.
+place the LTX-2.5 graph, below, which is the one recipe that takes more than two cards: the door leases up to four of the box's non-display cards for it (the first four `gpu_multicard_order` prefers; a box with two or three leases those), and "LTX-2.5 on three or four cards" says what the extra cards do. The door never passes `--wan-display-gb`, so a typed call never includes a display card. Another family renders as before.
 
 **LTX-2.5 on two cards** (`--wan-placement multicard --model ltx25`; `render/wf-ltx25-i2v.mjs`, `render/wan-multicard.mjs`, `OffloadFreeAfterEncode` in `render/comfyui-ext`).
 The 20.03 GiB int8 convrot DiT and the 14.32 GiB Gemma text encoder (clip type `ltxv`) are bigger than one 16 GB card together and apart from the sampler's
@@ -782,13 +783,87 @@ and 13.40 GiB in 0.9 s. The per-card peaks (NVML) were 11.54 GiB on the compute 
 
 Defaults: `--wan-resident-gb` (here the GiB of the DiT kept on the compute card) is 9, so the storage card holds the other
 11 GiB beside both VAEs (20.1 - 9 + 1.8 + 0.8 context = 13.7 GiB of its 15.9, less `--reserve-vram`); the encoder split is 7 GiB on the compute card and the rest on the
-storage card. Both were measured on the run above, and nothing larger was run. The planner refuses, before ComfyUI starts, a share the compute card plainly cannot hold (its size less the 1 GiB latent upscaler and the 0.5 GiB
-context, 14.4 GiB on a 15.9 GiB card) and one that leaves the storage card more than it can hold. The sampler's activations are not in either check: they
-took about 1.6 GiB with the context at 1280x704x121 and are unmeasured above it, so a larger share or clip can still run out of memory in the first sampler step (an `LTX-PLACEMENT-NOTE` says so every
-run; lower the share if it does). It also refuses a non-`.safetensors` or bf16 `--transformer` (about 39 GiB), `--pool-vvram-gb` (the other placement of the
+storage card. Both were measured on the run above. What the compute card holds beyond the DiT's share is sized from two clips measured on 2026-11-28 on three cards
+(`ltxBeyondShareGib` in `render/wan-multicard.mjs`: the sampler's activations, the latent upscaler and the context together, 2.34 GiB at 1280x704x121 and 15.31 GiB at 1920x1088x481, a straight line
+through the two over the second sampler's token count, held at 2.34 GiB under the smaller clip). With no `--wan-resident-gb` the planner lowers the default 9 GiB, in half-GiB steps, to what the compute card can keep for the clip (its size less what the clip holds beyond the share
+less 0.5 GiB of context; down to 0), and an `LTX-RESIDENT-NOTE` says so. It refuses, before ComfyUI starts, a named share the compute card cannot keep for the clip (the figures are in the message, and it says to leave the flag out), a clip the compute
+card cannot compute at all (no share, however small, makes it fit: more cards add storage, not room for the sampler), and a share that leaves the storage card more than it can hold (it names the least share that would fit, or says that none
+does and to lease a third card). A clip bigger than the larger measured one is sized on the same line with nothing measured behind it, and an `LTX-GEOMETRY-NOTE` says so. An `LTX-PLACEMENT-NOTE` says on every run which two clips were measured, that a size between them is interpolated and a larger one unmeasured, and
+which wait applies. The cases beyond two cards are in "LTX-2.5 on three or four cards" below. The planner also refuses a non-`.safetensors` or bf16 `--transformer` (about 39 GiB), `--pool-vvram-gb` (the other placement of the
 same DiT), and there is no expert, `--fast` or GGUF check, because the graph has none. The wait is 7200 s unless `--wait-sec` / `COMFY_WAIT_SEC` says otherwise. The typed door sizes the host RAM on the same stages (the DiT's share, the upscaler and the context on the compute
 card; the rest of the DiT, both VAEs and the context on the storage card; the encoder is gone before the DiT) and declares 0 GiB when both fit on a Linux host, and refuses a
 `.gguf` or bf16 transformer before any lease. The 0 is a Linux figure. A Windows host holds the read-only map's pages in the working set while the DiT is copied to the card, and WDDM commits the card allocations, so there the call declares what a Windows run of the family measured (`videoWindowsFigures` in `internal/hostneed/hostneed.go`), stated: `ltx25` declares 24 GiB touched and 30 GiB of commit (2026-11-10, two 16 GiB cards, the int8 transformer and text encoder, a 448x832 clip of 49 frames from a cold instance: 23.0 GiB resident and 29.4 GiB of private bytes at the peak, while the door declared 0). The figures stand for a weight set no larger than the measured one (within 5 percent). A family with no entry (`wan22` today), or a larger set, keeps the ordinary estimate, the whole set, and the declaring line says why. A figure gets in by one render of the family through the door on a Windows host from a cold instance, read from the footprint store's entry for the run: private bytes peak for commit, resident peak for touched. The 2026-08-12 single-card-class timing of this family (247 s for a 5 s clip at 1920x1088) is a different placement.
+
+**The host RAM LTX-2.5 declares on three or four cards** (`ltxManyCards`, `internal/hostneed/hostneed.go`; the runner's placement is "LTX-2.5 on three or four cards" below). The door judges two stages, as it does for two cards. The largest card computes and must hold the DiT's share (the default 9 GiB when the call names none), the 1 GiB latent upscaler and 0.5 GiB of CUDA context.
+The other cards together must hold the rest of the DiT and both VAEs (1.8 GiB), each less `--reserve-vram` (1 GiB by default) and 0.8 GiB of context. A share the call does not name is lowered by the runner to what the clip leaves the compute card, down to 0, so the storage cards are judged on the whole
+DiT, which is the worst case; a share the call names (`videogen_wan_resident_gb`, `--wan-resident-gb`) is judged as named. The compute card's sampler activations are sized by the runner from the clip and are not in this check. When both stages fit, a non-Windows host declares 0 GiB (the weights are mapped read-only and nothing streams from RAM),
+and the declaring line names the leased cards and both stages. A Windows host declares 24 GiB touched and 46 GiB of commit, stated, from the run measured on 2026-11-28 at 1920x1088x481 on three 16 GiB cards (`videoWindowsFiguresMany`): ComfyUI's working set peaked at 22.8 GiB for about 25 s while the int8 text encoder was built, and system commit rose by 45.5 GiB.
+Commit is that much larger than the working set because WDDM charges card allocations to commit: the DiT, the VAEs, the decoded frames and the sampler's buffers sit on the cards and still count against the host's commit limit. The figures stand for a weight set no larger than the measured one (within 5 percent), a smaller clip holds less, and four cards have no run of their own: the weight bytes charged to commit are the same, so the door uses the three-card figures
+for four until a four-card run replaces them. A stage that does not fit, a DiT the door cannot size or a card of the lease that reports no size gets the ordinary estimate, the whole set, and the declaring line gives the figures that missed.
+
+**LTX-2.5 on three or four cards** (the same flags, with a lease or `--wan-cards` naming three or four cards; `resolveLtxCards`, `ltxPlacement`, `ltxDecode` and `LTX_MAX_CARDS` in `render/wan-multicard.mjs`, `OffloadVAEDecodeTiledOnCards` in `render/comfyui-ext`).
+The placement takes two to four cards. More cards add **storage for the weights and never compute**: DisTorch2 pools the weight storage of one model across several cards, but one card runs the sampler, and the int8 DiT must
+compute on cuda:0 (ComfyUI-MultiGPU issue #220, above), so the compute card stays cuda:0 and every further card holds donor blocks. What a third card buys is a clip the pair cannot hold. At 1920x1088x481 the sampler, the latent upscaler and the context take
+the whole 16 GiB compute card, so no part of the 20.1 GiB DiT can stay on it, and the one storage card of a pair would need 22.7 GiB (the whole DiT, both VAEs and the context) against 14.9 GiB usable; two storage cards hold it.
+
+**How the cards get their roles.** Two cards and no `--wan-display-gb` are the pair above, refusals included. Otherwise `chooseCompute` picks the compute card among the non-display cards: the larger card; of cards of one size
+(within 1 percent) the one with the higher board power when the two differ by 1.25 times or more; of cards of exactly one memory size that no board-power gap separates, whose PCIe link widths are both known and differ, the one on the wider link; then the higher UUID. The width
+comes before the UUID because every donor block of every storage card crosses the compute card's link at every sampler step, so a card on 4 lanes in an external dock is the last to be given that role. The widths are read once with
+`nvidia-smi --query-gpu=uuid,pcie.link.width.current`, and only for a set of more than two cards or one with a display share; a card the driver does not report ranks nothing. `WAN_COMPUTE_UUID` names the compute card instead, as for a pair. The other
+non-display cards are the storage cards: the lowest UUID is cuda:1 (the order a lease sorts its ids in), the rest follow in that order, and a display card is last. That order is the launch's, so it is a function of the set and the compute card alone, and one set has one launch
+order, one instance key and one port. The DiT's donor blocks are filled in another order: the storage cards by **widest link first** (a tie by UUID), and both VAEs go on the last of them, the one on the narrowest link, because a VAE crosses its
+link once and a donor block at every sampler step. So a string can name cuda:2 before cuda:1.
+
+The instance key of a set is `mcc-` and the first eight characters of the UUID of every listed card (lower case, without `GPU-`), in the launch's order, joined with `-` (`multicardInstanceKey`: compute, first storage, further storage, display last).
+Four cards make a key of 39 characters, which is why the set stops at four: the key may be 48. A pair's key is the one above. The port is `base + n + 2 * n * n + c * 2^n + mask` (`multicardPort`), where base is `COMFY_PORT_BASE`
+(8189 unless set), n is the highest nvidia-smi index of the whole card table plus one, c is the nvidia-smi index of the compute card and mask has one bit per nvidia-smi index of the cards in the set. It sits above both blocks of pair
+ports, and one set has one port: on a four-card node 8225 to 8288 from the default base. It is 0, and the instance takes the key's own port, when it cannot be worked out (a card absent from the table, n above 8, a port past 65535). After the start the device check compares every listed device with its card
+(size to 5 percent and model name), the display card last.
+
+**The DiT's allocation string, and why it must end on a card.** The compute card keeps `residentGb` of the DiT (0 is allowed: it is always spelled, `cuda:0,0gb`); a named display share is taken off the DiT next; each storage card then takes
+up to its size less `--reserve-vram` (1 GiB by default) and 0.8 GiB of context, the last of them also less 1.8 GiB for the two VAEs; and the last storage card takes what is left, spelled as the string's wildcard (`cuda:N,*`). A storage card that gets
+nothing is left out of the string. The wildcard has to be a card because DisTorch2 gives whatever the quotas leave over to the wildcard device, and a string without one gives it to the CPU, which is system RAM (ComfyUI-MultiGPU `distorch_2.py`).
+`cardOnlyAllocation` in `render/wf-ltx25-i2v.mjs` therefore refuses, before the graph is built, a string with a CPU entry or with anything but exactly one `cuda:N,*`. The text encoder is split as on a pair (`cuda:0,7gb;cuda:1,*`) and is gone from the
+cards before the DiT lands, so it is not a stage of any storage card.
+
+**The resident share.** With no `--wan-resident-gb` the default is 9 GiB, lowered in half-GiB steps to what the compute card can keep for the clip: its size, less what the clip holds there beyond the share, less 0.5 GiB of context. That figure is the
+line through two measured points (`LTX_PEAK_SMALL`, `LTX_PEAK_LARGE`): 2.34 GiB at 1280x704x121 (the 12 GiB-share run's 14.34 GiB peak, less the share), so a 15.9 GiB card could keep about 13 GiB and the default stands, and 15.31 GiB at 1920x1088x481
+(no share at all, while the x2 latent upscaler ran; the second sampler then held 13.6 to 13.8 GiB), which leaves 0.6 GiB, so the share is 0 and an `LTX-RESIDENT-NOTE` says why. A clip between the two is interpolated, not measured; a clip above the larger is the
+same line with nothing measured behind it, and an `LTX-GEOMETRY-NOTE` says so. A share the caller names is the caller's, and the checks judge it.
+
+**The decode, one temporal tile at a time.** ComfyUI's tiled decode (`VAEDecodeTiled`) builds the whole clip's frames, and a one-channel weight map beside them, on the VAE's card, at 16 bytes per pixel per frame as float32: 1.6 GiB at 1280x704x121 and 15.0 GiB at
+1920x1088x481, which no 16 GiB card holds beside the VAE (without `--gpu-only` the same buffers would sit in system RAM). Above 6 GiB of that buffer (`LTX_STOCK_DECODE_MAX_GIB`, chosen, not measured: it leaves the VAE's card half its size; at 1920x1088 that is above 192 frames) the graph decodes with the harness's own
+node `OffloadVAEDecodeTiledOnCards`, and at or under it with the stock node, as the measured recipe did. The node cuts the same temporal tiles (temporal size 64, overlap 16: 57 frames a tile), decodes one at a time with the VAE's own tiled decode, so the spatial tiles and
+their blend are ComfyUI's, and adds each under the stock temporal feather into a float32 buffer on the compute card, which the DiT has left by then (`OffloadFreeForDecode` empties the cards first). That buffer is 12 bytes per pixel per frame, 11.2 GiB at 1920x1088x481 (11.23 GiB
+measured), with no weight map beside it, and one tile's frames are all that ever sit beside the VAE. The video writer then reads the frames from the card one at a time and moves each to the CPU, so the clip is never whole in system RAM. The result differs from the stock node's only
+where the clamp to [0, 1] falls (per tile here, after the blend there).
+
+**The display card.** `--wan-display-gb <GiB>` is the runner's own flag (0 to 64; the Wan placement refuses it), and the typed door never passes it, so a typed call never uses a display card. A display card joins only with that flag, as the last storage card (the last cuda device), and holds that many
+GiB of the DiT and nothing else: it never computes and holds no VAE, no encoder and no frames. The share must fit inside 60 percent of the card (`LTX_DISPLAY_CAP_FRACTION`, the default of the harness's `gpu_display_cap_pct`; the runner does not read the config, so a caller whose cap is lower names a smaller
+share) less what the desktop already uses, read from the card table now, and less 0.8 GiB of context. It is refused otherwise, with the room that is left.
+
+**What the planner refuses for a larger set**, before ComfyUI starts and each with its reason and the way out: a lease or `--wan-cards` that names fewer than two or more than four cards; a card whose display state the driver does not report; two display cards; a display card with no
+`--wan-display-gb`, and a share with no display card in the set; fewer than two non-display cards; a `WAN_COMPUTE_UUID` that names no card of the table (one that names a card outside the non-display cards is ignored, and the line says so); a clip the compute card cannot compute with no share at all (`refuseLtxClip`: it needs a larger compute card or fewer frames,
+because more cards add storage, not room for the sampler); a named `--wan-resident-gb` above what the compute card can keep for the clip (the message gives the most it can, and says to leave the flag out); a display share above the room its card has; a DiT that does not fit the storage cards (the message gives what each holds and the
+least share that would fit, or says that none does and to lease another card); and a clip whose decoded frames, with one temporal tile and 0.5 GiB of context, do not fit the compute card (`ltxDecode` gives the longest clip in frames at that size; nothing falls back to system RAM). The bf16, non-`.safetensors` and `--pool-vvram-gb` refusals of
+the pair apply too. At run time the decode node stops with `OFFLOAD-DECODE-NOTVIDEO` (the VAE or the latent is not a video one: use `VAEDecodeTiled`), `OFFLOAD-DECODE-DEVICE` (`frames_device` is not a visible card), `OFFLOAD-DECODE-NOFIT` (the card that keeps the frames has less free than the clip and one tile need when the
+first tile is decoded: the numbers and every card's memory are in the message) and `OFFLOAD-DECODE-GAP` (the temporal tiles left a frame undecoded).
+
+**Measured** on 2026-11-28 on one Windows workstation with three RTX 5060 Ti 16 GB cards (two on 8 PCIe lanes, one on 4 lanes in an external dock), image to video at 24 fps, the int8 DiT (20.03 GiB), ComfyUI `--gpu-only`, no weights streamed from host RAM. Peaks are per card, in GiB.
+
+| Clip | Share on the compute card | ComfyUI time | Compute card | Storage card, 8 lanes | Storage card, 4 lanes |
+|---|---|---|---|---|---|
+| 1280x704x121 (5 s) | 9 GiB (the default) | 130.0 s warm (180.5 s cold, with placement on a fresh instance) | 11.06 | 11.09 | 6.50 |
+| 1280x704x121 (5 s) | 12 GiB | 123.2 s | 14.34 | 8.06 | 6.50 |
+| 1920x1088x481 (20 s) | none | 1,414.5 s | 15.31 | 14.28 | 7.97 |
+
+At 1920x1088x481 the first sampler took 254 s (31.8 s a step), the second 955 s (318.4 s a step) and the tile-by-tile decode 115.5 s. The compute card peaked at 15.31 GiB while the x2 latent upscaler ran, and held 13.6 to 13.8 GiB during the second sampler. The DiT sat 14.13 GiB on the first storage card and 5.88 GiB on the second, and the
+decoded frames were 11.23 GiB on the compute card. On the Windows host ComfyUI's working set peaked at 22.8 GiB for about 25 s while the int8 text encoder was built (it is staged through host RAM, then released: 3.5 GiB during sampling and decode), and system commit rose by 45.5 GiB at 1920x1088x481 (WDDM charges card allocations to commit). ComfyUI's
+shared GPU memory stayed flat at about 91 MiB per adapter in every run, so nothing spilled. The typed door declares host RAM for such a set from these figures.
+
+**What the measurement shows.** Three cards buy capability, not speed. The 20 s 1080p clip is one two cards cannot hold, and three can. One 16 GiB card computes in every case, so the 1280x704x121 clip took 130.0 s warm on three cards against 124.0 s on two in the earlier record above (two separate runs, not one controlled comparison), and
+about 44 percent of the 130 s is weight placement: the launch keeps no model cached between prompts (`--cache-none`), so the encoder and the DiT are built and placed again for every prompt.
+**Not measured:** four cards; a display card as storage (`--wan-display-gb`); any size between the two clips or above the larger; a Linux host; a card of another size or model. The timings were not taken on a quiet host: a game was running on the display card, so they are an upper bound for this hardware.
 
 **The launch.** The runner starts its own ComfyUI, a keyed instance `mc-<storage uuid head>-<compute uuid head>`: its own port (from
 `--api` or `COMFY_API`, which must not be the unkeyed instance's 8188; with neither it falls back to the per-card port, and a ComfyUI
@@ -926,7 +1001,10 @@ enough for a plain decode: the latent is in the instance's output folder under `
 retried tiled after all: the run fails, the clip is kept as `<name>.seamed<ext>`, the latent is named); `WAN-DECODE-UNVERIFIED` (the
 console could not be read to the end, so whether it was retried is unknown); `WAN-OOM` (the prompt worker died of an out-of-memory error
 and the wait ended; ComfyUI must be restarted); `WAN-OOM-WATCH` (the console cannot be watched); `WAN-WAIT-NOTE` (the default budget
-was used).
+was used). Under `--model ltx25` the runner adds `LTX-RESIDENT-NOTE` (no share was named and the default was lowered to what the clip leaves the compute card),
+`LTX-GEOMETRY-NOTE` (the clip is bigger than the largest one measured, so its sizing is extrapolated), `LTX-PLACEMENT-NOTE` (what was measured, said on every run),
+`OFFLOAD-TE-STILL-RESIDENT` (the text encoder was still on a card when the DiT was to be placed) and the decode node's `OFFLOAD-DECODE-NOTVIDEO`, `-DEVICE`, `-NOFIT` and `-GAP`
+(here the NOFIT is the tile-by-tile decode's: the card that keeps the frames lacks room for them); the cases are in "LTX-2.5 on two cards" and "LTX-2.5 on three or four cards" above.
 
 **Card-only animate: `animategen_placement` = `multicard`** (`render/comfy-animate.mjs --placement multicard`, `render/wf-wan-animate2.mjs`,
 `render/wan-multicard.mjs`, `internal/pipeline/mediamulticard.go`; **not measured on two cards**). The distilled int8 WAN-Animate-2 DiT is
@@ -966,8 +1044,8 @@ is smaller than the sampling stage for every share that passes. A share outside 
 `--resident-gb 12` ("at most 8.1 GiB of the DiT can stay resident there" on 15.9 GiB cards) or `--resident-gb 0` (17.9 GiB against 14.9 usable on the storage card). A `.gguf`, bf16 or fp16 `--unet` is
 refused by name (the placement runs the int8 `.safetensors` file).
 
-**The door and the plan.** `animateNeed` (`internal/pipeline/mediaadmit.go`) leases the box's two non-display cards as a set under `animategen_placement: multicard`
-(`animateMulticardNeed`; the same queueing, refusals and `gpu_lease_unavailable` answers as the video and image doors), passes `--placement multicard` (and `--resident-gb` when
+**The door and the plan.** `animateNeed` (`internal/pipeline/mediaadmit.go`) leases two of the box's non-display cards as a set under `animategen_placement: multicard`
+(the two `gpu_multicard_order` prefers; `animateMulticardNeed`; the same queueing, refusals and `gpu_lease_unavailable` answers as the video and image doors), passes `--placement multicard` (and `--resident-gb` when
 `animategen_resident_gb` is set) to the runner, and drops the single-card pin and dynamic VRAM from the launch. It refuses, before any lease is spent, a `.gguf`, bf16 or fp16 `animategen_unet`.
 `hostneed.ForAnimateCardOnly` declares **0 host GiB** when each leased card fits its stage (the figures above, with the default clip's activations: the sizing reads no geometry, and the runner
 refuses a share its own geometry cannot hold); anything else is the ordinary estimate, which counts the whole set. The 0 is a Linux figure: no Windows run of a card-only animate call has been measured, and a Windows host holds the read-only map's pages in the working set while the DiT is copied to the card and WDDM commits the card allocations (an `ltx25` card-only clip held 23.0 GiB resident and 29.4 GiB of private bytes), so on a Windows host the call keeps the ordinary estimate, the whole set, and the declaring line says why, until a run there has measured it (`videoWindowsFigures` in `internal/hostneed/hostneed.go`, which has no `wan-animate2` entry today). For animate the 0 was never measured on two cards at all (sizes chosen, not measured). The placement is a node's own config. A fleet node that takes an `animate`
@@ -1073,11 +1151,15 @@ with the read-only loader promotes a row: flip `basis` in `render/multicard-reci
 
 **What the typed door does.** A binding that asks for the placement takes its own need kind in the media admission (`needMulticard`):
 
-- *The pair is named, not allocated.* The plan is the box's two non-display cards, as a set. The display card is never in it, whatever the
+- *The set is named, not allocated.* The plan is a set of the box's non-display cards: two for every recipe but one, and two to four for LTX-2.5
+  (`videogen_placement` on `videogen_family: ltx25`; more cards there add storage for the DiT, never compute, "LTX-2.5 on three or four cards"). The display card is never in it, whatever the
   display cap (the allocator may give the screen's card to a ONE-card call up to `gpu_display_cap_pct`; this is not that), and a card whose display state
-  the driver did not report is not counted. A box without exactly two such cards (one, or three on a larger box) answers `gpu_lease_unavailable` with the
-  count and the way out (`local-offload gpu reserve --devices <card>,<card> -- <command>`), and runs nothing.
-- *It queues like any lease.* A held card of the pair is a place in line whose token names both cards (`gpu_queued`, a capacity defer), never a run on
+  the driver did not report is not counted. A box with fewer than two such cards answers `gpu_lease_unavailable` with the
+  count and the way out (`local-offload gpu reserve --devices <card>,<card> -- <command>`, with up to four cards for LTX-2.5), and runs nothing. A box with more such cards than the recipe takes does not refuse it: the
+  call runs on the preferred ones. The preference is `gpu_multicard_order` ("Model bindings", above): the cards it names come first, in the order named, then the others by lease id, and the call takes the first two
+  (LTX-2.5: the first four, or all of them when there are fewer). An element that names no card, a display card, a card whose display state is unknown or a card already named is skipped and the rest of the list still applies. Unset, the first cards by lease id
+  are taken. So a box of three 16 GB cards, one of them on a narrow link in an external dock, can list the two cards on the wide links first: the image, edit, music, Wan and animate recipes then run on those two, and LTX-2.5 uses the third as well.
+- *It queues like any lease.* A held card of the set is a place in line whose token names the cards of the set (`gpu_queued`, a capacity defer), never a run on
   the one that is free. Two multicard calls serialize, and a multicard call and a single-card call never share a card (the in-process slots are
   set-based). The batch takes one pair for the whole batch.
 - *It is never degraded.* A host that does not lease cards (`gpu_card_scoped_leases` off, or no green reader audit), an unreadable card table and a
@@ -1106,8 +1188,8 @@ with the read-only loader promotes a row: flip `basis` in `render/multicard-reci
   cards under `--gpu-only`; the runner would drop them for the launch anyway), and no `--pool-*` (a pool is another placement). The operator's
   `comfy_extra_args` are theirs and stay.
 - *The finished answer names the pair.* A generate-image, edit-image or batch that ran on the pair adds `devices` to its success answer: the two lease ids,
-  sorted, the key and spelling the queued answer already uses (`TestAMulticardImageBindingLeasesTwoNonDisplayCardsAndPassesThePlacement`). Under a parent
-  lease they are the parent's two cards. A batch carries them on every item it rendered here, so the item `generate-image --batch` prints has them too. A call
+  sorted, the key and spelling the queued answer already uses (`TestAMulticardImageBindingLeasesTwoNonDisplayCardsAndPassesThePlacement`); an LTX-2.5 video call on three or four cards lists all of them. Under a parent
+  lease they are the parent's cards. A batch carries them on every item it rendered here, so the item `generate-image --batch` prints has them too. A call
   that did not hold the pair (the one-card lease, a pool that holds two cards, a named family without the key, `single`) adds no `devices`. The video, animate
   and music (audio-gen) answers carry `devices` the same way when their grant holds the pair.
 - *The finished answer states the host RAM it declared.* Every media door whose lease declares host RAM (generate-image on ComfyUI or sd.cpp, edit, inpaint on ComfyUI or sd.cpp, upscale on sd.cpp, video on ComfyUI or sd.cpp, animate, music, run-graph) adds `host_ram_declared_gib` to its success answer: the touched figure the call declared for its lease, a `0` included (a card-only call on
@@ -1115,8 +1197,9 @@ with the read-only loader promotes a row: flip `basis` in `render/multicard-reci
   voice on a card) adds neither key. Run-graph states them beside the runner's own envelope keys, which keep their order. An image batch states them on
   every row it rendered, because the call returns rows and no answer of its own, and a batch run in chunks holds one lease per chunk, each with its own
   figure; a row a remote node or a ticket rendered says nothing of the host's RAM.
-- *Under a parent lease* (`local-offload gpu reserve --devices <a>,<b> -- <command>`) the call runs inside it on both cards, if the lease holds exactly two
-  non-display cards of this box; one card, the whole node and a lease that includes the display card are refused with the reason.
+- *Under a parent lease* (`local-offload gpu reserve --devices <a>,<b> -- <command>`) the call runs inside it on every card the lease holds, if the lease holds
+  distinct non-display cards of this box: exactly two for every recipe but LTX-2.5, two to four for LTX-2.5 (a lease of three cards is refused for a two-card recipe, with the reason, not run on two of its cards).
+  One card, the whole node, a lease that includes the display card and a lease of more cards than the recipe takes are refused with the reason. `gpu_multicard_order` does not apply there: the lease's own cards are the set.
 - *The lane probe and the place-in-line keeper read the same named plan*, so a router sees a held card of the pair as a busy lane, and the differential
   table of lane states (`TestMediaLaneFreeNeverRefusesAGrant`) covers the card-only states.
 
@@ -1649,7 +1732,7 @@ and the VAE on the storage card (`VAELoaderMultiGPU`). It is the `acestep/xl-tur
 `verifyImagePlacement`, the pair's own ComfyUI instance and `internal/pipeline/mediamulticard.go`.
 
 - **The door.** `generate_audio kind=music` takes `musicNeed`: the pair of non-display cards under the multicard placement (`multicardNeed`,
-  refused by name, before any lease, for a host without card-scoped leases or without exactly two non-display cards), else one card as before. The
+  refused by name, before any lease, for a host without card-scoped leases or with fewer than two non-display cards; a box with more takes the two `gpu_multicard_order` prefers), else one card as before. The
   runner is handed `--placement multicard` and the pair's launch (no `comfy_cuda_device` pin, no dynamic VRAM). `render/comfy-music.mjs` accepts
   `--placement single|multicard [--cards <a>,<b>]` spelled `--flag value`; `--resident-gb` is refused (the DiT is whole on one card), and so is a
   `--graph` file. The single placement is byte for byte the graph it always built; the over-render and trim, loudness and dead-air gates are unchanged.

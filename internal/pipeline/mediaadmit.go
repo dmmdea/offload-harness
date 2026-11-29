@@ -81,7 +81,7 @@ const (
 	needSingle                     // one card: the allocator's, or the explicit pin's
 	needPooled                     // the cards a pool's keys name
 	needDeclared                   // cards the operator declared (run-graph `devices`)
-	needMulticard                  // the box's two non-display cards, leased as a set (imagegen_placement / gen_edit_placement / musicgen_placement: multicard)
+	needMulticard                  // two of the box's non-display cards (LTX-2.5 video: two to four), leased as a set (imagegen_placement / gen_edit_placement / musicgen_placement: multicard)
 )
 
 // mediaNeed is what one media call asks of the GPU.
@@ -109,9 +109,14 @@ type mediaNeed struct {
 	// hook uses), so a declaration can be raised to what those renders were measured to hold (calibratedRAM). The
 	// zero value is not calibrated; the image, edit, music and video routes set it.
 	Foot footKey
-	// RAMPair is RAM for a card-only call (needMulticard): it also reads the VRAM of EACH card of the lease, because the recipe's verdict is on the two
+	// RAMPair is RAM for a card-only call (needMulticard): it also reads the VRAM of EACH card of the lease, because the recipe's verdict is on the leased
 	// cards together. Set instead of RAM, never beside it.
 	RAMPair func(vramGiB float64, cardsGiB []float64) hostneed.Need
+	// MaxCards is the most cards a card-only call takes (needMulticard); 0 is two, the pair every recipe but LTX-2.5 runs on (ltxMaxCards).
+	MaxCards int
+	// Order is gpu_multicard_order (needMulticard): the operator's preference among the non-display cards, "" = lease-id order. planMulticard reads it so it needs no
+	// parameter of its own.
+	Order string
 	// PlacementKey is the config key that asked for the card-only placement (needMulticard), for the answers that tell the operator what to change.
 	PlacementKey string
 	// Refusal, when not empty, is why the call is refused before any lease is spent (a card-only binding with no recipe). The runner would refuse it
@@ -451,7 +456,7 @@ type mediaGrant struct {
 	// Card and API are set when the call runs in the ComfyUI instance bound to one card.
 	Card *gpuprobe.Card
 	API  string
-	// Devices are the lease ids of the two cards a card-only call (needMulticard) runs on, sorted. Set only when the grant holds that pair, so the answer
+	// Devices are the lease ids of the cards a card-only call (needMulticard) runs on (two, or up to four for LTX-2.5), sorted. Set only when the grant holds that set, so the answer
 	// of every other call names no cards; the image, edit and batch answers carry them as "devices", the key the queued answer already uses.
 	Devices []string
 	// HostRAMDeclared says the call's need declares host RAM for its lease (mediaNeed.RAM or RAMPair is set), HostRAMGiB is the touched figure it
@@ -598,7 +603,7 @@ type mediaPlan struct {
 	auto     bool     // the allocator picks the card
 	ids      []string // the cards, when fixed (lease ids)
 	instance bool     // run in the per-card instance of ids[0]
-	pair     bool     // ids are the card-only placement's two non-display cards (needMulticard), which the call's answer names
+	pair     bool     // ids are the card-only placement's named non-display cards (needMulticard: two, or up to four for LTX-2.5), which the call's answer names
 }
 
 // planMedia turns a need into a plan. cards is the card table (nil when it could not be read).
