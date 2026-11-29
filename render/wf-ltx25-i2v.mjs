@@ -74,6 +74,14 @@ export const LTX25_COMPUTE_DEVICE = "cuda:0";
 export const LTX25_STORAGE_DEVICE = "cuda:1";
 /** GiB of the DiT kept on the compute card (the storage card holds the rest, about 11 GiB, and both VAEs). Measured at 1280x704x121: peaks 11.54 GiB compute, 12.71 GiB storage. */
 export const LTX25_RESIDENT_GB_DEFAULT = 9;
+/** The DiT's attention kernel under the card-only placement: torch's scaled-dot-product attention, or ComfyUI's int8 one (comfy_kitchen, set by the core ModelAttentionBackend node). */
+export const LTX25_ATTENTION_PYTORCH = "pytorch";
+export const LTX25_ATTENTION_KITCHEN = "kitchen";
+export const LTX25_ATTENTION_SPARSE = "sparse";
+export const LTX25_ATTENTIONS = Object.freeze([LTX25_ATTENTION_PYTORCH, LTX25_ATTENTION_KITCHEN, LTX25_ATTENTION_SPARSE]);
+// ComfyUI's Block Sparse Attention node at its own defaults (sol-attn, training-free): the threshold in score sigmas, the share of the schedule that stays
+// dense first, the sequence length under which it stays dense, and the extra top-scoring tokens each query block keeps.
+export const LTX25_SPARSE = Object.freeze({ tau: 1.3, startPercent: 0.2, minTokens: 12288, extraTokens: 256 });
 /** The DisTorch2 split of the Gemma encoder over the two cards: 7 GiB on the compute card, the rest on the storage card (measured 7.07 and 7.26 GiB allocated). */
 export const LTX25_TE_ALLOCATION_DEFAULT = `${LTX25_COMPUTE_DEVICE},7gb;${LTX25_STORAGE_DEVICE},*`;
 
@@ -141,9 +149,23 @@ export function buildLtx25I2V({
   // A clip whose frames do not fit beside the VAE is decoded one temporal tile at a time by the harness's node, the frames kept on this card
   // (multicard.decodeFramesDevice, wan-multicard.mjs ltxDecode); absent, the decode is the template's VAEDecodeTiled.
   const framesDevice = multicard && multicard.decodeFramesDevice ? String(multicard.decodeFramesDevice) : "";
+
+  // the cards that decode temporal tiles beside the VAE's own (the planner's list, the launch's device names)
+
+  const decodeDevices = multicard && typeof multicard.decodeDevices === "string" ? multicard.decodeDevices.trim() : "";
   if (framesDevice && !/^cuda:\d+$/.test(framesDevice)) {
     throw new Error(`buildLtx25I2V: multicard.decodeFramesDevice must be a card (cuda:<n>), got ${JSON.stringify(multicard.decodeFramesDevice)}`);
   }
+  // The card-only placement's two speed switches (wan-multicard.mjs ltxAttention, ltxCompute). `attention: "kitchen"` puts ComfyUI's own
+  // ModelAttentionBackend node on the DiT (its int8 attention kernel, the DiT only: the text encoder keeps its own). `computeOnCards` puts the
+  // harness's OffloadComputeOnCards node on it, so each transformer block runs on the card that stores it. Both sit between the loader and the guiders.
+  const attention = multicard ? String(multicard.attention || LTX25_ATTENTION_PYTORCH) : LTX25_ATTENTION_PYTORCH;
+  if (!LTX25_ATTENTIONS.includes(attention)) {
+    throw new Error(`buildLtx25I2V: multicard.attention must be ${LTX25_ATTENTIONS.join("|")}, got ${JSON.stringify(multicard.attention)}`);
+  }
+  const computeOnCards = !!(multicard && multicard.computeOnCards);
+  // the cards whose stored blocks the router does not run in place (a display card stores and never computes), as the launch's device names
+  const computeSkip = computeOnCards && typeof multicard.computeSkip === "string" ? multicard.computeSkip.trim() : "";
   if (!negative) negative = LTX25_TEMPLATE_NEGATIVE;
   // Template arithmetic, done here: final dims /32-aligned (ResolutionSelector
   // multiple=32); stage-1 runs at exactly half; length = seconds*fps + 1 unless
@@ -178,6 +200,12 @@ export function buildLtx25I2V({
 
   // where the guiders read the conditioning: node 11, or under multicard node 35 (OffloadFreeAfterEncode, which hands it on unchanged)
   const cond = multicard ? "35" : "11";
+  // where the guiders read the model: the loader, or the last of the two switch nodes after it
+  // sparse runs ComfyUI's block-sparse attention where a sequence is long enough and the int8 kernel everywhere else, so it sits on top of the kitchen backend
+  const sparse = attention === LTX25_ATTENTION_SPARSE;
+  const kitchen = attention === LTX25_ATTENTION_KITCHEN || sparse;
+  const attended = sparse ? "39" : kitchen ? "37" : "5";
+  const dit = computeOnCards ? "38" : attended;
   const g = {
     // inputs + preprocess (template: resize longer dim → LTXVPreprocess)
     "1": { class_type: "LoadImage", inputs: { image: imagePath } },
@@ -190,6 +218,9 @@ export function buildLtx25I2V({
       ? { class_type: "CLIPLoaderMultiGPU", inputs: { clip_name: textEncoder, type: "ltxv", device: poolDonor } }
       : { class_type: "CLIPLoader", inputs: { clip_name: textEncoder, type: "ltxv", device: "default" } },
     "5": loader,
+    ...(kitchen ? { "37": { class_type: "ModelAttentionBackend", inputs: { attention: "comfy kitchen attention", model: ["5", 0] } } } : {}),
+    ...(sparse ? { "39": { class_type: "BlockSparseAttention", inputs: { model: ["37", 0], selection: "sol-attn", "selection.tau": LTX25_SPARSE.tau, start_percent: LTX25_SPARSE.startPercent, end_percent: 1, dense_blocks: "", min_tokens: LTX25_SPARSE.minTokens, extra_tokens: LTX25_SPARSE.extraTokens, sink_conditioning: "exact_kv_and_rows", verbose: true } } } : {}),
+    ...(computeOnCards ? { "38": { class_type: "OffloadComputeOnCards", inputs: { model: [attended, 0], ...(computeSkip ? { skip_devices: computeSkip } : {}) } } } : {}),
     "6": multicard
       ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: videoVae, device: vaeDevice } }
       : poolVvramGb > 0
@@ -212,7 +243,7 @@ export function buildLtx25I2V({
     "13": { class_type: "LTXVImgToVideoInplace", inputs: { strength: i2vStrengthBase, bypass: false, vae: ["6", 0], image: ["3", 0], latent: ["12", 0] } },
     "14": { class_type: "LTXVEmptyLatentAudio", inputs: { frames_number: length, frame_rate: frameRate, batch_size: 1, audio_vae: ["7", 0] } },
     "15": { class_type: "LTXVConcatAVLatent", inputs: { video_latent: ["13", 0], audio_latent: ["14", 0] } },
-    "16": { class_type: "LTXVDualCFGGuider", inputs: { video_cfg: 1, audio_cfg: 1, model: ["5", 0], positive: [cond, 0], negative: [cond, 1] } },
+    "16": { class_type: "LTXVDualCFGGuider", inputs: { video_cfg: 1, audio_cfg: 1, model: [dit, 0], positive: [cond, 0], negative: [cond, 1] } },
     "17": { class_type: "KSamplerSelect", inputs: { sampler_name: "euler_ancestral" } },
     "18": { class_type: "RandomNoise", inputs: { noise_seed: seed } },
     "19": { class_type: "ManualSigmas", inputs: { sigmas: LTX25_BASE_SIGMAS } },
@@ -222,7 +253,7 @@ export function buildLtx25I2V({
     "22": { class_type: "LTXVLatentUpsampler", inputs: { samples: ["21", 0], upscale_model: ["8", 0], vae: ["6", 0] } },
     "23": { class_type: "LTXVImgToVideoInplace", inputs: { strength: i2vStrengthRefine, bypass: false, vae: ["6", 0], image: ["3", 0], latent: ["22", 0] } },
     "24": { class_type: "LTXVConcatAVLatent", inputs: { video_latent: ["23", 0], audio_latent: ["21", 1] } },
-    "25": { class_type: "LTXVDualCFGGuider", inputs: { video_cfg: 1, audio_cfg: 1, model: ["5", 0], positive: [cond, 0], negative: [cond, 1] } },
+    "25": { class_type: "LTXVDualCFGGuider", inputs: { video_cfg: 1, audio_cfg: 1, model: [dit, 0], positive: [cond, 0], negative: [cond, 1] } },
     "26": { class_type: "KSamplerSelect", inputs: { sampler_name: "euler_ancestral" } },
     "27": { class_type: "RandomNoise", inputs: { noise_seed: seed + 1 } },
     "28": { class_type: "ManualSigmas", inputs: { sigmas: LTX25_REFINE_SIGMAS } },
@@ -232,11 +263,80 @@ export function buildLtx25I2V({
     "30": { class_type: "LTXVSeparateAVLatent", inputs: { av_latent: [multicard ? "36" : "29", 0] } },
     // ---- decode + mux (template tile params) ----
     "31": framesDevice
-      ? { class_type: "OffloadVAEDecodeTiledOnCards", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, frames_device: framesDevice, samples: ["30", 0], vae: ["6", 0] } }
+      ? { class_type: "OffloadVAEDecodeTiledOnCards", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, frames_device: framesDevice, ...(decodeDevices ? { decode_devices: decodeDevices } : {}), samples: ["30", 0], vae: ["6", 0] } }
       : { class_type: "VAEDecodeTiled", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, samples: ["30", 0], vae: ["6", 0] } },
     "32": { class_type: "LTXVAudioVAEDecode", inputs: { samples: ["30", 1], audio_vae: ["7", 0] } },
     "33": { class_type: "CreateVideo", inputs: { fps: frameRate, bit_depth: 8, images: ["31", 0], audio: ["32", 0] } },
     "34": { class_type: "SaveVideo", inputs: { filename_prefix: filenamePrefix, format: "auto", codec: "auto", video: ["33", 0] } },
   };
   return g;
+}
+
+/**
+ * mergeLtx25Batch: ONE graph that makes several clips under the card-only placement, from the single-clip graphs buildLtx25I2V built for them (same
+ * geometry, same placement), so the text encoder and the DiT are loaded once for all of them. The loaders, the sampler settings and the two release
+ * nodes are shared:
+ *   every prompt is encoded, then OffloadFreeAfterEncode (node 35) takes the encoder off the cards once and hands each clip its conditioning;
+ *   every clip is sampled (both stages), then OffloadFreeForDecode (node 36) takes the DiT off the cards once and hands each clip its latent;
+ *   the clips are decoded and saved one after another: each decode waits for the clip before it (its `after` input), so the frames of two clips at most
+ *   are on the frames' card at once. A decode on several cards keeps its VAE copies for the next clip's decode (`keep_replicas`); the last one drops them.
+ * A clip's own nodes carry its number (node 20 of the second clip is "20c2"; ltx25BatchNodeId); the shared ones keep the single-clip ids. One to
+ * LTX25_BATCH_MAX graphs (the release nodes' extra inputs: MANY_CLIPS in the pack), each a multicard graph (it has nodes 35 and 36: the stock and pooled
+ * graphs keep the encoder in system RAM and have nothing to share). A clip whose negative prompt is the first clip's shares that clip's encode, and every
+ * clip saves under its own prefix. One graph is returned as it is.
+ */
+export const LTX25_BATCH_MAX = 8;
+const LTX25_BATCH_SHARED = new Set(["4", "5", "6", "7", "8", "17", "19", "26", "28", "35", "36", "37", "38", "39"]);
+export const ltx25BatchNodeId = (id, index) => (LTX25_BATCH_SHARED.has(String(id)) ? String(id) : `${id}c${index + 1}`);
+export function mergeLtx25Batch(graphs) {
+  if (!Array.isArray(graphs) || graphs.length < 1 || graphs.length > LTX25_BATCH_MAX) {
+    throw new Error(`mergeLtx25Batch: 1 to ${LTX25_BATCH_MAX} clips make one graph, got ${Array.isArray(graphs) ? graphs.length : typeof graphs}`);
+  }
+  for (const graph of graphs) {
+    if (graph?.["35"]?.class_type !== "OffloadFreeAfterEncode" || graph?.["36"]?.class_type !== "OffloadFreeForDecode") {
+      throw new Error("mergeLtx25Batch: every clip must be a card-only (multicard) LTX-2.5 graph, with the encoder release (node 35) and the decode release (node 36)");
+    }
+  }
+  if (graphs.length === 1) return graphs[0];
+  const out = {};
+  graphs.forEach((graph, index) => {
+    for (const [id, node] of Object.entries(graph)) {
+      if (LTX25_BATCH_SHARED.has(id) && index > 0) continue;
+      const inputs = {};
+      for (const [key, value] of Object.entries(node.inputs)) {
+        const link = Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && value[0] in graph;
+        if (!link) { inputs[key] = value; continue; }
+        const [from, slot] = value;
+        // a clip reads its own pair of the encoder release's outputs and its own latent of the decode release's
+        inputs[key] = [ltx25BatchNodeId(from, index), from === "35" ? 2 * index + slot : from === "36" ? index + slot : slot];
+      }
+      out[ltx25BatchNodeId(id, index)] = { class_type: node.class_type, inputs };
+    }
+  });
+  graphs.forEach((graph, index) => {
+    const save = out[ltx25BatchNodeId("34", index)];
+    save.inputs.filename_prefix = `${save.inputs.filename_prefix}_c${index + 1}`;
+    const tiled = out[ltx25BatchNodeId("31", index)];
+    if (tiled.class_type === "OffloadVAEDecodeTiledOnCards" && tiled.inputs.decode_devices && index < graphs.length - 1) tiled.inputs.keep_replicas = true;
+    if (index === 0) return;
+    const n = index + 1;
+    out["35"].inputs[`positive_${n}`] = [ltx25BatchNodeId("11", index), 0];
+    out["35"].inputs[`negative_${n}`] = [ltx25BatchNodeId("11", index), 1];
+    out["36"].inputs[`samples_${n}`] = [ltx25BatchNodeId("29", index), 0];
+    const decode = out[ltx25BatchNodeId("31", index)];
+    if (decode.class_type === "OffloadVAEDecodeTiledOnCards") decode.inputs.after = [ltx25BatchNodeId("33", index - 1), 0];
+    // the same negative prompt is encoded once
+    const mine = ltx25BatchNodeId("10", index), first = ltx25BatchNodeId("10", 0);
+    if (out[mine].inputs.text === out[first].inputs.text) {
+      delete out[mine];
+      out[ltx25BatchNodeId("11", index)].inputs.negative = [first, 0];
+    }
+  });
+  return out;
+}
+
+/** buildLtx25Batch: mergeLtx25Batch over buildLtx25I2V for `clips` = [{ imagePath, prompt, seed, filenamePrefix, negative? }]; the other options are buildLtx25I2V's, shared by every clip. */
+export function buildLtx25Batch({ clips, ...common } = {}) {
+  if (!Array.isArray(clips)) throw new Error(`buildLtx25Batch: clips must be an array, got ${typeof clips}`);
+  return mergeLtx25Batch(clips.map((clip) => buildLtx25I2V({ ...common, ...clip })));
 }
