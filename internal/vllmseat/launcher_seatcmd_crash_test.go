@@ -87,6 +87,9 @@ function Get-ScheduledTask {
     return [pscustomobject]@{ State = 'Ready' }
   }
   if ($global:Scn -eq 'task-ended-early') { return [pscustomobject]@{ State = 'Ready' } }
+  # An unload of a seat that was up: its engine is gone, so its start task has ended. seat-cmdstop.ps1 reads this state
+  # (a start task still running with the port silent is a launch in progress, which it does not report as stopped).
+  if ($global:Scn -like 'cmdstop*') { return [pscustomobject]@{ State = 'Ready' } }
   if ($global:Scn -eq 'live-launcher') { return [pscustomobject]@{ State = 'Running' } }
   if ($global:Probes -ge 3) { return [pscustomobject]@{ State = 'Ready' } }
   return [pscustomobject]@{ State = 'Running' }

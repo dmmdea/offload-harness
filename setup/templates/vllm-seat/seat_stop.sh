@@ -48,6 +48,32 @@ PAT="vllm serve .*--port $PORT"
 # unload by 8 minutes holding 1.8 / 12 / 3.5 GB on three cards with the port free, so llama-swap saw a clean
 # stop and the next start waited on cards nobody was using. Capture the tree FIRST, then kill it all.
 descendants() { local p; for p in $(pgrep -P "$1" 2>/dev/null); do echo "$p"; descendants "$p"; done; }
+# A LAUNCH IN PROGRESS is stopped too. seat_fg.sh prepares for 40 to 150 s before it becomes `vllm serve`, and in that time
+# nothing matches PAT: a stop that arrived then stopped nothing, and the engine came up after it, tracked by nobody
+# (seat_fg.sh, THE LAUNCH MARKER, has the incident). The launcher leaves its pid and start time in a file named by the engine
+# port. A live process with that pid AND that start time whose command line is still seat_fg.sh is a launch of this port that
+# has not become the engine yet: it is frozen first (so it starts nothing more and cannot reach its exec), then killed with
+# everything it started. The MP server it may have started is not its child and is stopped below, by unit and by port, as
+# always. A launcher that became the engine between the look and the signal is the API server, killed here, and its workers
+# are the orphans reaped below. Not when seat_fg.sh itself runs this script (its crash cleanup, SEAT_STOP_ATTACHED): that
+# launcher is the caller, and its marker is left alone.
+LAUNCH_MARK="${SEAT_LAUNCH_MARK:-${SEAT_WORKDIR:-$HERE}/seat-launching-$PORT}"
+proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+# The process the marker names, still running: same pid, same start time, and not a zombie awaiting its parent.
+launcher_live() { [ -n "$2" ] && [ "$(proc_start "$1")" = "$2" ] && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != Z ]; }
+if [ -z "${SEAT_STOP_ATTACHED:-}" ] && [ -r "$LAUNCH_MARK" ]; then
+  lpid=""; lstart=""; read -r lpid lstart < "$LAUNCH_MARK" 2>/dev/null
+  case "$lpid" in ''|*[!0-9]*) lpid="" ;; esac
+  if [ -n "$lpid" ] && launcher_live "$lpid" "$lstart" && ps -o args= -p "$lpid" 2>/dev/null | grep -q 'seat_fg\.sh'; then
+    echo "seat_stop: a launch of this seat is in progress (launcher pid $lpid, not the engine yet) — ending it, so no engine comes up after this stop"
+    kill -STOP "$lpid" 2>/dev/null
+    LKIDS="$(descendants "$lpid" | tr '\n' ' ')"
+    kill -KILL "$lpid" $LKIDS 2>/dev/null
+    for _ in $(seq 1 $(( WAIT * 2 ))); do launcher_live "$lpid" "$lstart" || break; sleep 0.5; done
+    launcher_live "$lpid" "$lstart" && echo "seat_stop: WARN the launcher $lpid is still alive ${WAIT} s after SIGKILL"
+  fi
+  rm -f "$LAUNCH_MARK"
+fi
 TREE=""
 for api in $(pgrep -f "$PAT" 2>/dev/null); do TREE="$TREE $(descendants "$api" | tr '\n' ' ')"; done
 pkill -f "$PAT" 2>/dev/null

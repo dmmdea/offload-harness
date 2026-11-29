@@ -151,7 +151,10 @@ func TestSeatStubsRefuseASeatTheyCannotServe(t *testing.T) {
 // Models is "port=id,port=id", or "none" for a world where nothing answers. In mode "start" a served port answers /health
 // twice, then stops; the seat's start task is Running throughout, so a stub that exits after the silence skips the crash
 // cleanup (a live launcher owns the seat) and the stop task is never started. In mode "stop" a served port keeps answering
-// /health, so a stop stub that watches the wrong port never sees the seat go quiet. Every call is written to the call log.
+// /health, so a stop stub that watches the wrong port never sees the seat go quiet; no task is running there (the seat's
+// start task has ended, so nothing is being launched) and the stop task's last start is "now", so the stop stub, which
+// reports a stop only once the start task has ended and its stop task has begun, sees both. Every call is written to the
+// call log.
 const seatTableDriver = `param([string]$Stub, [string]$Seat, [string]$Calls, [string]$Mode, [string]$Models)
 $ErrorActionPreference = 'Continue'
 $global:CallLog = $Calls
@@ -166,7 +169,8 @@ function Get-Date { param([string]$Format) if ($Format) { return $global:Clock.T
 function Note([string]$m) { Add-Content -Path $global:CallLog -Value $m }
 function Start-Sleep { param($Seconds) $global:Clock = $global:Clock.AddSeconds([double]$Seconds) }
 function Start-ScheduledTask { [CmdletBinding()] param([string]$TaskName) Note "start-task $TaskName" }
-function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) return [pscustomobject]@{ State = 'Running' } }
+function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) if ($global:Mode -eq 'stop') { return [pscustomobject]@{ State = 'Ready' } }; return [pscustomobject]@{ State = 'Running' } }
+function Get-ScheduledTaskInfo { [CmdletBinding()] param([string]$TaskName) return [pscustomobject]@{ LastRunTime = $global:Clock; LastTaskResult = 0 } }
 function Invoke-RestMethod {
   [CmdletBinding()] param([string]$Uri, [int]$TimeoutSec)
   Note "get $Uri"
