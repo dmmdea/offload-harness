@@ -198,6 +198,22 @@ function defaultReclear() {
   return Array.isArray(list) && list.length > 0 && leaseDevices().length > 0;
 }
 
+// The watch DURING a render (withGpuSlot): how often a job reads its lease's list against /running while it
+// runs. GPU_LEASE_RECLEAR_SEC changes the period; 0 turns the watch off (the clear before the job stays).
+const RECLEAR_EVERY_MS = 15_000;
+export function reclearPeriodMs(raw = process.env.GPU_LEASE_RECLEAR_SEC) {
+  if (raw === undefined || String(raw).trim() === "") return RECLEAR_EVERY_MS;
+  const s = Number(raw);
+  return Number.isFinite(s) && s >= 0 ? Math.round(s * 1000) : RECLEAR_EVERY_MS;
+}
+
+// repeatUnref: call f every ms until the returned function is called. The timer never holds the event loop.
+function repeatUnref(ms, f) {
+  const t = setInterval(f, ms);
+  if (typeof t.unref === "function") t.unref();
+  return () => clearInterval(t);
+}
+
 // withTimeout: every network call here needs its own deadline. Node's fetch has NO
 // default request timeout, so a socket that accepts and then stalls would hang the
 // drain — and with it the render — indefinitely, regardless of any timeoutMs we track.
@@ -381,6 +397,10 @@ export async function quiesceLlamaSwap(ids, {
 // Called ONCE PER LEASE, not per job — withGpuSlot enforces that via claimLeaseUnload.
 // Errors are reported through `log` rather than swallowed: silently unloading nothing
 // leaves the render to OOM against a full card.
+//
+// RESOLVES TO the ids it unloaded when every per-model unload was accepted, and to undefined on every
+// other path (nothing resident, a read that failed, the unload-all fallback). The watch during a render
+// (withGpuSlot) reads that to say which model it took off the lease's cards.
 export async function freeLlamaSwap(api = process.env.LLAMA_SWAP_API || "http://localhost:11436", opts = {}) {
   const {
     quiesce = quiesceLlamaSwap, drainTimeoutMs = 60_000, requestTimeoutMs = 10_000,
@@ -470,7 +490,7 @@ export async function freeLlamaSwap(api = process.env.LLAMA_SWAP_API || "http://
       failures.push(id);
     }
   }));
-  if (failures.length === 0) return;
+  if (failures.length === 0) return loaded;
 
   // GET /unload is total: it ignores which model was asked for. It may run only when nothing that
   // has to stay is resident: the memory stack, and (under a card lease) every seat the wrapper
@@ -589,6 +609,10 @@ export async function withGpuSlot(opts, fn) {
     claimUnload = claimLeaseUnload,
     // reclear: should a job that lost the election check the lease's list again (see the unload below)?
     reclear = defaultReclear,
+    // reclearEveryMs / every: the watch during the render (see DURING A RENDER below); 0 = no watch. `every` is
+    // injectable for tests only.
+    reclearEveryMs = reclearPeriodMs(),
+    every = repeatUnref,
     checkLease = checkInheritedLease,
     tailLog = tailComfyLog,
     resolveExit = resolveIdleExit,
@@ -633,8 +657,34 @@ export async function withGpuSlot(opts, fn) {
   let report = null;
   let failed = false;
   let cleaning = false;
+  // The watch during the render: its stop function, the tick in flight and the lines it has already said.
+  let stopWatch = () => {};
+  let tickRun = null;
+  let ticking = false;
+  const said = new Set();
+  const watchLog = (m) => { if (!said.has(m)) { said.add(m); console.error(m); } };
+  const watchTick = async () => {
+    if (ticking || cleaning) return; // one at a time, and never under the cleanup
+    ticking = true;
+    try {
+      if (lease && !checkLease(lease)) return; // fenced out: this process may not unload anything any more
+      // A request in flight on the model gets one period to finish, not the first clear's minute: the model is
+      // sitting on a card the render is using.
+      const gone = await freeLS(undefined, { log: watchLog, drainTimeoutMs: reclearEveryMs });
+      if (Array.isArray(gone) && gone.length > 0) {
+        const one = gone.length === 1;
+        console.error(`GPU-LEASE-RECLEAR: ${gone.join(", ")} ${one ? "was" : "were"} loaded on this lease's card(s) while the render was running and ${one ? "was" : "were"} unloaded; a request still in flight on ${one ? "it" : "them"} was cut`);
+      }
+    } catch (e) {
+      watchLog(`GPU-LEASE-RECLEAR: the check failed (${e && e.message}); the render goes on`);
+    } finally {
+      ticking = false;
+    }
+  };
   const cleanup = async () => {
     if (cleaning) return; cleaning = true;
+    stopWatch();
+    if (tickRun) { try { await tickRun; } catch {} }
     if (comfyManaged) {
       // ALWAYS, kept or not: a kept instance outlives this runner, and what it still holds is what the
       // next lease's family is loaded beside. Only a free that reported failure leaves the family
@@ -720,6 +770,20 @@ export async function withGpuSlot(opts, fn) {
         // Said, never fatal: a bookkeeping fault must not fail a render that would have worked.
         console.error(`COMFY-FAMILY-WARN: could not settle the instance's family (${e && e.message}); the job runs, and the end-of-run free still follows`);
       }
+    }
+    // DURING A RENDER (2026-11-29). The clear above happens once, before ComfyUI starts, and the load fence
+    // stops only requests that reach it after the lease came up. A request that was already inside llama-swap
+    // is past the fence, and llama-swap starts its model the moment the model it waited behind is gone, which
+    // is this lease's own unload. A 2.3 GiB speech model loaded that way on a compute card 41 s after the
+    // clear, under a 5 s clip that had the room for it; a 20 s 1080p clip does not (its cards peak at 14.4 and
+    // 15.3 of 15.9 GiB). So a job under a lease that can say what may leave (the between-renders predicate)
+    // reads its list against /running once more just before it submits, and then every period while it runs.
+    // A card that is still clear costs two reads. A listed model found resident is unloaded after at most
+    // one period of grace, which cuts a request in flight on it, as the lease's first unload does; the line
+    // GPU-LEASE-RECLEAR names it.
+    if (mayUnload && reclearEveryMs > 0 && reclear()) {
+      await watchTick();
+      stopWatch = every(reclearEveryMs, () => { if (!ticking && !cleaning) tickRun = watchTick(); });
     }
     try {
       beat("GPU work starting: the slot is ready and ComfyUI is up", { force: true });
