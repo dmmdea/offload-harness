@@ -2,7 +2,7 @@
 
 ComfyUI loads this folder through render/comfyui-ext/extra_model_paths.yaml (its `custom_nodes` key),
 which render/wan-multicard.mjs passes with --extra-model-paths-config. It is never copied into the
-shared install. Six parts:
+shared install. Seven parts:
 
 1. A READ-ONLY safetensors reader, active only when the harness sets OFFLOAD_RO_LOAD=1 in the
    ComfyUI process. Stock ComfyUI (dynamic VRAM off, which --gpu-only implies) opens a safetensors file
@@ -60,8 +60,12 @@ shared install. Six parts:
    the placement when a weight is left in host RAM. That path is for a plain-float encoder (bf16, fp16, fp32, no
    quantization marker), which every image and edit recipe row names. A quantized encoder (the LTX-2.5 int8
    convrot Gemma) loads through ComfyUI's own quantized layers, which this path was never measured with, so it keeps
-   the build this node always made: on the CPU from the read-only map, placed at once, and the host-weight check
-   after the placement. A plain file whose tensors are not the read-only map's is refused (OFFLOAD-TE-NOMAP).
+   the build this node always made: off the cards from the read-only map, placed at once, and the host-weight check
+   after the placement. Its quantized weights are the map's tensors as they are (10.15 of that encoder's 14.3 GiB);
+   its plain tensors are copied into built ones, which is host memory until the placement (1.89 GiB, the token
+   table), and the build line says that figure. A plain file whose tensors are not the read-only map's is refused
+   (OFFLOAD-TE-NOMAP). An encoder placed over more than one card then runs each of its layers on the card that
+   stores it (_LayerRouter), as part 7 does for a DiT.
 
 4. OffloadFreeAfterEncode, a pass-through of the positive and negative CONDITIONING that takes the text
    encoder off every card (the LTX-2.5 card-only graph: the 14.3 GiB Gemma encoder and the 20 GiB int8 DiT do
@@ -97,6 +101,21 @@ shared install. Six parts:
    one at a time, so the clip is never whole in system RAM. It refuses a clip whose frames the card cannot
    hold (OFFLOAD-DECODE-NOFIT) instead of falling back to system RAM. The result differs from the stock
    node's only in where the clamp to [0, 1] falls (per tile here, after the blend there).
+   With `decode_devices` the temporal tiles are decoded on several cards at once: the VAE on its own card and a
+   copy of it on every card named take the tiles from one queue (a copy lives for one decode, or, with
+   `keep_replicas`, until a later decode of the same graph drops it). A failure there falls back to the one-card
+   decode and says OFFLOAD-DECODE-ONE-CARD.
+
+7. OffloadComputeOnCards, which makes every transformer block of a DiT that DisTorch2 split over cards run on
+   the card that stores it. One compute card would otherwise receive the weights of every block stored elsewhere
+   at every sampler step. The node puts a router on each block: the block's inputs cross to its card, the block
+   runs there with torch's current CUDA device switched to it (comfy_kitchen's kernels run on the current
+   device), and the last block's output returns to the card the pass began on. A card named in `skip_devices`
+   (a display card) stores blocks and never computes: its blocks run on the card the pass is on.
+
+Parts 2 and 4 take up to MANY_CLIPS latents or conditioning pairs, so one graph can encode every prompt of a
+batch of clips, sample every clip and then decode them, with the encoder and the DiT loaded once. Part 1 also
+pages a mapped file of 1 GiB or more in ahead of its copy to the cards (OFFLOAD_RO_TOUCH=0 turns that off).
 """
 import gc
 import json
@@ -104,6 +123,7 @@ import logging
 import mmap
 import os
 import struct
+import threading
 import time
 import warnings
 
@@ -114,14 +134,77 @@ DECODE_SHARE_OF_ESTIMATE = 0.85
 # Used when the VAE gives no estimate (a graph that wires no VAE in).
 DECODE_FALLBACK_GIB = 10.2
 
+# The most clips one graph samples before it decodes any (the gates' extra inputs and outputs are named samples_2..N, positive_2..N, negative_2..N).
+MANY_CLIPS = 8
+
+
+class _AnyType(str):
+    """An input type that accepts any output (ComfyUI compares link types with !=)."""
+
+    def __ne__(self, other):
+        return False
+
+
+_ANY = _AnyType("*")
+
+
 def _say(message):
     # ComfyUI's console goes to the harness's log file; one prefix makes every line findable.
     logging.info("[offload_multicard] %s", message)
 
 
+
 # ---------------------------------------------------------------------------------------------
 # 1. the read-only safetensors reader
 # ---------------------------------------------------------------------------------------------
+
+# A mapped weight file is touched ahead of its copy to the cards from this size up (a VAE or an upscaler is copied before a thread would start).
+TOUCH_AHEAD_MIN_BYTES = 1024 ** 3
+TOUCH_AHEAD_THREADS = 8
+TOUCH_AHEAD_CHUNK = 64 * 1024 * 1024
+
+
+def _touch_ahead(view, shown):
+    """Reads one byte of every page of a mapped weight file from a few threads, in file order, while the caller goes on to build the model.
+    The first read of a mapped page is a page fault even when the file is in the OS cache, and one thread copying a fresh mapping to a card
+    pays them one by one: measured on a 16 GiB card over 8 PCIe lanes, 1.7 GiB/s from a fresh mapping against 6.1 GiB/s once its pages were
+    touched (the card's own rate from pinned memory is 6.4), and eight threads touch 6.4 GiB/s. Nothing is copied: the pages are the OS
+    cache's own, mapped read-only, so this adds no anonymous memory and no commit. OFFLOAD_RO_TOUCH=0 turns it off."""
+    size = len(view)
+    if size < TOUCH_AHEAD_MIN_BYTES or os.environ.get("OFFLOAD_RO_TOUCH") == "0":
+        return
+    try:
+        import numpy
+        pages = numpy.frombuffer(view, dtype=numpy.uint8)
+    except Exception as err:  # noqa: BLE001 (the copy still works without it, at the slower rate)
+        _say(f"read-only map of {shown}: not touched ahead ({type(err).__name__}: {err})")
+        return
+    starts = iter(range(0, size, TOUCH_AHEAD_CHUNK))
+    gate = threading.Lock()
+    began = time.time()
+    left = [TOUCH_AHEAD_THREADS]
+
+    def touch():
+        try:
+            while True:
+                with gate:
+                    start = next(starts, None)
+                if start is None:
+                    return
+                # numpy sums a strided view without the interpreter lock, so the threads fault their pages side by side
+                int(pages[start:start + TOUCH_AHEAD_CHUNK:4096].sum())
+        except Exception as err:  # noqa: BLE001 (a thread that stops leaves its pages to the copy)
+            _say(f"read-only map of {shown}: a touch-ahead thread stopped ({type(err).__name__}: {err})")
+        finally:
+            with gate:
+                left[0] -= 1
+                done = left[0] == 0
+            if done:
+                _say(f"read-only map of {shown}: {size / GIB:.2f} GiB touched ahead in {time.time() - began:.1f} s by {TOUCH_AHEAD_THREADS} threads")
+
+    for n in range(TOUCH_AHEAD_THREADS):
+        threading.Thread(target=touch, name=f"offload-touch-{n}", daemon=True).start()
+
 
 def _install_readonly_loader():
     import torch
@@ -178,6 +261,7 @@ def _install_readonly_loader():
             setattr(tensor.untyped_storage(), "_offload_ro_refs", (mapped, view))
             state[name] = tensor
         _say(f"read-only map of {shown}: {len(state)} tensors, {len(mapped) / GIB:.2f} GiB")
+        _touch_ahead(view, shown)
         return state, metadata
 
     def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
@@ -328,14 +412,23 @@ class OffloadFreeForDecode:
     def INPUT_TYPES(cls):
         return {
             "required": {"samples": ("LATENT",)},
-            "optional": {"vae": ("VAE",), "save_prefix": ("STRING", {"default": ""}), "check": ("BOOLEAN", {"default": True})},
+            "optional": {"vae": ("VAE",), "save_prefix": ("STRING", {"default": ""}), "check": ("BOOLEAN", {"default": True}),
+                         **{f"samples_{n}": ("LATENT",) for n in range(2, MANY_CLIPS + 1)}},
         }
 
-    RETURN_TYPES = ("LATENT",)
+    # the first output is `samples`; the others hand back samples_2..samples_N of a graph that samples several clips before it decodes any
+    RETURN_TYPES = ("LATENT",) * MANY_CLIPS
     FUNCTION = "free"
     CATEGORY = "offload"
 
-    def free(self, samples, vae=None, save_prefix="", check=True):
+    def free(self, samples, vae=None, save_prefix="", check=True, **more):
+        rest = tuple(more.get(f"samples_{n}") for n in range(2, MANY_CLIPS + 1))
+        result = self._free(samples, vae, save_prefix, check)
+        result["result"] = result["result"] + rest
+        return result
+
+    def _free(self, samples, vae=None, save_prefix="", check=True):
+        _REPLICAS.clear()  # a decode of an earlier graph that failed may have left its VAE copies on the cards
         ui = {}
         saved = ""
         if save_prefix:
@@ -409,7 +502,11 @@ def _gib_line(totals):
 
 
 def _on_map(tensor):
-    # a tensor cut from the read-only map (or a view of one, or a Parameter wrapping one) shares the storage the reader tagged
+    # a tensor cut from the read-only map (or a view of one, or a Parameter wrapping one) shares the storage the reader tagged. A quantized
+    # weight is a wrapper with no storage of its own around the tensor it stores (comfy_kitchen's QuantizedTensor._qdata), and that one is
+    # the map's: read through the wrapper, or every int8 weight counts as a host copy (the first figure this printed, 12.04 GiB of a 14.28 GiB
+    # encoder, was 10.15 GiB of those; the process's private bytes rose 2.3 GiB while it was built)
+    tensor = getattr(tensor, "_qdata", tensor)
     return getattr(tensor.untyped_storage(), "_offload_ro_refs", None) is not None
 
 
@@ -464,6 +561,61 @@ def _check_filled(module, clip_name):
     return cast
 
 
+def _encoder_layers(model):
+    """The transformer layers of a text encoder: the module list that holds the most weight bytes (the language model's own stack, not a
+    vision tower's or a connector's), or None when the model has no list of more than one module."""
+    import torch
+    best, best_bytes = None, 0
+    for module in model.modules():
+        if isinstance(module, torch.nn.ModuleList) and len(module) > 1:
+            size = sum(tensor.nbytes for tensor in module.parameters())
+            if size > best_bytes:
+                best, best_bytes = module, size
+    return best
+
+
+class _LayerRouter:
+    """Runs each layer of a text encoder that is split over cards on the card that stores it. The encoder's own forward computes on one card
+    and casts the weights of every layer stored elsewhere to it, which copies that layer between cards at every prompt. Measured on the
+    14.3 GiB int8 Gemma split 7.0 / 7.3 GiB over two 16 GiB cards: four prompts encoded in 18 s that way and in 14 s this way, and the clips
+    came out bit for bit the same. Here a layer's inputs cross
+    to the layer's card instead (a few MiB), the layer runs there, and its outputs come back to the card the pass is on, so everything
+    outside the layer sees the tensors where it saw them before."""
+
+    def __init__(self, layers):
+        self.layers = list(layers)
+        self.last = len(self.layers) - 1
+        self.homes = [_block_home(layer) for layer in self.layers]
+        self.memo = {}
+        for index, layer in enumerate(self.layers):
+            layer.forward = self.routed(index, layer.forward)
+
+    def routed(self, index, stock):
+        home = self.homes[index]
+
+        def forward(*args, **kwargs):
+            import torch
+            if index == 0:
+                self.memo.clear()
+            hidden = kwargs.get("x", args[0] if args else None)
+            here = getattr(hidden, "device", None)
+            if home is None or here is None or here.type != "cuda" or home == here:
+                out = stock(*args, **kwargs)
+            else:
+                # the hidden state is new at every layer, so it is not memoised; the mask, the positions and a shared key/value pair are the
+                # same objects at every layer and cross once per pass
+                moved_args = tuple(_on_card(item, home, None if item is hidden else self.memo) for item in args)
+                moved_kwargs = {name: _on_card(item, home, None if item is hidden else self.memo) for name, item in kwargs.items()}
+                # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the layer's card for the call
+                with torch.cuda.device(home.index):
+                    out = stock(*moved_args, **moved_kwargs)
+                out = _on_card(out, here, None)
+            if index == self.last:
+                self.memo.clear()
+            return out
+        return forward
+
+
 class OffloadCLIPLoaderDisTorch2:
     """CLIP loader. Builds the text encoder on `meta`, fills it from the read-only map, then places its blocks on the cards
     `expert_mode_allocations` names (DisTorch2). No weight is ever copied into host RAM."""
@@ -485,6 +637,7 @@ class OffloadCLIPLoaderDisTorch2:
 
         if not str(expert_mode_allocations).strip():
             raise ValueError("OFFLOAD-TE-NOSPLIT: expert_mode_allocations is empty, so this would build the whole encoder on one card, which is what this node exists to avoid")
+        _REPLICAS.clear()  # a graph that failed between two decodes left its VAE copies on the cards
         import comfy.sd
 
         stock = _stock_clip_loader()()
@@ -502,7 +655,7 @@ class OffloadCLIPLoaderDisTorch2:
             if kind == "quantized":
                 # not measured on the meta path (a quantized encoder loads through ComfyUI's own quantized layers): it keeps the build this
                 # node always made, on the CPU from the read-only map and placed at once, with the host-weight check after the placement
-                _say(f"text encoder {clip_name}: {reason}, so it is built off the cards as before (staged in host RAM while it is built), not on meta")
+                _say(f"text encoder {clip_name}: {reason}, so it is built off the cards as before, not on meta: its quantized weights stay the read-only map's pages, its plain tensors are copied into host memory until the placement")
             seen["mode"] = "meta" if kind == "plain" else "host"
             return original_states(state_dicts, *args, **kwargs)
 
@@ -549,7 +702,9 @@ class OffloadCLIPLoaderDisTorch2:
             _say(f"text encoder {clip_name} filled from the read-only map: {_gib_line(built)} (file pages, not host copies; "
                  f"anonymous {_host_anon_bytes(model) / 1024 ** 2:.1f} MiB, cast {cast / 1024 ** 2:.1f} MiB)")
         else:
-            _say(f"text encoder {clip_name} built: {_gib_line(built)}")
+            copied = _host_anon_bytes(model)
+            _say(f"text encoder {clip_name} built: {_gib_line(built)} (of the cpu figure, {copied / GIB:.2f} GiB is a copy in host memory and the rest "
+                 f"is the read-only map's own file pages)")
         started = time.time()
         # the load ComfyUI makes itself when the build was on the load device (comfy.sd.CLIP.__init__), now through DisTorch2's allocation
         mm.load_models_gpu([clip.patcher], force_full_load=True)
@@ -561,6 +716,11 @@ class OffloadCLIPLoaderDisTorch2:
             raise RuntimeError(
                 f"OFFLOAD-TE-HOSTWEIGHT: {host / GIB:.2f} GiB of the text encoder {clip_name} is still in host RAM after the placement "
                 f"({_gib_line(placed)}); a card-only run keeps no weight in host RAM, so it stops here")
+        layers = _encoder_layers(model)
+        if layers is not None:
+            router = _LayerRouter(layers)
+            if len({str(home) for home in router.homes if home is not None}) > 1:
+                _say(f"text encoder {clip_name}: its {len(router.layers)} layers run where they are stored: {_home_runs(dict(enumerate(router.homes)), router.last)}")
         return out
 
 
@@ -608,14 +768,24 @@ class OffloadFreeAfterEncode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"positive": ("CONDITIONING",), "negative": ("CONDITIONING",), "clip": ("CLIP",)}}
+        more = {}
+        for n in range(2, MANY_CLIPS + 1):
+            more[f"positive_{n}"] = ("CONDITIONING",)
+            more[f"negative_{n}"] = ("CONDITIONING",)
+        return {"required": {"positive": ("CONDITIONING",), "negative": ("CONDITIONING",), "clip": ("CLIP",)}, "optional": more}
 
-    RETURN_TYPES = ("CONDITIONING", "CONDITIONING")
-    RETURN_NAMES = ("positive", "negative")
+    # outputs 0 and 1 are `positive` and `negative`; 2 and 3 are positive_2 and negative_2, and so on: a graph of several clips encodes every prompt
+    # before the one release, because the encoder is spent after it
+    RETURN_TYPES = ("CONDITIONING",) * (2 * MANY_CLIPS)
+    RETURN_NAMES = ("positive", "negative") + tuple(f"{side}_{n}" for n in range(2, MANY_CLIPS + 1) for side in ("positive", "negative"))
     FUNCTION = "release"
     CATEGORY = "offload"
 
-    def release(self, positive, negative, clip):
+    def release(self, positive, negative, clip, **more):
+        rest = tuple(more.get(f"{side}_{n}") for n in range(2, MANY_CLIPS + 1) for side in ("positive", "negative"))
+        return self._release(positive, negative, clip) + rest
+
+    def _release(self, positive, negative, clip):
         patcher = getattr(clip, "patcher", None)
         model = getattr(patcher, "model", None)
         if model is None:
@@ -644,8 +814,68 @@ class OffloadFreeAfterEncode:
 # 6. a tiled video decode whose frames stay on a card
 # ---------------------------------------------------------------------------------------------
 
+def _vae_replica(vae, device):
+    """A copy of a video VAE on another card, for one decode: the wrapper's fields with its own copy of the weights there. It is never registered with ComfyUI's
+    model management (nothing else may load, move or free it) and it goes when the decode drops it."""
+    import copy
+    model = vae.first_stage_model
+    patcher = getattr(model, "current_patcher", None)
+    # the model points back at its patcher, which a deep copy would drag along
+    model.current_patcher = None
+    try:
+        twin = copy.deepcopy(model)
+    finally:
+        model.current_patcher = patcher
+    twin = twin.to(device)
+    replica = copy.copy(vae)
+    replica.first_stage_model = twin
+    replica.device = device
+    replica.output_device = device
+    replica.patcher = None
+    return replica
+
+
+# (id of a VAE's model, card index) -> (that model, its copy on that card). A decode node that is told to keep its copies leaves them here for the
+# next decode of the same graph (a batch of clips decodes one clip after another with the same VAE); a node that is not, and OffloadFreeForDecode at
+# the start of every graph's decode, empty it.
+_REPLICAS = {}
+
+
+def _replica_for(vae, card):
+    model = vae.first_stage_model
+    key = (id(model), card.index)
+    hit = _REPLICAS.get(key)
+    if hit is not None and hit[0] is model:
+        return hit[1]
+    replica = _vae_replica(vae, card)
+    _REPLICAS[key] = (model, replica)
+    return replica
+
+
+def _drop_replicas():
+    import torch
+    _REPLICAS.clear()
+    gc.collect()
+    for index in _cards():
+        with torch.cuda.device(index):
+            torch.cuda.empty_cache()
+
+
+def _replica_decode_tiled(replica, piece, tile_xy, overlap_xy):
+    """VAE.decode_tiled for a replica: the same tiles on the replica's card, without the model-management call the wrapper's own method starts with."""
+    import comfy.model_management
+    with comfy.model_management.cuda_device_context(replica.device):
+        if replica.handles_tiling:
+            out = replica._decode_tiled_owned(piece, **replica._owned_tiled_args(tile_xy, tile_xy, overlap_xy, None, None))
+        else:
+            out = replica.decode_tiled_3d(piece, tile_x=tile_xy, tile_y=tile_xy, overlap=(1, overlap_xy, overlap_xy))
+    return out.movedim(1, -1)
+
+
 class OffloadVAEDecodeTiledOnCards:
-    """VAEDecodeTiled for a video VAE, one temporal tile at a time, the finished frames kept on `frames_device`."""
+    """VAEDecodeTiled for a video VAE, one temporal tile at a time, the finished frames kept on `frames_device`. With `decode_devices` naming more cards, the
+    temporal tiles are decoded on those cards at once (a copy of the VAE on each for the length of the decode, or, with `keep_replicas`, until a
+    later decode of the same graph drops them: copying the VAE to two cards takes about as long as decoding a 5 s clip's tiles)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -656,14 +886,15 @@ class OffloadVAEDecodeTiledOnCards:
             "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4}),
             "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4}),
             "frames_device": ("STRING", {"default": "cuda:0"}),
-        }}
+        }, "optional": {"decode_devices": ("STRING", {"default": ""}), "after": (_ANY,), "keep_replicas": ("BOOLEAN", {"default": False})}}
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "decode"
     CATEGORY = "offload"
 
-    def decode(self, samples, vae, tile_size, overlap, temporal_size, temporal_overlap, frames_device):
+    def decode(self, samples, vae, tile_size, overlap, temporal_size, temporal_overlap, frames_device, decode_devices="", after=None, keep_replicas=False):
         import torch
+        del after  # it only orders the graph: this decode runs after the node that made it
         latent = samples["samples"]
         if getattr(latent, "is_nested", False):
             latent = latent.unbind()[0]
@@ -690,46 +921,276 @@ class OffloadVAEDecodeTiledOnCards:
         starts = [0] if total_t <= tile_t else list(range(0, total_t - overlap_t, tile_t - overlap_t))
         feather = frames_of(overlap_t)
 
-        started = time.time()
-        frames = None
-        weight = torch.zeros(total, device=target, dtype=torch.float32)
+        tile_xy, overlap_xy = tile_size // ratio_xy, overlap // ratio_xy
+        tiles = []
         for start in starts:
             pos = max(0, min(total_t - overlap_t, start))
-            length = min(tile_t, total_t - pos)
-            # One temporal tile, tiled in space by the VAE's own tiled decode: [batch, frames, height, width, channels] in [0, 1] on the VAE's output card.
-            piece = vae.decode_tiled(latent.narrow(2, pos, length), tile_x=tile_size // ratio_xy, tile_y=tile_size // ratio_xy, overlap=overlap // ratio_xy)
+            tiles.append((pos, min(tile_t, total_t - pos)))
+        # the cards that decode beside the VAE's own: visible cards the caller named, each once, never the VAE's card twice
+        own = torch.device(vae.device)
+        extra = []
+        for name in str(decode_devices or "").split(","):
+            name = name.strip()
+            if not name:
+                continue
+            card = torch.device(name)
+            if card.type != "cuda" or card.index is None or card.index not in _cards():
+                raise ValueError(f"OFFLOAD-DECODE-DEVICE: decode_devices must name visible cards (cuda:<n>), got {name!r} with {len(_cards())} card(s) visible")
+            if card != own and card not in extra:
+                extra.append(card)
+        extra = extra[:max(0, len(tiles) - 1)]
+
+        state = {"frames": None, "weight": torch.zeros(total, device=target, dtype=torch.float32)}
+        gate = threading.Lock()
+
+        def keep(piece, pos):
+            """Feathers one decoded temporal tile into the clip on the frames' card (one tile there at a time)."""
             at = frame_at(pos)
             count = min(piece.shape[1], total - at)
-            if frames is None:
-                shape = (batch, total) + tuple(piece.shape[2:])
-                need = 4 * batch * total * piece.shape[2] * piece.shape[3] * piece.shape[4] + 2 * 4 * piece.numel()
-                free, _ = torch.cuda.mem_get_info(target.index)
-                if need > free:
-                    raise RuntimeError(
-                        f"OFFLOAD-DECODE-NOFIT: the decoded clip is {shape[1]} frames of {shape[3]}x{shape[2]}, {need / GIB:.2f} GiB as float32 with one temporal tile beside it, "
-                        f"and {target} has {free / GIB:.2f} GiB free. The frames are kept on a card, never in system RAM, so the run stops here. cards: {json.dumps([_card_line(i) for i in _cards()])}")
-                frames = torch.zeros(shape, device=target, dtype=torch.float32)
-            ramp = torch.ones(count, device=target, dtype=torch.float32)
-            if feather < count:
-                for t in range(feather):
-                    ramp[t] *= (t + 1) / feather
-                    ramp[count - 1 - t] *= (t + 1) / feather
-            moved = piece[:, :count].to(device=target, dtype=torch.float32)
-            del piece
-            moved.mul_(ramp.view(1, -1, 1, 1, 1))
-            frames[:, at:at + count].add_(moved)
-            weight[at:at + count].add_(ramp)
-            del moved
+            with gate:
+                if state["frames"] is None:
+                    shape = (batch, total) + tuple(piece.shape[2:])
+                    need = 4 * batch * total * piece.shape[2] * piece.shape[3] * piece.shape[4] + 2 * 4 * piece.numel()
+                    free, _ = torch.cuda.mem_get_info(target.index)
+                    if need > free:
+                        raise RuntimeError(
+                            f"OFFLOAD-DECODE-NOFIT: the decoded clip is {shape[1]} frames of {shape[3]}x{shape[2]}, {need / GIB:.2f} GiB as float32 with one temporal tile beside it, "
+                            f"and {target} has {free / GIB:.2f} GiB free. The frames are kept on a card, never in system RAM, so the run stops here. cards: {json.dumps([_card_line(i) for i in _cards()])}")
+                    state["frames"] = torch.zeros(shape, device=target, dtype=torch.float32)
+                ramp = torch.ones(count, device=target, dtype=torch.float32)
+                if feather < count:
+                    for t in range(feather):
+                        ramp[t] *= (t + 1) / feather
+                        ramp[count - 1 - t] *= (t + 1) / feather
+                moved = piece[:, :count].to(device=target, dtype=torch.float32)
+                moved.mul_(ramp.view(1, -1, 1, 1, 1))
+                state["frames"][:, at:at + count].add_(moved)
+                state["weight"][at:at + count].add_(ramp)
+                del moved
+
+        def one_card():
+            for pos, length in tiles:
+                # One temporal tile, tiled in space by the VAE's own tiled decode: [batch, frames, height, width, channels] in [0, 1] on the VAE's output card.
+                piece = vae.decode_tiled(latent.narrow(2, pos, length), tile_x=tile_xy, tile_y=tile_xy, overlap=overlap_xy)
+                keep(piece, pos)
+                del piece
+
+        def many_cards():
+            """The same tiles, taken from one queue by the VAE on its own card and by a copy of it on every further card."""
+            import contextvars
+            replicas = [_replica_for(vae, card) for card in extra]
+            todo = list(tiles)
+            failed = []
+
+            def work(decode_one):
+                while not failed:
+                    with gate:
+                        if not todo:
+                            return
+                        pos, length = todo.pop(0)
+                    try:
+                        piece = decode_one(latent.narrow(2, pos, length))
+                        keep(piece, pos)
+                        del piece
+                    except BaseException as err:  # noqa: BLE001 (every failure stops the other cards and is raised below)
+                        failed.append(err)
+                        return
+
+            def on_replica(replica):
+                def decode_one(part):
+                    with torch.cuda.device(replica.device.index):
+                        return _replica_decode_tiled(replica, part, tile_xy, overlap_xy)
+                return decode_one
+
+            def in_thread(decode_one, context):
+                # ComfyUI runs a node under torch.inference_mode() and inside its execution context, and both belong to the thread that entered them: a
+                # thread started here has neither, and the VAE's in-place operations refuse an inference tensor outside inference mode.
+                with torch.inference_mode():
+                    context.run(work, decode_one)
+
+            threads = [threading.Thread(target=in_thread, args=(on_replica(r), contextvars.copy_context()), name=f"offload-decode-{r.device}", daemon=True) for r in replicas]
+            try:
+                for thread in threads:
+                    thread.start()
+                work(lambda part: vae.decode_tiled(part, tile_x=tile_xy, tile_y=tile_xy, overlap=overlap_xy))
+            finally:
+                for thread in threads:
+                    thread.join()
+                replicas.clear()
+                if failed or not keep_replicas:
+                    _drop_replicas()
+            if failed:
+                raise failed[0]
+
+        started = time.time()
+        cards_used = [str(own)]
+        if extra:
+            try:
+                many_cards()
+                cards_used += [str(card) for card in extra]
+            except Exception as err:  # noqa: BLE001 (the measured one-card decode still makes the clip; the failure is said, not hidden)
+                _say(f"OFFLOAD-DECODE-ONE-CARD: the decode on {len(extra) + 1} cards failed ({type(err).__name__}: {str(err)[:300]}); decoding again on {own} alone")
+                state["frames"] = None
+                state["weight"] = torch.zeros(total, device=target, dtype=torch.float32)
+                _drop_replicas()
+                one_card()
+        else:
+            one_card()
+        frames, weight = state["frames"], state["weight"]
         if frames is None or bool((weight <= 0).any()):
             raise RuntimeError(f"OFFLOAD-DECODE-GAP: the temporal tiles ({len(starts)} of {tile_t} latent frames, overlap {overlap_t}) left a frame of the {total} undecoded; the run stops here")
         frames.div_(weight.view(1, -1, 1, 1, 1))
-        _say(f"decoded {len(starts)} temporal tile(s) of {tile_t} latent frames (overlap {overlap_t}, feather {feather} frames) in {time.time() - started:.1f} s; "
+        _say(f"decoded {len(starts)} temporal tile(s) of {tile_t} latent frames (overlap {overlap_t}, feather {feather} frames) in {time.time() - started:.1f} s on {', '.join(cards_used)}; "
              f"{total} frames, {frames.nbytes / GIB:.2f} GiB, kept on {target}; cards: {json.dumps([_card_line(i) for i in _cards()])}")
         return (frames.reshape((-1,) + tuple(frames.shape[2:])),)
 
 
-NODE_CLASS_MAPPINGS = {"OffloadFreeForDecode": OffloadFreeForDecode, "OffloadCLIPLoaderDisTorch2": OffloadCLIPLoaderDisTorch2, "OffloadFreeAfterEncode": OffloadFreeAfterEncode, "OffloadVAEDecodeTiledOnCards": OffloadVAEDecodeTiledOnCards}
+# ---------------------------------------------------------------------------------------------
+# 7. run each block of a split DiT on the card that stores it
+# ---------------------------------------------------------------------------------------------
+
+def _block_home(block):
+    """The card that holds most of this block's weight bytes (a torch.device), or None when none of it is on a card."""
+    import itertools
+    import torch
+    held = {}
+    for tensor in itertools.chain(block.parameters(), block.buffers()):
+        device = tensor.device
+        if device.type == "cuda" and device.index is not None:
+            held[device.index] = held.get(device.index, 0) + tensor.nbytes
+    if not held:
+        return None
+    return torch.device("cuda", max(held, key=held.get))
+
+
+def _on_card(value, device, memo):
+    """`value` with every tensor in it on `device`. Walks what an LTX block is handed: tensors, tuples and lists of them, and the small
+    slotted holders (a compressed timestep, a guide mask). `memo`, when given, keeps one copy per source object and card, so an input every
+    block of a forward pass reads (the prompt, the positions, the timestep tables) crosses to a card once per pass and not once per block."""
+    import torch
+    if value is None or isinstance(value, (bool, int, float, str, dict)):
+        return value
+    key = (id(value), device.index)
+    if isinstance(value, torch.Tensor):
+        if value.device == device:
+            return value
+        hit = memo.get(key) if memo is not None else None
+        if hit is not None and hit[0] is value:
+            return hit[1]
+        moved = value.to(device)
+        if memo is not None:
+            memo[key] = (value, moved)
+        return moved
+    if type(value) in (tuple, list):
+        moved = [_on_card(item, device, memo) for item in value]
+        if all(a is b for a, b in zip(moved, value)):
+            return value
+        return type(value)(moved)
+    slots = getattr(type(value), "__slots__", None)
+    if slots:
+        hit = memo.get(key) if memo is not None else None
+        if hit is not None and hit[0] is value:
+            return hit[1]
+        fields = {name: getattr(value, name) for name in slots if hasattr(value, name)}
+        moved = {name: _on_card(item, device, None) for name, item in fields.items()}
+        if all(moved[name] is fields[name] for name in fields):
+            return value
+        clone = object.__new__(type(value))
+        for name, item in moved.items():
+            setattr(clone, name, item)
+        if memo is not None:
+            memo[key] = (value, clone)
+        return clone
+    return value
+
+
+class _CardRouter:
+    """Hands each transformer block its inputs on the card that holds the block, runs it there, and returns the last block's output to the card the pass began on."""
+
+    def __init__(self, blocks, skip=()):
+        self.blocks = blocks
+        self.last = len(blocks) - 1
+        self.skip = frozenset(skip)
+        self.homes = {}
+        self.memo = {}
+        self.origin = None
+        self.said = False
+
+    def replace(self, index):
+        def run(args, extra):
+            import torch
+            here = args["img"][0].device
+            if index == 0:
+                # the placement is read at every pass: the cards are assigned when the first sampler loads the model, after this node ran
+                self.homes = {}
+                self.memo.clear()
+                self.origin = here
+            if index not in self.homes:
+                # a block stored on a card that must not compute (the display card) has no home: it runs on the card the pass is on, and its weights cross to it
+                stored_on = _block_home(self.blocks[index])
+                self.homes[index] = None if stored_on is not None and str(stored_on) in self.skip else stored_on
+            home = self.homes[index] or here
+            if home.type == "cuda":
+                # transformer_options is handed on as it is (the block reads flags from it); the hidden states are new at every block, so they are not memoised
+                moved = {name: (item if name == "transformer_options" else _on_card(item, home, None if name == "img" else self.memo)) for name, item in args.items()}
+                # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the block's card for the call
+                with torch.cuda.device(home.index):
+                    out = extra["original_block"](moved)
+            else:
+                out = extra["original_block"](args)
+            if index == self.last:
+                if self.origin is not None and home != self.origin:
+                    out = {name: _on_card(item, self.origin, None) for name, item in out.items()}
+                self.memo.clear()
+                if not self.said:
+                    self.said = True
+                    _say(f"blocks run where they are stored: {_home_runs(self.homes, self.last)}; the pass begins and ends on {self.origin}")
+            return out
+        return run
+
+
+def _home_runs(homes, last):
+    """'blocks 0-20 on cuda:1, 21-47 on cuda:0' from the per-block card map."""
+    runs = []
+    for index in range(last + 1):
+        name = str(homes.get(index) or "the card the pass is on")
+        if runs and runs[-1][2] == name:
+            runs[-1][1] = index
+        else:
+            runs.append([index, index, name])
+    return ", ".join(f"{a}-{b} on {name}" if a != b else f"{a} on {name}" for a, b, name in runs)
+
+
+class OffloadComputeOnCards:
+    """MODEL pass-through for the LTX DiT that DisTorch2 split over several cards: every transformer block runs on the card that stores it."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"model": ("MODEL",)}, "optional": {"skip_devices": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "route"
+    CATEGORY = "offload"
+
+    def route(self, model, skip_devices=""):
+        inner = getattr(getattr(model, "model", None), "diffusion_model", None)
+        blocks = getattr(inner, "transformer_blocks", None)
+        if blocks is None or len(blocks) == 0 or not type(inner).__module__.startswith("comfy.ldm.lightricks"):
+            raise ValueError(
+                f"OFFLOAD-COMPUTE-UNSUPPORTED: this node routes the transformer blocks of an LTX DiT (comfy.ldm.lightricks, the ('dit', 'double_block') hook); "
+                f"the model here is {type(inner).__module__}.{type(inner).__name__}, which it was never run with")
+        patched = model.clone()
+        skip = [name.strip() for name in str(skip_devices or "").split(",") if name.strip()]
+        router = _CardRouter(blocks, skip)
+        for index in range(len(blocks)):
+            patched.set_model_patch_replace(router.replace(index), "dit", "double_block", index)
+        _say(f"{len(blocks)} transformer blocks will each run on the card that stores them" + (f", except the blocks stored on {', '.join(skip)}, which run on the card the pass is on" if skip else " (no weight crosses between cards at a sampler step)"))
+        return (patched,)
+
+
+NODE_CLASS_MAPPINGS = {"OffloadFreeForDecode": OffloadFreeForDecode, "OffloadCLIPLoaderDisTorch2": OffloadCLIPLoaderDisTorch2, "OffloadFreeAfterEncode": OffloadFreeAfterEncode, "OffloadVAEDecodeTiledOnCards": OffloadVAEDecodeTiledOnCards, "OffloadComputeOnCards": OffloadComputeOnCards}
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "OffloadComputeOnCards": "Run each block of a split DiT on the card that stores it (harness)",
     "OffloadFreeForDecode": "Free the cards for a plain decode (harness)",
     "OffloadCLIPLoaderDisTorch2": "Load CLIP, built off the cards and split by DisTorch2 (harness)",
     "OffloadFreeAfterEncode": "Take the text encoder off the cards after the prompt is encoded (harness)",

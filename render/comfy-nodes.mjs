@@ -60,7 +60,7 @@ export const NODE_PACKS = Object.freeze({
 });
 
 // The classes of the packs this harness ships itself (render/comfyui-ext): never installed into a ComfyUI's custom_nodes.
-const HARNESS_OWN_CLASSES = new Set(["OffloadFreeForDecode", "OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode"]);
+const HARNESS_OWN_CLASSES = new Set(["OffloadFreeForDecode", "OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode", "OffloadVAEDecodeTiledOnCards", "OffloadComputeOnCards"]);
 
 // graphClasses: the distinct class_type values of an API-format graph, in first-seen order.
 export function graphClasses(graph) {

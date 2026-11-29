@@ -187,12 +187,17 @@ class FreeNode(unittest.TestCase):
     def test_the_node_is_registered_and_passes_the_latent_through(self):
         self.assertIn("OffloadFreeForDecode", self.pack.NODE_CLASS_MAPPINGS)
         node = self.pack.NODE_CLASS_MAPPINGS["OffloadFreeForDecode"]
-        self.assertEqual(node.RETURN_TYPES, ("LATENT",))
+        # one output per clip of a graph that samples several before it decodes any: the first is `samples`, the others hand back samples_2..N
+        many = self.pack.MANY_CLIPS
+        self.assertEqual(node.RETURN_TYPES, ("LATENT",) * many)
         inputs = node.INPUT_TYPES()
         self.assertEqual(list(inputs["required"]), ["samples"])
-        self.assertEqual(sorted(inputs["optional"]), ["check", "save_prefix", "vae"])
-        out = node().free(self.samples)  # no card visible in this process
+        self.assertEqual(sorted(inputs["optional"]), sorted(["check", "save_prefix", "vae"] + [f"samples_{n}" for n in range(2, many + 1)]))
+        second = {"samples": object()}
+        out = node().free(self.samples, samples_2=second)  # no card visible in this process
         self.assertIs(out["result"][0], self.samples)
+        self.assertIs(out["result"][1], second)
+        self.assertEqual(len(out["result"]), many)
 
     def test_enough_free_memory_after_the_release_lets_the_decode_run(self):
         self.fake_cards([14.9, 14.0])

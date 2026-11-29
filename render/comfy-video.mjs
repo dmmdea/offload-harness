@@ -57,7 +57,7 @@
 // Before anything is submitted, every node class the graph names is checked against the
 // running ComfyUI's /object_info (render/comfy-nodes.mjs): a missing custom-node pack is a
 // one-line MISSING_NODE defer naming the class and the pack, not a 400 at the POST.
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, appendFileSync } from "node:fs";
 import { writeFileAtomic } from "./atomic-out.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
 import { assertGraphClasses } from "./refused-node-classes.mjs";
@@ -68,7 +68,8 @@ import { firstOutputFile } from "./comfy-output.mjs";
 import { assertNodeClasses, missingNodeClasses } from "./comfy-nodes.mjs";
 import { buildHunyuan15I2V } from "./wf-hunyuan15-i2v.mjs";
 import { buildWan22I2V, chooseWanDecode, WAN_DECODE_MODES, WAN_DECODE_DEFAULT } from "./wf-wan22-i2v.mjs";
-import { buildLtx25I2V } from "./wf-ltx25-i2v.mjs";
+import { buildLtx25I2V, mergeLtx25Batch, ltx25BatchNodeId } from "./wf-ltx25-i2v.mjs";
+import { parseJobs, resultLine, batchExitCode, batchEndLine } from "./batch-jobs.mjs";
 import { buildH3AV } from "./wf-h3-av.mjs";
 import { buildAceStep } from "./wf-acestep.mjs";
 import { resolveCli, submitGraph, pollOutputs, fetchView, finalizeRun, comfyUnusableClassLine } from "./comfy-submit.mjs";
@@ -341,7 +342,7 @@ export async function verifyMulticardDevices(api, plan, { fetchImpl = fetch } = 
 // and, unlike that preflight, an answer that cannot be had is a refusal too (the server just answered /system_stats).
 export async function verifyMulticardPack(api, plan, { fetchImpl = fetch } = {}) {
   // the LTX-2.5 graph names the pack's encoder loader and release beside the decode's free node
-  const asked = plan?.family === "ltx25" ? ["OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode", "OffloadFreeForDecode", ...(plan?.ltx?.decodeFramesDevice ? ["OffloadVAEDecodeTiledOnCards"] : [])] : ["OffloadFreeForDecode"];
+  const asked = plan?.family === "ltx25" ? ["OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode", "OffloadFreeForDecode", ...(plan?.ltx?.decodeFramesDevice ? ["OffloadVAEDecodeTiledOnCards"] : []), ...(plan?.ltx?.computeOnCards ? ["OffloadComputeOnCards"] : [])] : ["OffloadFreeForDecode"];
   const res = await missingNodeClasses(api, Object.fromEntries(asked.map((cls, i) => [i + 1, { class_type: cls }])), { fetchImpl });
   if (!res.checked) throw new Error(`WAN-PLACEMENT-PACK: cannot tell whether the harness's node pack (offload_multicard) loaded: ${res.reason}. Nothing was submitted.`);
   if (res.missing.length) {
@@ -380,7 +381,7 @@ export async function generate(out, API, pos, flags, multicard, io = {}) {
   // chose, by flag or environment, is theirs.
   const chosen = flags["wait-sec"] || x.env.COMFY_WAIT_SEC;
   const waitSec = Number(chosen || (multicard ? MULTICARD_WAIT_SEC : 5400));
-  if (multicard && !chosen) x.stderr(`WAN-WAIT-NOTE: no --wait-sec or COMFY_WAIT_SEC, so the wait for the video is ${MULTICARD_WAIT_SEC} s (${multicard.family === "ltx25" ? "the measured LTX-2.5 clips took 124 s of ComfyUI time at 1280x704x121 on two cards and 1,415 s at 1920x1088x481 on three" : "the 20-step film recipe was projected at about 5170 s and measured 5136 s of runner wall"}); pass --wait-sec <seconds> to change it`);
+  if (multicard && !chosen) x.stderr(`WAN-WAIT-NOTE: no --wait-sec or COMFY_WAIT_SEC, so the wait for the video is ${MULTICARD_WAIT_SEC} s (${multicard.family === "ltx25" ? "the measured LTX-2.5 clips took 88 to 98 s of ComfyUI time at 1280x704x121 and 495 s at 1920x1088x481, both on three cards" : "the 20-step film recipe was projected at about 5170 s and measured 5136 s of runner wall"}); pass --wait-sec <seconds> to change it`);
   const h = await x.poll({
     api: API, promptId, waitSec,
     isDone: (entry) => !!firstOutputFile(entry.outputs, graph),
@@ -418,13 +419,106 @@ export async function generate(out, API, pos, flags, multicard, io = {}) {
   await x.finalize({ api: API, promptId, cli });
 }
 
+/**
+ * parseVideoJobs: the jobs of comfy-video.mjs --batch, one JSON object per line: { "out": "<clip.mp4>", "still": "<image>", "prompt": "<text>" } and, optionally,
+ * "seed" and "negative". The size, the frame count and the placement are the command line's, shared by every clip (one graph has one geometry).
+ */
+export function parseVideoJobs(text) {
+  const jobs = parseJobs(text);
+  jobs.forEach((job, i) => {
+    if (typeof job.still !== "string" || !job.still.trim()) throw new Error(`jobs entry ${i + 1}: missing "still" (the image the clip starts from)`);
+  });
+  return jobs;
+}
+
+/**
+ * generateBatch: several LTX-2.5 clips under the card-only placement, as many per graph as the plan allows (multicard.batchClips, wan-multicard.mjs
+ * ltxBatchClips): one graph encodes every prompt, releases the text encoder, samples every clip, releases the DiT, then decodes and saves the clips one
+ * after another (wf-ltx25-i2v.mjs mergeLtx25Batch), so the encoder and the DiT are loaded once per graph instead of once per clip. `record` takes one
+ * result line per job (batch-jobs.mjs resultLine, with the seed the clip was sampled with; a job's ms is its graph's wall time shared out evenly). A graph that fails keeps the clips it had already
+ * saved and fails the rest; the next graph still runs. Returns { total, ok, failed }.
+ */
+export async function generateBatch(API, jobs, flags, multicard, { record = () => {}, io = {}, fetchImpl = fetch, now = () => Date.now() } = {}) {
+  const x = { ...GENERATE_IO, ...io };
+  if (!multicard || multicard.family !== "ltx25") {
+    throw new Error("--batch renders several LTX-2.5 clips in one graph under the card-only placement: pass --model ltx25 --wan-placement multicard");
+  }
+  await x.verifyDevices(API, multicard);
+  await x.verifyPack(API, multicard);
+  const per = Math.max(1, Number(multicard.batchClips) || 1);
+  const summary = { total: jobs.length, ok: 0, failed: 0 };
+  const cli = x.resolveCli();
+  const chosen = flags["wait-sec"] || x.env.COMFY_WAIT_SEC;
+  const waitSec = Number(chosen || MULTICARD_WAIT_SEC);
+  x.stderr(`video-batch: ${jobs.length} clip(s), ${per} per graph (the text encoder and the DiT are loaded once per graph)`);
+  for (let at = 0; at < jobs.length; at += per) {
+    const chunk = jobs.slice(at, at + per);
+    const started = now();
+    const saved = new Array(chunk.length).fill(false);
+    const built = [];
+    let failure = "";
+    try {
+      for (const job of chunk) {
+        const own = { ...flags, ...(job.seed !== undefined && job.seed !== null && job.seed !== "" ? { seed: job.seed } : {}), ...(job.negative ? { negative: job.negative } : {}) };
+        built.push(await x.buildGraph([job.out, job.still, job.prompt], own, API, { multicard }));
+      }
+      const graph = mergeLtx25Batch(built.map((b) => b.graph));
+      const saveId = (k) => (chunk.length > 1 ? ltx25BatchNodeId("34", k) : "34");
+      const fileOf = (outputs, k) => firstOutputFile({ [saveId(k)]: (outputs || {})[saveId(k)] }, graph);
+      const watch = createOomWatch({ cursor: x.logCursor(x.comfyDir, multicard.launch.key), say: x.stderr });
+      const { promptId } = await x.submit({ api: API, graph, clientId: "video-batch-" + built[0].seed, cli });
+      x.stdout("queued", promptId, `ltx25 batch of ${chunk.length} (clips ${at + 1}-${at + chunk.length} of ${jobs.length}), seeds ${built.map((b) => b.seed).join(", ")}`);
+      const keep = async (outputs) => {
+        for (let k = 0; k < chunk.length; k++) {
+          const file = saved[k] ? null : fileOf(outputs, k);
+          if (!file) continue;
+          x.write(chunk[k].out, await x.view({ api: API, file }));
+          saved[k] = true;
+          x.stdout("WROTE", chunk[k].out);
+        }
+      };
+      try {
+        const h = await x.poll({
+          api: API, promptId, waitSec,
+          isDone: (entry) => chunk.every((_, k) => !!fileOf(entry.outputs, k)),
+          noOutputMsg: "not every clip of the batch was produced in time",
+          onExecError: () => x.finalize({ api: API, promptId, cli }),
+          watch,
+        });
+        await keep(h.outputs);
+        watch.drain();
+        await x.finalize({ api: API, promptId, cli });
+      } catch (e) {
+        failure = e?.message || String(e);
+        // the clips this graph had already saved are kept: ComfyUI's history still names them
+        try {
+          const r = await fetchImpl(`${API}/history/${promptId}`, { signal: AbortSignal.timeout(8000) });
+          const entry = r && r.ok ? (await r.json())[promptId] : null;
+          if (entry) await keep(entry.outputs);
+        } catch { /* the failure above is the one to report */ }
+      }
+    } catch (e) {
+      failure = failure || e?.message || String(e);
+    }
+    const ms = Math.round((now() - started) / chunk.length);
+    chunk.forEach((job, k) => {
+      const ok = saved[k];
+      if (ok) summary.ok++; else summary.failed++;
+      // the row names the seed the clip was sampled with, the job's own or the one minted for it
+      record(resultLine(at + k, { ...job, seed: built[k]?.seed ?? job.seed }, ok, ms, ok ? "" : (failure || "the clip was not produced")));
+    });
+    x.stderr(`video-batch: clips ${at + 1}-${at + chunk.length}: ${saved.filter(Boolean).length} of ${chunk.length} written in ${((now() - started) / 1000).toFixed(1)} s${failure ? ` (${failure})` : ""}`);
+  }
+  return summary;
+}
+
 /** seamedPath: where a clip that is not the one that was asked for is kept, beside the requested path (out/o.mp4 -> out/o.seamed.mp4). */
 export function seamedPath(out) {
   const dot = out.lastIndexOf("."), slash = Math.max(out.lastIndexOf("/"), out.lastIndexOf("\\"));
   return dot > slash + 1 ? `${out.slice(0, dot)}.seamed${out.slice(dot)}` : `${out}.seamed`;
 }
 
-const USAGE = 'usage: node comfy-video.mjs <out.mp4> <still> "<prompt>" [--model hunyuan|wan] [flags]   |   <out.mp4> --graph wf.json';
+const USAGE = 'usage: node comfy-video.mjs <out.mp4> <still> "<prompt>" [--model hunyuan|wan] [flags]   |   <out.mp4> --graph wf.json   |   --batch jobs.jsonl [--results r.jsonl] --model ltx25 --wan-placement multicard [flags]';
 
 /**
  * planRun: everything main() decides before it takes the GPU. The card-only placement is planned first: it refuses, before anything is
@@ -449,6 +543,22 @@ async function main() {
   const run = planRun(process.argv.slice(2));
   const API = run.api;
   if (run.note) console.error(run.note);
+  if (run.flags.batch) {
+    // --batch jobs.jsonl: several LTX-2.5 clips per graph under the card-only placement (generateBatch). The jobs file is read before the GPU is taken.
+    const jobsPath = String(run.flags.batch);
+    const jobs = parseVideoJobs(readFileSync(jobsPath, "utf8"));
+    if (jobs.length === 0) { console.error(`error: --batch ${jobsPath} names no job`); process.exit(2); }
+    if (!run.multicard) { console.error("error: --batch renders several LTX-2.5 clips in one graph under the card-only placement: pass --model ltx25 --wan-placement multicard"); process.exit(2); }
+    const resultsPath = String(run.flags.results || `${jobsPath}.results.jsonl`);
+    writeFileSync(resultsPath, "");
+    let summary;
+    await withGpuSlot({ ...run.slot, comfyManaged: true, api: API }, async () => {
+      summary = await generateBatch(API, jobs, run.flags, run.multicard, { record: (line) => appendFileSync(resultsPath, line + "\n") });
+    });
+    const code = batchExitCode(summary);
+    if (code) { console.error(batchEndLine(summary, resultsPath)); process.exitCode = code; }
+    return;
+  }
   if (!run.out) { console.error(USAGE); process.exit(2); }
   // run.slot already says it (planRun builds it); the literal below is what comfy-instance.test.mjs lints every runner for: a managed slot that gets the api.
   await withGpuSlot({ ...run.slot, comfyManaged: true, api: API }, () => generate(run.out, API, run.pos, run.flags, run.multicard));

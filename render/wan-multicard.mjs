@@ -53,7 +53,7 @@ import { fileURLToPath } from "node:url";
 import { leaseDevices } from "./gpu-lock.mjs";
 import { isSageAttentionToken, COMFY_PORT_BASE } from "./comfy-lifecycle.mjs";
 import { WAN_PLACEMENTS, WAN_PLACEMENT_DEFAULT, WAN_RESIDENT_GB_DEFAULT, WAN_STORAGE_DEVICE, WAN_COMPUTE_DEVICE } from "./wf-wan22-i2v.mjs";
-import { LTX25_RESIDENT_GB_DEFAULT, LTX25_TE_ALLOCATION_DEFAULT, LTX25_COMPUTE_DEVICE, LTX25_STORAGE_DEVICE } from "./wf-ltx25-i2v.mjs";
+import { LTX25_RESIDENT_GB_DEFAULT, LTX25_TE_ALLOCATION_DEFAULT, LTX25_COMPUTE_DEVICE, LTX25_STORAGE_DEVICE, LTX25_ATTENTIONS, LTX25_ATTENTION_PYTORCH, LTX25_ATTENTION_KITCHEN, LTX25_ATTENTION_SPARSE, LTX25_BATCH_MAX } from "./wf-ltx25-i2v.mjs";
 import { ANIMATE_RESIDENT_GB_DEFAULT, ANIMATE_COMPUTE_DEVICE, ANIMATE_STORAGE_DEVICE, ANIMATE_DEFAULT_WIDTH, ANIMATE_DEFAULT_HEIGHT, ANIMATE_DEFAULT_FRAMES } from "./wf-wan-animate2.mjs";
 
 /** Where the harness-owned ComfyUI-side code lives (next to this file): the yaml ComfyUI is pointed at, and the node folder it names. */
@@ -71,7 +71,7 @@ const REQUIRED_PACKS = Object.freeze([
 
 const placementError = (msg) => new Error("WAN-PLACEMENT: " + msg);
 
-const OWN_FLAGS = Object.freeze(["wan-placement", "wan-resident-gb", "wan-cards", "wan-display-gb"]);
+const OWN_FLAGS = Object.freeze(["wan-placement", "wan-resident-gb", "wan-cards", "wan-display-gb", "ltx-attention", "ltx-compute"]);
 
 /**
  * refuseEqualsSpelling: this runner's parser (comfy-video.mjs parseArgs) does not split `--flag=value`: it reads the whole thing as
@@ -133,6 +133,45 @@ export function wanDisplayGb(flags) {
     throw new Error(`--wan-display-gb must be a number of GiB from 0 to 64, got ${JSON.stringify(raw)}`);
   }
   return n;
+}
+
+/**
+ * ltxAttention parses --ltx-attention: the attention kernel of the LTX-2.5 DiT under the card-only placement. `pytorch` is torch's scaled-dot-product attention;
+ * `kitchen` is ComfyUI's int8 attention (comfy_kitchen, set on the DiT alone by the core ModelAttentionBackend node, so the text encoder keeps its own);
+ * `sparse` is ComfyUI's block-sparse attention (the core BlockSparseAttention node at its own defaults) wherever a sequence is long enough for it and the int8
+ * kernel everywhere else. Sparse attention is an approximation that needs no training: every query block keeps the key blocks that score highest for it.
+ * Unnamed, the kernel follows the clip (`tokens`: the refine stage's, ltxGeometry): `kitchen` under LTX_SPARSE_DEFAULT_TOKENS and `sparse` from there. The
+ * threshold is four times the node's own minimum sequence, so the base stage (a quarter of the refine stage's tokens) is long enough for the kernel too.
+ * Measured at both ends on three 16 GiB cards: 1280x704x121 (14,080 tokens) gained nothing overall, and 1920x1088x481 (124,440) took 73 s a refine step where
+ * the int8 kernel took 140 s, the picture equal to the eye in both; nothing between them was measured.
+ */
+export const LTX_ATTENTION_DEFAULT = LTX25_ATTENTION_KITCHEN;
+export const LTX_SPARSE_DEFAULT_TOKENS = 49152;
+export function ltxAttention(flags, tokens = 0) {
+  if (!("ltx-attention" in flags)) return tokens >= LTX_SPARSE_DEFAULT_TOKENS ? LTX25_ATTENTION_SPARSE : LTX_ATTENTION_DEFAULT;
+  const raw = flags["ltx-attention"];
+  if (!LTX25_ATTENTIONS.includes(raw)) {
+    throw new Error(`--ltx-attention must be ${LTX25_ATTENTIONS.join("|")}, got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+}
+
+/**
+ * ltxCompute parses --ltx-compute: where the blocks of the split LTX-2.5 DiT run. `one` is the compute card alone, each donor block's weights crossing to it at
+ * every sampler step (what the placement always did); `stored` runs every block on the card that stores it (OffloadComputeOnCards), so the hidden states cross
+ * between cards and no weight does.
+ */
+export const LTX_COMPUTE_ONE = "one";
+export const LTX_COMPUTE_STORED = "stored";
+export const LTX_COMPUTES = Object.freeze([LTX_COMPUTE_ONE, LTX_COMPUTE_STORED]);
+export const LTX_COMPUTE_DEFAULT = LTX_COMPUTE_STORED;
+export function ltxCompute(flags) {
+  if (!("ltx-compute" in flags)) return LTX_COMPUTE_DEFAULT;
+  const raw = flags["ltx-compute"];
+  if (!LTX_COMPUTES.includes(raw)) {
+    throw new Error(`--ltx-compute must be ${LTX_COMPUTES.join("|")}, got ${JSON.stringify(raw)}`);
+  }
+  return raw;
 }
 
 // ---- the card table -------------------------------------------------------------------------------
@@ -929,6 +968,25 @@ export function ltxBeyondShareGib(tokens) {
   return Math.max(LTX_PEAK_SMALL.gib, LTX_PEAK_SMALL.gib + (tokens - LTX_PEAK_SMALL.tokens) * slope);
 }
 
+/**
+ * What a STORAGE card holds beyond its share of the DiT while it runs its own blocks (--ltx-compute stored: the hidden states of the pass and one block's
+ * activations), at the two clip sizes:
+ *   LTX_STORED_WORK_SMALL   1280x704x121, measured 2026-11-29 on three 16 GiB cards: the storage card peaked at 12.84 GiB running blocks 0-22, against 11.09 GiB
+ *                           with the same 11.1 GiB share stored and not computed, so 1.75 GiB;
+ *   LTX_STORED_WORK_LARGE   1920x1088x481, NOT measured on a storage card: the compute card's own second-sampler peak with no share at all (13.8 GiB) less
+ *                           its context, which is what any card running blocks of that pass must hold.
+ * ltxStoredWorkGib is the straight line through the two, held at the smaller figure under the smaller clip, as ltxBeyondShareGib is. LTX_DONOR_BLOCK_GIB is
+ * one block's weights in transit (20.1 GiB over 48 blocks, rounded up): a display card stores blocks and never computes, so its blocks run on the card the
+ * pass is on, and that card holds one of them at a time beside its own work.
+ */
+export const LTX_STORED_WORK_SMALL = Object.freeze({ tokens: 14080, gib: 1.75 });
+export const LTX_STORED_WORK_LARGE = Object.freeze({ tokens: 124440, gib: 13.3 });
+export const LTX_DONOR_BLOCK_GIB = 0.5;
+export function ltxStoredWorkGib(tokens) {
+  const slope = (LTX_STORED_WORK_LARGE.gib - LTX_STORED_WORK_SMALL.gib) / (LTX_STORED_WORK_LARGE.tokens - LTX_STORED_WORK_SMALL.tokens);
+  return Math.max(LTX_STORED_WORK_SMALL.gib, LTX_STORED_WORK_SMALL.gib + (tokens - LTX_STORED_WORK_SMALL.tokens) * slope);
+}
+
 /** ltxMostResidentGib: the largest share of the DiT the compute card can keep for this clip: its size less what the clip holds beyond the share and WAN_COMPUTE_CONTEXT_GIB kept free. Below 0 when the card cannot compute the clip at all. */
 export function ltxMostResidentGib(computeGib, flags) {
   return computeGib - ltxBeyondShareGib(ltxGeometry(flags).tokens) - WAN_COMPUTE_CONTEXT_GIB;
@@ -975,24 +1033,64 @@ export function ltxGeometryNote(flags) {
  */
 export const LTX_STOCK_DECODE_MAX_GIB = 6;
 export const LTX_DECODE_TILE_FRAMES = 57;
+/**
+ * The decode on several cards: the temporal tiles of a clip are independent, so every card with room decodes some of them at once, each with its own copy of
+ * the video VAE for the length of the decode (OffloadVAEDecodeTiledOnCards, decode_devices). The DiT has left the cards by then (OffloadFreeForDecode).
+ *   LTX_DECODE_WORKER_GIB   what one decoding card holds: the VAE's own card peaked at 6.5 GiB at 1280x704 and 7.9 GiB at 1920x1088 on 2026-11-28 (both VAEs,
+ *                           one temporal tile's activations and its frames), and the tiles are bounded by tile_size, not by the clip, so 8 GiB at any size.
+ * A card joins when it has that much beside what it already holds then: the frames' card holds the clip's frames and one tile in transit, a storage card its
+ * context. A display card never decodes, and a clip of one temporal tile has nothing to share out.
+ */
+export const LTX_DECODE_WORKER_GIB = 8;
 
 /**
  * ltxDecode: which decode the graph gets for this clip, { mode: "stock" } or { mode: "cards", framesDevice, framesGib }, and the refusal of a clip whose finished
  * frames no card of the pair can hold.
  */
-export function ltxDecode(flags, pair) {
+export function ltxDecode(flags, pair, { vaeDevice = LTX25_STORAGE_DEVICE } = {}) {
   const { w, h, f } = ltxGeometry(flags);
   const perFrameGib = (w * h * 12) / 1024 ** 3;
   const stockGib = (w * h * f * 16) / 1024 ** 3;
-  if (stockGib <= LTX_STOCK_DECODE_MAX_GIB) return { mode: "stock", stockGib };
   const framesGib = perFrameGib * f, tileGib = perFrameGib * Math.min(f, LTX_DECODE_TILE_FRAMES);
   const computeGib = pair.compute.totalMiB / 1024;
   const room = computeGib - WAN_COMPUTE_CONTEXT_GIB;
+  // the cards that decode beside the VAE's own, in the launch's device names (cuda:0 is the compute card, which also keeps the frames)
+  const reserveRaw = Number(flags["reserve-vram"]);
+  const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+  const ordered = pairCards(pair, CARD_ORDER_COMPUTE_FIRST);
+  const temporalTiles = f > LTX_DECODE_TILE_FRAMES ? Math.ceil((Math.floor((f - 1) / 8) + 1 - 2) / 6) : 1;
+  const decodeDevices = temporalTiles < 2 ? [] : ordered.map((c, i) => ({ c, device: `cuda:${i}` })).filter(({ c, device }) => {
+    if (c === pair.display || device === vaeDevice) return false;
+    const held = c === pair.compute ? framesGib + tileGib + WAN_COMPUTE_CONTEXT_GIB : reserve + LTX_STORAGE_OVERHEAD_GIB;
+    return c.totalMiB / 1024 - held >= LTX_DECODE_WORKER_GIB;
+  }).map(({ device }) => device).slice(0, temporalTiles - 1);
+  if (stockGib <= LTX_STOCK_DECODE_MAX_GIB && decodeDevices.length === 0) return { mode: "stock", stockGib };
   if (framesGib + tileGib > room) {
     const longest = Math.floor((room - tileGib) / perFrameGib);
     throw placementError(`the decoded frames of ${w}x${h}x${f} are ${framesGib.toFixed(1)} GiB (float32, 12 bytes per pixel per frame), and with one temporal tile (${tileGib.toFixed(1)} GiB) and ${WAN_COMPUTE_CONTEXT_GIB} GiB of context they do not fit the card that keeps them (idx ${pair.compute.index}, ${computeGib.toFixed(1)} GiB): at this size the longest clip is about ${Math.max(0, longest)} frames. The placement keeps the frames on a card and never in system RAM, so it stops here`);
   }
-  return { mode: "cards", framesDevice: LTX25_COMPUTE_DEVICE, framesGib, stockGib };
+  return { mode: "cards", framesDevice: LTX25_COMPUTE_DEVICE, framesGib, stockGib, decodeDevices, temporalTiles };
+}
+
+/**
+ * ltxBatchClips: the clips ONE graph may sample before it decodes any (comfy-video.mjs --batch, mergeLtx25Batch). The sampler holds one clip at a time, so the
+ * limit is the decode's: with the decode on cards, each decode waits for the clip before it, so the frames of two clips are on the frames' card at once,
+ * beside one temporal tile in transit and that card's own decoding share when it decodes too; a clip whose frames do not fit twice renders one per graph. The
+ * stock decode (a clip of one temporal tile) keeps every clip's frames beside the VAE until they are saved, so it takes as many as fit there with one decode.
+ */
+export function ltxBatchClips(flags, pair, decode) {
+  const { w, h, f } = ltxGeometry(flags);
+  const perFrameGib = (w * h * 12) / 1024 ** 3;
+  const framesGib = perFrameGib * f, tileGib = perFrameGib * Math.min(f, LTX_DECODE_TILE_FRAMES);
+  if (decode.mode === "cards") {
+    const worker = decode.decodeDevices.includes(LTX25_COMPUTE_DEVICE) ? LTX_DECODE_WORKER_GIB : 0;
+    const room = pair.compute.totalMiB / 1024 - WAN_COMPUTE_CONTEXT_GIB;
+    return 2 * framesGib + tileGib + worker <= room ? LTX25_BATCH_MAX : 1;
+  }
+  const reserveRaw = Number(flags["reserve-vram"]);
+  const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+  const room = pair.storage.totalMiB / 1024 - reserve - LTX_STORAGE_OVERHEAD_GIB - LTX_DECODE_WORKER_GIB;
+  return Math.max(1, Math.min(LTX25_BATCH_MAX, Math.floor(room / framesGib)));
 }
 
 /**
@@ -1011,11 +1109,15 @@ export const LTX_DISPLAY_CAP_FRACTION = 0.6;
  *                          wildcard, which DisTorch2 would otherwise give to the CPU, that is system RAM);
  *   both VAEs              on that last storage card, the one on the narrowest link: a VAE crosses the link once, a donor block at every sampler step;
  *   the text encoder       split as on a pair (LTX25_TE_ALLOCATION_DEFAULT: 7 GiB on the compute card, the rest on cuda:1), and gone before the DiT lands.
+ * `stored` (--ltx-compute stored) sizes the same shares for a pass in which every non-display card runs the blocks it stores: each storage card then keeps
+ * ltxStoredWorkGib of this clip free beside its share (and LTX_DONOR_BLOCK_GIB more when a display card's blocks run on the others), a card left with no room
+ * gets no share, and a pair is placed here too.
  * Returns { ditAllocation, teAllocation, vaeDevice, shares } with shares = [{ card, device, ditGib, vaes, display }] for the summary line.
  */
-export function ltxPlacement(pair, residentGb, flags, links = new Map()) {
+export function ltxPlacement(pair, residentGb, flags, links = new Map(), { stored = false } = {}) {
   const reserveRaw = Number(flags["reserve-vram"]);
   const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+  const work = stored ? ltxStoredWorkGib(ltxGeometry(flags).tokens) + (pair.display ? LTX_DONOR_BLOCK_GIB : 0) : 0;
   const ordered = pairCards(pair, CARD_ORDER_COMPUTE_FIRST);
   const device = (c) => `cuda:${ordered.indexOf(c)}`;
   const gib = (c) => c.totalMiB / 1024;
@@ -1036,25 +1138,52 @@ export function ltxPlacement(pair, residentGb, flags, links = new Map()) {
   const stores = ordered.slice(1).filter((c) => c !== pair.display)
     .sort((a, b) => linkWidth(b, links) - linkWidth(a, links) || (a.uuid.toLowerCase() < b.uuid.toLowerCase() ? -1 : 1));
   const last = stores[stores.length - 1];
-  const cap = (c) => gib(c) - reserve - LTX_STORAGE_OVERHEAD_GIB - (c === last ? LTX_STORAGE_VAES_GIB : 0);
+  // a card that runs its blocks keeps `work` free beside them; one that gets no share runs nothing and keeps nothing (so its cap is never below 0)
+  const cap = (c) => Math.max(0, gib(c) - reserve - LTX_STORAGE_OVERHEAD_GIB - (c === last ? LTX_STORAGE_VAES_GIB : 0) - work);
   for (const c of stores) {
-    const take = c === last ? left : Math.min(Math.max(0, cap(c)), left);
+    const take = c === last ? left : Math.min(cap(c), left);
     shares.push({ card: c, device: device(c), ditGib: take, vaes: c === last, display: false, wild: c === last });
     left -= take;
   }
   const end = shares[shares.length - 1];
-  if (end.ditGib > cap(last)) {
-    const holds = stores.map((c) => `idx ${c.index} ${Math.max(0, cap(c)).toFixed(1)}`).join(", ");
+  if (end.ditGib > cap(last) + 1e-9) {
+    const holds = stores.map((c) => `idx ${c.index} ${cap(c).toFixed(1)}`).join(", ");
     const least = residentGb + end.ditGib - cap(last);
     const way = least <= most
       ? `a --wan-resident-gb of at least ${least.toFixed(1)} (and at most ${most.toFixed(1)}) keeps enough of the DiT on the compute card`
       : "no resident share fits this set: lease another card";
-    throw placementError(`the ${LTX_DIT_GIB} GiB DiT does not fit the storage cards with --wan-resident-gb ${residentGb}: they hold ${holds} GiB of it (each card less ${reserve} GiB of --reserve-vram and ${LTX_STORAGE_OVERHEAD_GIB} GiB of context, the last less ${LTX_STORAGE_VAES_GIB} GiB for the two VAEs)${pair.display ? ` and the display card ${pair.displayGb}` : ""}, which leaves ${end.ditGib.toFixed(1)} GiB for the last one: ${way}`);
+    throw placementError(`the ${LTX_DIT_GIB} GiB DiT does not fit the storage cards with --wan-resident-gb ${residentGb}: they hold ${holds} GiB of it (each card less ${reserve} GiB of --reserve-vram and ${LTX_STORAGE_OVERHEAD_GIB} GiB of context, the last less ${LTX_STORAGE_VAES_GIB} GiB for the two VAEs${stored ? `, each less ${work.toFixed(1)} GiB to run its own blocks` : ""})${pair.display ? ` and the display card ${pair.displayGb}` : ""}, which leaves ${end.ditGib.toFixed(1)} GiB for the last one: ${way}`);
   }
   const quota = (s) => `${s.device},${s.wild ? "*" : `${Number(s.ditGib.toFixed(2))}gb`}`;
   // the compute card's share is always spelled (0gb too, as on a pair); a storage card with no share is left out, and the wildcard comes last
   const ditAllocation = shares.filter((s) => s.card === pair.compute || s.wild || s.ditGib > 0).map(quota).join(";");
   return { ditAllocation, teAllocation: LTX25_TE_ALLOCATION_DEFAULT, vaeDevice: device(last), shares };
+}
+
+/**
+ * ltxStoredShare: the placement of a pass in which every card runs the blocks it stores (--ltx-compute stored), { ok: true, residentGb, placed, moved } or
+ * { ok: false, why } when no share leaves every card room for its own blocks at this clip. A share the caller names is tried as named. With none named the
+ * compute card's share starts at the default (or at what the clip leaves that card, when that is less) and rises in half-GiB steps to the most the card can
+ * keep, until the storage cards hold the rest with their working room: on a pair the storage card also holds both VAEs, so the compute card keeps a little
+ * more than the default. `moved` says the share is not the default.
+ */
+export function ltxStoredShare(pair, flags, links = new Map()) {
+  const most = ltxMostResidentGib(pair.compute.totalMiB / 1024, flags);
+  const top = Math.max(0, Math.floor(most * 2) / 2);
+  const named = "wan-resident-gb" in flags;
+  const tries = [];
+  if (named) tries.push(wanResidentGb(flags, LTX25_RESIDENT_GB_DEFAULT));
+  else for (let r = Math.min(LTX25_RESIDENT_GB_DEFAULT, top); r <= top; r += 0.5) tries.push(r);
+  let why = "";
+  for (const residentGb of tries) {
+    try {
+      return { ok: true, residentGb, placed: ltxPlacement(pair, residentGb, flags, links, { stored: true }), moved: !named && residentGb !== LTX25_RESIDENT_GB_DEFAULT };
+    } catch (err) {
+      if (!String(err && err.message).startsWith("WAN-PLACEMENT: ")) throw err;
+      why = why || String(err.message).slice("WAN-PLACEMENT: ".length);
+    }
+  }
+  return { ok: false, why };
 }
 
 // ---- WAN-Animate-2 (comfy-animate.mjs --placement multicard) --------------------------------------------
@@ -1240,34 +1369,62 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     if (source === "--wan-cards") confirmWithLease(pair, leaseDevicesFn(env));
     // The share is the caller's when named; unnamed it is the default, lowered to what this clip leaves the compute card (ltxResidentGb), which is said once.
     refuseLtxClip(pair, flags);
-    const share = ltxResidentGb(flags, pair.compute.totalMiB / 1024);
-    residentGb = share.residentGb;
     const clip = ltxGeometry(flags);
-    if (share.lowered) say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) leaves the compute card room for ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: the sampler's activations, the latent upsampler and the context take about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB there; the storage cards hold the rest`);
+    const attention = ltxAttention(flags, clip.tokens);
+    if (attention === LTX25_ATTENTION_SPARSE && !("ltx-attention" in flags)) {
+      say(`LTX-ATTENTION-NOTE: no --ltx-attention was named and ${clip.w}x${clip.h}x${clip.f} is ${clip.tokens} tokens, so the long sequences run ComfyUI's block-sparse attention (an approximation that needs no training; from ${LTX_SPARSE_DEFAULT_TOKENS} tokens); --ltx-attention ${LTX25_ATTENTION_KITCHEN} keeps every attention exact`);
+    }
+    // Every block on the card that stores it is the default whenever each card has room to run its own blocks at this clip. A clip that leaves none (a long
+    // 1080p one takes the whole compute card for the sampler) runs on one compute card, as the placement always did, and that is said once; named, it is refused.
+    let compute = ltxCompute(flags);
+    const stored = compute === LTX_COMPUTE_STORED ? ltxStoredShare(pair, flags, widths) : null;
+    if (stored && !stored.ok) {
+      const room = `at ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) a card needs about ${ltxStoredWorkGib(clip.tokens).toFixed(1)} GiB beside its share of the DiT to run its own blocks`;
+      if ("ltx-compute" in flags) throw placementError(`--ltx-compute ${LTX_COMPUTE_STORED} runs every block of the DiT on the card that stores it, and ${room}, which these cards do not have: ${stored.why}. Leave the flag out (one card then computes and the others store) or lease more cards`);
+      compute = LTX_COMPUTE_ONE;
+      say(`LTX-COMPUTE-NOTE: ${room}, which these cards do not have, so one card computes and the others store (--ltx-compute ${LTX_COMPUTE_ONE}): every stored block's weights cross to the compute card at every sampler step`);
+    }
+    const set = (pair.rest || []).length > 0;
+    let placed = null;
+    if (stored && stored.ok) {
+      residentGb = stored.residentGb;
+      placed = stored.placed;
+      if (stored.moved) say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and at ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) the compute card keeps ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: it holds about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB beyond its share, and every storage card keeps ${ltxStoredWorkGib(clip.tokens).toFixed(1)} GiB free to run its own blocks`);
+    } else {
+      const share = ltxResidentGb(flags, pair.compute.totalMiB / 1024);
+      residentGb = share.residentGb;
+      if (share.lowered) say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) leaves the compute card room for ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: the sampler's activations, the latent upsampler and the context take about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB there; the storage cards hold the rest`);
+    }
     const unsized = ltxGeometryNote(flags);
     if (unsized) say(unsized);
-    const set = (pair.rest || []).length > 0;
-    const placed = set ? ltxPlacement(pair, residentGb, flags, widths) : null;
-    if (!set) checkLtxResident(residentGb, pair, flags);
-    const decode = ltxDecode(flags, pair);
-    say("LTX-PLACEMENT-NOTE: two LTX-2.5 clips were measured, on three 16 GiB cards: 1280x704x121 with the default " + LTX25_RESIDENT_GB_DEFAULT + " GiB share peaked at 11.06 GiB on the compute card in 130 s of ComfyUI time (14.34 GiB and 123 s with a 12 GiB share), and 1920x1088x481 with no share peaked at 15.31 GiB in 1,415 s; a size between them is interpolated and a larger one unmeasured, and the " + MULTICARD_WAIT_SEC + " s default wait is the Wan film's (pass --wait-sec to change it)");
+    if (!placed) {
+      placed = set ? ltxPlacement(pair, residentGb, flags, widths) : null;
+      if (!set) checkLtxResident(residentGb, pair, flags);
+    }
+    const decode = ltxDecode(flags, pair, { vaeDevice: placed ? placed.vaeDevice : LTX25_STORAGE_DEVICE });
+    say("LTX-PLACEMENT-NOTE: two LTX-2.5 clips were measured, on three 16 GiB cards: 1280x704x121 with the default " + LTX25_RESIDENT_GB_DEFAULT + " GiB share peaked at 11.06 GiB on the compute card (14.34 GiB with a 12 GiB share), and 1920x1088x481 with no share peaked at 15.31 GiB; a size between them is interpolated and a larger one unmeasured. With this build's defaults the first took 88 to 98 s of ComfyUI time and the second 495 s, and the " + MULTICARD_WAIT_SEC + " s default wait is the Wan film's (pass --wait-sec to change it)");
     const launch = launchFn(pair, { comfyDir, packDirsFn: (d) => packDirs(d, undefined, [PACK_MULTIGPU]), order: CARD_ORDER_COMPUTE_FIRST });
     // what the graph takes beyond the pair's defaults: the shares of a larger set, and the frames' card when the clip is decoded tile by tile (ltxDecode)
+    // a display card stores blocks and never computes: under stored compute the router runs its blocks on the card the pass is on
+    const screen = compute === LTX_COMPUTE_STORED && placed ? placed.shares.find((s) => s.display && s.ditGib > 0) : null;
     const graphOpts = {
       ...(placed ? { ditAllocation: placed.ditAllocation, teAllocation: placed.teAllocation, vaeDevice: placed.vaeDevice } : {}),
-      ...(decode.mode === "cards" ? { decodeFramesDevice: decode.framesDevice } : {}),
+      ...(decode.mode === "cards" ? { decodeFramesDevice: decode.framesDevice, ...(decode.decodeDevices.length ? { decodeDevices: decode.decodeDevices.join(",") } : {}) } : {}),
+      ...(attention !== LTX25_ATTENTION_PYTORCH ? { attention } : {}),
+      ...(compute === LTX_COMPUTE_STORED ? { computeOnCards: true, ...(screen ? { computeSkip: screen.device } : {}) } : {}),
     };
-    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}) };
+    const kernelClause = `; attention ${attention === LTX25_ATTENTION_SPARSE ? "block-sparse on long sequences, int8 (comfy kitchen) elsewhere" : attention === LTX25_ATTENTION_KITCHEN ? "int8 (comfy kitchen)" : "pytorch"}; ${compute === LTX_COMPUTE_STORED ? `every block runs on the card that stores it${screen ? ` (the display card's on the card the pass is on)` : ""}` : "one card computes, the stored blocks cross to it at every step"}`;
+    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), batchClips: ltxBatchClips(flags, pair, decode), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}) };
     const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
     const decodeClause = decode.mode === "cards"
-      ? `; decode one temporal tile at a time, the ${decode.framesGib.toFixed(1)} GiB of frames kept on ${decode.framesDevice} (the stock tiled decode would build ${decode.stockGib.toFixed(1)} GiB beside the VAE)`
+      ? `; decode ${decode.decodeDevices.length ? `the ${decode.temporalTiles} temporal tiles on ${decode.decodeDevices.length + 1} cards at once (the VAE's and ${decode.decodeDevices.join(", ")})` : "one temporal tile at a time"}, the ${decode.framesGib.toFixed(1)} GiB of frames kept on ${decode.framesDevice}${decode.stockGib > LTX_STOCK_DECODE_MAX_GIB ? ` (the stock tiled decode would build ${decode.stockGib.toFixed(1)} GiB beside the VAE)` : ""}`
       : "";
     if (placed) {
       const share = (s) => `${s.display ? "display card, storage" : s.card === pair.compute ? "compute" : "storage"} ${s.device} = idx ${s.card.index} ${s.card.name} (${(s.card.totalMiB / 1024).toFixed(1)} GiB, ${s.card.uuid.slice(0, 12)}${widths.get(s.card.uuid.toLowerCase()) ? `, ${widths.get(s.card.uuid.toLowerCase())} PCIe lanes` : ""}): ${s.ditGib.toFixed(1)} GiB of the DiT${s.vaes ? " and both VAEs" : ""}`;
-      say(`ltx25-placement: multicard on ${source}, ${placed.shares.length} cards: ${placed.shares.map(share).join("; ")}; DiT split ${placed.ditAllocation}; text encoder split ${placed.teAllocation}, released from the cards after the prompt is encoded${decodeClause}; ${computeChosen(pair)}`);
+      say(`ltx25-placement: multicard on ${source}, ${placed.shares.length} cards: ${placed.shares.map(share).join("; ")}; DiT split ${placed.ditAllocation}; text encoder split ${placed.teAllocation}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
       return plan;
     }
-    say(`ltx25-placement: multicard on ${source}: ${line("compute", LTX25_COMPUTE_DEVICE, pair.compute)}; ${line("storage", LTX25_STORAGE_DEVICE, pair.storage)}; ${residentGb} GiB of the DiT resident on the compute card; text encoder split ${LTX25_TE_ALLOCATION_DEFAULT}, released from the cards after the prompt is encoded${decodeClause}; ${computeChosen(pair)}`);
+    say(`ltx25-placement: multicard on ${source}: ${line("compute", LTX25_COMPUTE_DEVICE, pair.compute)}; ${line("storage", LTX25_STORAGE_DEVICE, pair.storage)}; ${residentGb} GiB of the DiT resident on the compute card; text encoder split ${LTX25_TE_ALLOCATION_DEFAULT}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
     return plan;
   }
   const pair = resolveWanCards({ tokens, source, cards: table, compute: computeOverride(env) });
