@@ -561,6 +561,14 @@ donor card, this one parks weights in RAM. The runner also asks the running Comf
 the graph names before submitting (`render/comfy-nodes.mjs`), so a missing pack is a one-line
 `MISSING_NODE` defer naming the class and pack, with nothing POSTed.
 
+**The post-decode upscaler is the machine's, not the family's.** `upscale: true` enlarges the decoded frames with
+`videogen_upscale_model` to `videogen_upscale_width` x `videogen_upscale_height`. A `videogen_families` entry replaces the
+flat keys for its family, with this one exception: an entry that names no `upscale_model` keeps the three flat keys, and an
+entry that names its own keeps its own model and size. Until 0.241.1 the entry replaced them too, so on a box seated to
+LTX-2.5 with a `wan22` entry a Wan render with `upscale: true` was written at its native size and reported as a success
+(2026-11-29, a two-card Ampere box: 1920x1080 asked, 768x432 written; with the keys reaching the runner the same request
+wrote 1920x1080 in 1,526 s).
+
 **The Wan decode is per card** (`videogen_wan_decode`, default `tiled`; the pipeline passes it as
 `--wan-decode`, and a `videogen_families["wan22"].wan_decode` entry overrides it for a Wan render on a box seated
 to another family). The Wan graph used to hard-code `VAEDecodeTiled` (tile 256/64, temporal 32/8), and the default
