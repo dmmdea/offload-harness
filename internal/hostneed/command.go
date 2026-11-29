@@ -149,7 +149,7 @@ func (c RenderCall) Estimate(f Facts) (Need, bool) {
 			case "wan22":
 				cardOnly = &CardOnly{ResidentGiB: wanResidentGiB(c.Flags), SageAttention: sageAttention(f.env("COMFY_EXTRA_ARGS"))}
 			case "ltx25":
-				cardOnly = &CardOnly{LTX: true, ResidentGiB: residentGiBOr(c.Flags, ltxResidentDefaultGiB)}
+				cardOnly = &CardOnly{LTX: true, ResidentGiB: residentGiBOr(c.Flags, ltxResidentDefaultGiB), ResidentNamed: residentGiBNamed(c.Flags)}
 			}
 		}
 		return estimateWith(model, mediacap.VideoModelFilesFor(model, fb), f, cardOnly)
@@ -181,15 +181,30 @@ func wanResidentGiB(flags map[string]string) float64 {
 
 // residentGiBOr is wanResidentGiB with the default of the graph the call names (the LTX-2.5 DiT's share is the same flag, with a default of its own).
 func residentGiBOr(flags map[string]string, dflt float64) float64 {
+	if v, ok := wanResidentFlag(flags); ok {
+		return v
+	}
+	return dflt
+}
+
+// residentGiBNamed says the call named its share: --wan-resident-gb is there and is a value the runner takes. Without it the runner lowers the family's default share to what
+// the clip leaves the compute card (LTX-2.5), so a sizing that must know which of the two it has reads this.
+func residentGiBNamed(flags map[string]string) bool {
+	_, ok := wanResidentFlag(flags)
+	return ok
+}
+
+// wanResidentFlag is the share --wan-resident-gb names, ok false when the flag is absent or is not a value this sizing takes.
+func wanResidentFlag(flags map[string]string) (float64, bool) {
 	raw, ok := flags["wan-resident-gb"]
 	if !ok {
-		return dflt
+		return 0, false
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(v) || v < 0 || v > 64 {
-		return dflt
+		return 0, false
 	}
-	return v
+	return v, true
 }
 
 // withPlacementFlags puts the placement flags a call carries over the facts: a flag the call does not carry leaves the facts' own (the pipeline's binding).

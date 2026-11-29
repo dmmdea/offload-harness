@@ -3,24 +3,26 @@ package pipeline
 // THE CARD-ONLY PLACEMENT AT THE TYPED DOORS (imagegen_placement / gen_edit_placement: multicard; render/multicard-recipes.json, ADR 0039 amendment).
 //
 // A binding that asks for it runs on TWO non-display cards at once: the text encoder and the VAE on one, the DiT on the other (or split between them),
-// through the MultiGPU loaders, with every weight file mapped read-only. The runner (render/multicard-image.mjs) owns the placement and the ComfyUI
-// instance of the pair; the door's job is to lease the cards and say which. So the need takes the box's two non-display cards, as a SET:
+// through the MultiGPU loaders, with every weight file mapped read-only. The LTX-2.5 video recipe takes two to four: one card computes and the others
+// only store the DiT's donor blocks (ltxMaxCards). The runner (render/multicard-image.mjs, render/wan-multicard.mjs) owns the placement and the ComfyUI
+// instance of the set; the door's job is to lease the cards and say which. So the need takes the box's non-display cards, as a SET:
 //
-//   - the plan is NAMED, never allocated: the pair is the box's two non-display cards, or the call is refused with the reason. The display card is never in it,
-//     whatever the display cap (the allocator's gpu_display_cap_pct is for a one-card call), and a card whose display state the driver did not
-//     report is not counted (unknown is never "not the screen");
-//   - it is queued like any lease: a held card of the pair is a place in line (the token names the pair), never a one-card run;
-//   - it is NEVER degraded to the whole node or to the default instance: a host that does not lease cards, an unreadable card table and a box without exactly
+//   - the plan is NAMED, never allocated: the set is the first two (LTX-2.5: up to four) of the box's non-display cards, in the order gpu_multicard_order
+//     prefers (lease-id order when it is unset), or the call is refused with the reason. A box with more such cards than the recipe takes serves it on the preferred
+//     ones. The display card is never in it, whatever the display cap (the allocator's gpu_display_cap_pct is for a one-card call), and a card whose display
+//     state the driver did not report is not counted (unknown is never "not the screen");
+//   - it is queued like any lease: a held card of the set is a place in line (the token names the set), never a one-card run;
+//   - it is NEVER degraded to the whole node or to the default instance: a host that does not lease cards, an unreadable card table and a box with fewer than
 //     two non-display cards each get an answer that says so and runs nothing, because the runner refuses a call that names no cards, every time, after the
 //     whole node was held for it. The answer is gpu_lease_unavailable, which a router may place elsewhere;
 //   - a binding with no recipe (render/multicard-recipes.json; the runner refuses it by name) is refused before any lease is spent;
-//   - the host RAM it declares is sized on the PAIR (internal/hostneed estimatePlaced): 0 only for a measured recipe whose per-card peaks fit the two cards,
+//   - the host RAM it declares is sized on the leased cards (internal/hostneed estimatePlaced): 0 only for a measured recipe whose per-card peaks fit them,
 //     else the ordinary streaming figure;
-//   - the runner takes no per-card instance and none of the single-card launch settings (the pin, dynamic VRAM): the pair has an instance of its own, keyed
-//     by the two cards, and runs --gpu-only.
+//   - the runner takes no per-card instance and none of the single-card launch settings (the pin, dynamic VRAM): the set has an instance of its own, keyed
+//     by its cards, and runs --gpu-only.
 //
-// Under a parent lease (`local-offload gpu reserve --devices <a>,<b> -- <command>`) the call runs inside it on both cards, and only if the lease holds exactly
-// two non-display cards; the in-process slots arbitrate the pair, as they do for a single card.
+// Under a parent lease (`local-offload gpu reserve --devices <a>,<b> -- <command>`) the call runs inside it on all the cards the lease holds, and only if the
+// lease holds distinct non-display cards, at least two and at most what the recipe takes; the in-process slots arbitrate the set, as they do for a single card.
 
 import (
 	"context"
@@ -44,12 +46,37 @@ type errMulticard struct{ why string }
 
 func (e *errMulticard) Error() string { return e.why }
 
-// gpuReserveHint is the way out the refusals share: lease the two cards by hand and run the call inside the lease.
-const gpuReserveHint = "lease the two you mean with `local-offload gpu reserve --devices <card>,<card> -- <command>`"
+// ltxMaxCards is the most cards the card-only LTX-2.5 placement takes: it mirrors render/wan-multicard.mjs LTX_MAX_CARDS (hostneed.LTXMaxCards, which sizes the placement
+// on them). More cards add storage for the DiT, never compute. Every other card-only recipe takes exactly two.
+const ltxMaxCards = hostneed.LTXMaxCards
+
+// maxCards is how many cards the call takes at most: the need's MaxCards, and two when it names none.
+func (n mediaNeed) maxCards() int {
+	if n.MaxCards > 2 {
+		return n.MaxCards
+	}
+	return 2
+}
+
+// cardsTaken is how many non-display cards the call runs on, in words: "two" for the recipes that take a pair and "two to four" for LTX-2.5.
+func (n mediaNeed) cardsTaken() string {
+	if n.maxCards() > 2 {
+		return "two to four" // ltxMaxCards
+	}
+	return "two"
+}
+
+// gpuReserveHint is the way out the refusals share: lease the cards by hand and run the call inside the lease.
+func gpuReserveHint(need mediaNeed) string {
+	if need.maxCards() > 2 {
+		return "lease the two to four you mean with `local-offload gpu reserve --devices <card>,<card>[,<card>[,<card>]] -- <command>`"
+	}
+	return "lease the two you mean with `local-offload gpu reserve --devices <card>,<card> -- <command>`"
+}
 
 // multicardNeed is the need of a binding that asks for the card-only placement on route (image, edit or music).
 func multicardNeed(route hostneed.Route, cfg config.Config, token string) mediaNeed {
-	n := mediaNeed{Kind: needMulticard, Token: token, RAMPair: multicardRAM(route, cfg)}
+	n := mediaNeed{Kind: needMulticard, Token: token, RAMPair: multicardRAM(route, cfg), Order: cfg.GPUMulticardOrder}
 	var family string
 	var files []mediacap.ModelFile
 	switch route {
@@ -93,7 +120,8 @@ func wanMulticardVideo(fb config.VideoFamilyBinding, renderFamily string) bool {
 }
 
 // ltxMulticardVideo reports a video call that runs the LTX-2.5 graph on the card-only placement (render/wan-multicard.mjs, --model ltx25): the binding that renders
-// asks for it and the family is ltx25 (an LTX call always names it: argModel "ltx25"). The runner puts the compute card first for it (cuda:0, ComfyUI-MultiGPU #220).
+// asks for it and the family is ltx25 (an LTX call always names it: argModel "ltx25"). The runner puts the compute card first for it (cuda:0, ComfyUI-MultiGPU #220),
+// and it is the one graph that takes more than two cards (ltxMaxCards).
 func ltxMulticardVideo(fb config.VideoFamilyBinding, renderFamily string) bool {
 	return fb.WanMulticard() && renderFamily == "ltx25"
 }
@@ -125,7 +153,7 @@ func ltxTransformerRefusal(name string) string {
 // for Wan an expert nobody named (the builder's defaults are the Q4_K files, which fit one card and were not measured split); for LTX-2.5, which has no
 // experts, a transformer the placement cannot run (ltxTransformerRefusal).
 func videoMulticardNeed(cfg config.Config, token, renderFamily string, over hostneed.VideoOverrides, fb config.VideoFamilyBinding) mediaNeed {
-	n := mediaNeed{Kind: needMulticard, Token: token, PlacementKey: "videogen_placement"}
+	n := mediaNeed{Kind: needMulticard, Token: token, PlacementKey: "videogen_placement", Order: cfg.GPUMulticardOrder}
 	n.RAMPair = func(vramGiB float64, cardsGiB []float64) hostneed.Need {
 		f := hostneed.Facts{Cfg: cfg, VRAMGiB: vramGiB, CardsGiB: cardsGiB, Placement: hostneed.PlacementMulticard}
 		if need, ok := hostneed.ForVideoCardOnly(cfg, renderFamily, over, fb.WanResidentGB, cfg.ComfyExtraArgs, f); ok {
@@ -134,6 +162,7 @@ func videoMulticardNeed(cfg config.Config, token, renderFamily string, over host
 		return hostneed.ClassDefault(f)
 	}
 	if ltxMulticardVideo(fb, renderFamily) {
+		n.MaxCards = ltxMaxCards
 		transformer := fb.Transformer
 		if t := strings.TrimSpace(over.Transformer); t != "" {
 			transformer = t // the request's own file wins over the binding's, as the runner is handed it
@@ -171,7 +200,7 @@ func animateUnetRefusal(name string) string {
 // (render/wan-multicard.mjs) sizes the placement itself, so the door leases the pair, declares the host RAM that placement earns (hostneed.ForAnimateCardOnly: 0 when both cards
 // hold their stage) and refuses, before any lease, the one thing the runner would refuse after it: a DiT the placement cannot run (animateUnetRefusal).
 func animateMulticardNeed(cfg config.Config, token string) mediaNeed {
-	n := mediaNeed{Kind: needMulticard, Token: token, PlacementKey: "animategen_placement"}
+	n := mediaNeed{Kind: needMulticard, Token: token, PlacementKey: "animategen_placement", Order: cfg.GPUMulticardOrder}
 	n.RAMPair = func(vramGiB float64, cardsGiB []float64) hostneed.Need {
 		f := hostneed.Facts{Cfg: cfg, VRAMGiB: vramGiB, CardsGiB: cardsGiB, Placement: hostneed.PlacementMulticard}
 		if need, ok := hostneed.ForAnimateCardOnly(cfg, cfg.AnimateGenResidentGB, f); ok {
@@ -265,7 +294,7 @@ func multicardRAM(route hostneed.Route, cfg config.Config) func(vramGiB float64,
 func multicardLaunch(cfg config.Config) imagegen.ComfyLaunch {
 	l := comfyLaunch(cfg, false)
 	l.DynamicVRAM = ""
-	// The pair has an instance of its own, keyed and ported by the runner from the two cards: the
+	// The set has an instance of its own, keyed and ported by the runner from its cards: the
 	// configured instance (comfy_instance) does not apply, and the post-run /free still goes to it.
 	l.Instance, l.API = "", ""
 	return l
@@ -286,7 +315,34 @@ func nonDisplayCards(cards []gpuprobe.Card) (ids []string, uncounted int) {
 	return ids, uncounted
 }
 
-// planMulticard is planMedia for a card-only need: the box's two non-display cards, named, or the reason there is no plan.
+// preferredCards puts the eligible cards (lease ids, sorted) in the order gpu_multicard_order prefers: the cards it names first, in the order named, then the rest by
+// lease id. An element is turned into a card by the card table's own matcher (gpuprobe.ResolveCards, the one gpu_comfy_order is read with); one that matches no card, matches
+// several, names a card already placed or names a card that is not eligible (the display card, a card whose display state is unknown) is skipped, and the rest of the list still applies.
+func preferredCards(cards []gpuprobe.Card, eligible []string, order string) []string {
+	out := make([]string, 0, len(eligible))
+	for _, key := range strings.Split(order, ",") {
+		key = strings.Trim(strings.TrimSpace(key), `"'`)
+		if key == "" {
+			continue
+		}
+		got, err := gpuprobe.ResolveCards(cards, []string{key})
+		if err != nil {
+			continue
+		}
+		if id := got[0].LeaseID(); containsString(eligible, id) && !containsString(out, id) {
+			out = append(out, id)
+		}
+	}
+	for _, id := range eligible {
+		if !containsString(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// planMulticard is planMedia for a card-only need: the box's non-display cards, named, or the reason there is no plan. The call takes the first two of them in the
+// order gpu_multicard_order prefers (the first up to four for LTX-2.5, mediaNeed.MaxCards), so a box with more cards than the recipe takes runs it on the preferred ones.
 func planMulticard(need mediaNeed, cards []gpuprobe.Card, tableErr error) (mediaPlan, error) {
 	key := need.PlacementKey
 	if tableErr != nil || len(cards) == 0 {
@@ -294,10 +350,10 @@ func planMulticard(need mediaNeed, cards []gpuprobe.Card, tableErr error) (media
 		if tableErr != nil {
 			cause = tableErr.Error()
 		}
-		return mediaPlan{}, &errMulticard{fmt.Sprintf("%s is multicard, which needs the card table to name its two non-display cards, and the card table could not be read (%s): the call does not run on the whole node, where the runner would refuse it", key, cause)}
+		return mediaPlan{}, &errMulticard{fmt.Sprintf("%s is multicard, which needs the card table to name its %s non-display cards, and the card table could not be read (%s): the call does not run on the whole node, where the runner would refuse it", key, need.cardsTaken(), cause)}
 	}
 	ids, uncounted := nonDisplayCards(cards)
-	if len(ids) != 2 {
+	if len(ids) < 2 {
 		have := "none"
 		if len(ids) > 0 {
 			have = strings.Join(ids, ", ")
@@ -306,24 +362,34 @@ func planMulticard(need mediaNeed, cards []gpuprobe.Card, tableErr error) (media
 		if uncounted > 0 {
 			note = fmt.Sprintf("; %d card(s) whose display state the driver did not report are not counted", uncounted)
 		}
-		return mediaPlan{}, &errMulticard{fmt.Sprintf("%s is multicard, which runs on exactly two non-display cards, and this box has %d (%s)%s: %s, or unset %s", key, len(ids), have, note, gpuReserveHint, key)}
+		wants := "needs at least two non-display cards (it runs on two)"
+		if need.maxCards() > 2 {
+			wants = "runs on two to four non-display cards" // ltxMaxCards
+		}
+		return mediaPlan{}, &errMulticard{fmt.Sprintf("%s is multicard, which %s, and this box has %d (%s)%s: %s, or unset %s", key, wants, len(ids), have, note, gpuReserveHint(need), key)}
 	}
+	ids = preferredCards(cards, ids, need.Order)
+	if max := need.maxCards(); len(ids) > max {
+		ids = ids[:max]
+	}
+	sort.Strings(ids)
 	return mediaPlan{ids: ids, pair: true}, nil
 }
 
-// noCardLeases is the answer of a card-only call on a host that cannot lease cards: no lease can name the two cards, and the whole-node lease the call
+// noCardLeases is the answer of a card-only call on a host that cannot lease cards: no lease can name the cards, and the whole-node lease the call
 // would otherwise take names none.
 func noCardLeases(need mediaNeed, openErr error) error {
 	key := need.PlacementKey
 	if openErr != nil {
-		return &errMulticard{fmt.Sprintf("%s is multicard, which needs card-scoped leases to name its two cards, and the lease directory cannot be opened: %v", key, openErr)}
+		return &errMulticard{fmt.Sprintf("%s is multicard, which needs card-scoped leases to name its %s cards, and the lease directory cannot be opened: %v", key, need.cardsTaken(), openErr)}
 	}
-	return &errMulticard{fmt.Sprintf("%s is multicard but this host does not lease cards (gpu_card_scoped_leases is off, or its reader audit is not green), so no lease can name the two cards the placement runs on and the runner would refuse a whole-node call: turn card-scoped leases on after a green reader audit, %s, or unset %s", key, gpuReserveHint, key)}
+	return &errMulticard{fmt.Sprintf("%s is multicard but this host does not lease cards (gpu_card_scoped_leases is off, or its reader audit is not green), so no lease can name the %s cards the placement runs on and the runner would refuse a whole-node call: turn card-scoped leases on after a green reader audit, %s, or unset %s", key, need.cardsTaken(), gpuReserveHint(need), key)}
 }
 
 // acquireInheritedPair serves a card-only call that runs under a lease its parent holds (`gpu reserve --devices <a>,<b> -- <command>`; held is
-// GPU_LEASE_DEVICES). The lease is not ours to renew or release. It must hold exactly two non-display cards of this box; anything else is refused with
-// the reason, never run on one card or on the whole node. The in-process slots take both cards, so two calls of this process do not share the pair.
+// GPU_LEASE_DEVICES). The lease is not ours to renew or release. It must hold distinct non-display cards of this box, at least two and at most what the
+// recipe takes (two; LTX-2.5 up to four, ltxMaxCards); anything else is refused with the reason, never run on one card or on the whole node. The in-process
+// slots take all of its cards, so two calls of this process do not share them.
 func (p *Pipeline) acquireInheritedPair(ctx context.Context, inherited, held []string, wait time.Duration, need mediaNeed) (mediaGrant, bool, string, error) {
 	key := need.PlacementKey
 	cards, _, terr := p.alloc.CardTable(ctx, p.cfg)
@@ -334,9 +400,9 @@ func (p *Pipeline) acquireInheritedPair(ctx context.Context, inherited, held []s
 	eligible, _ := nonDisplayCards(cards)
 	ids := append([]string(nil), held...)
 	sort.Strings(ids)
-	ok := len(ids) == 2 && ids[0] != ids[1]
-	for _, id := range ids {
-		if !containsString(eligible, id) {
+	ok := len(ids) >= 2 && len(ids) <= need.maxCards()
+	for i, id := range ids {
+		if !containsString(eligible, id) || (i > 0 && ids[i-1] == id) {
 			ok = false
 		}
 	}
@@ -345,10 +411,10 @@ func (p *Pipeline) acquireInheritedPair(ctx context.Context, inherited, held []s
 		if len(held) > 0 {
 			holds = strings.Join(held, ", ")
 		}
-		return mediaGrant{}, true, "", &errMulticard{fmt.Sprintf("%s is multicard, which runs on exactly two non-display cards, and this process runs under a lease on %s: %s, or unset %s", key, holds, gpuReserveHint, key)}
+		return mediaGrant{}, true, "", &errMulticard{fmt.Sprintf("%s is multicard, which runs on %s non-display cards, and this process runs under a lease on %s: %s, or unset %s", key, need.cardsTaken(), holds, gpuReserveHint(need), key)}
 	}
 	if !mediaSlots.take(ids, wait) {
-		return mediaGrant{}, true, "", &errGPUBusy{detail: fmt.Sprintf("the two cards of the lease this process runs under (%s) are not both free of other jobs here after %s", strings.Join(ids, ", "), wait)}
+		return mediaGrant{}, true, "", &errGPUBusy{detail: fmt.Sprintf("the cards of the lease this process runs under (%s) are not all free of other jobs here after %s", strings.Join(ids, ", "), wait)}
 	}
 	core.MarkWorking(ctx)
 	var once sync.Once

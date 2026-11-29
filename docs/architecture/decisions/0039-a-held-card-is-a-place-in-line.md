@@ -321,3 +321,35 @@ footprint over the cap's budget) is refused at once. The operator keeps his over
 What it does not do: a whole-node lease is unchanged (maintenance leases need it), and its unpinned command is not
 confined; a job admitted while the operator was away is not evicted when he returns; a Vulkan pin
 (`GGML_VK_VISIBLE_DEVICES`) is neither read as a card pin nor confined.
+
+## Amendment 2026-11-28 (the card-only placement is a set of two to four cards for LTX-2.5 and a pair for every other recipe, and a box with more cards serves it on the preferred ones)
+
+The 2026-10-11 amendment made the card-only placement a named PAIR and refused a box with more than two non-display cards until the operator named the pair by hand. Two things
+showed that was too narrow. A 20 s LTX-2.5 clip at 1920x1088 does not fit any pair of 16 GB cards: the sampler, the latent upscaler and the CUDA context take the whole compute card, so no part of the 20.1 GiB DiT
+can stay on it, and the one storage card would need 22.7 GiB against 14.9 GiB usable. And the box the placement was built for has three non-display cards, so under the old rule it ran no
+card-only call at all without a hand-made lease. Measured on 2026-11-28 on one workstation with three RTX 5060 Ti 16 GB cards (two on 8 PCIe lanes, one on 4 lanes in an external dock), the same 1920x1088x481 clip ran in
+1,414.5 s of ComfyUI time on three cards, and a 1280x704x121 clip took 130.0 s warm on three against 124.0 s on two (two separate runs, not one controlled comparison).
+
+Decision, for a binding with `videogen_placement` (or `imagegen_placement`, `gen_edit_placement`, `musicgen_placement`, `animategen_placement`) set to `multicard`. It supersedes clause 1 of the
+2026-10-11 amendment where that says the plan is two cards and a box with more is refused, and the sentence of clause 2 that a parent lease must hold exactly two non-display cards; the rest of that amendment stands.
+
+1. **The plan is a named SET.** It is two to four non-display cards for LTX-2.5 (`videogen_family: ltx25`) and exactly two for every other recipe (Wan 2.2 video, WAN-Animate-2, the image, edit and music recipes of
+   `render/multicard-recipes.json`). It is still named, never allocated. The display card is never in it and a card whose display state the driver did not report is not counted. The runner has a flag of its own
+   (`--wan-display-gb`) that lets a display card hold a named share of the DiT as its last storage card; the typed door never passes it, so no typed call includes the display card.
+2. **More cards are storage, never compute.** The int8 DiT must compute on cuda:0 (ComfyUI-MultiGPU issue #220), and one card runs the sampler, so a third or fourth card holds donor blocks of the DiT and the
+   VAEs and adds no compute. It buys a clip the pair cannot hold, not speed, and the recipes that fit a pair gain nothing from a third card, which is why they stay at two.
+3. **A box with more non-display cards than the recipe takes serves it on the preferred ones, and does not refuse it.** The preference is `gpu_multicard_order`, a comma list of indices or UUID prefixes in the
+   format of `gpu_comfy_order`: the cards it names come first in the order named, the others follow by lease id, and the call takes the first two (LTX-2.5 the first four). It is a preference and not a
+   requirement, so an element that names no eligible card (an unknown card, the display card, a card of unknown display state, a card already named) is skipped and the rest still applies, and `doctor` reports a UUID in it that no live card has with the
+   other card references. The order is the operator's to declare, as the ComfyUI order is, and the door does not guess it from a card's index or link width; unset it is lease-id order, which is deterministic.
+4. **Fewer than two is refused, and a parent lease is the set.** A box with fewer than two non-display cards, a host that does not lease cards and an unreadable card table still answer `gpu_lease_unavailable` with the reason and the way
+   out (`gpu reserve --devices <card>,<card>[,<card>[,<card>]]`). Under a parent lease the call runs on every card the lease holds, and only if they are distinct non-display cards, exactly two for a two-card recipe and two to four for LTX-2.5; a lease of three
+   cards for a two-card recipe is refused with the reason, never run on two of them, and `gpu_multicard_order` does not apply, because the lease's own cards are the set.
+5. **The declaration is the set's.** Clause 4 of the 2026-10-11 amendment holds: the door declares 0 host RAM only when the measured stages fit. For LTX-2.5 on three or four cards the stages are the compute card's (its share of the DiT, the latent upscaler and the context) and the storage cards'
+   together (the rest of the DiT and both VAEs); a non-Windows host then declares 0, and a Windows host declares 24 GiB touched and 46 GiB of commit, stated, from the 2026-11-28 run (WDDM charges card allocations to commit). Four cards have no run of their own and use the same figures until one replaces them.
+
+Alternatives rejected. *Every recipe on every non-display card*: the pair recipes gain nothing from a third card, and a card on a narrow link would carry weights for no gain. *Keeping the refusal of a box with more than two cards*: it left the one box the placement
+was built for with no card-only call. *Choosing the cards by a rule* (link width, free VRAM, power): which cards suit a recipe was measured on one box only, so the operator declares it, as the ComfyUI order is, and the door does not guess.
+
+Related code: `internal/pipeline/mediamulticard.go` (`planMulticard`, `preferredCards`, `acquireInheritedPair`, `ltxMaxCards`), `internal/hostneed/hostneed.go` (`ltxManyCards`, `videoWindowsFiguresMany`, `LTXMaxCards`), `internal/config`
+(`gpu_multicard_order`, `CardRefs`), `render/wan-multicard.mjs` (`LTX_MAX_CARDS`, `resolveLtxCards`). Related docs: [media-generation.md](../../systems/media-generation.md) ("Model bindings", "What the typed door does", "LTX-2.5 on three or four cards").

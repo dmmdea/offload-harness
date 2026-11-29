@@ -13,6 +13,7 @@ import (
 // in the file and names nothing; each reader below then degrades its own way, and the Effect says how.
 //
 //   - gpu_comfy_order: comma list of nvidia-smi indices or UUID prefixes.
+//   - gpu_multicard_order: the same list format, the card-only placement's preference among the non-display cards.
 //   - primary_gpu_uuid: one whole UUID.
 //   - layers[].display_device: an index, a UUID prefix, or "auto"; layers[].devices[] and layers[].seats[].device:
 //     index lists that a box which re-enumerates its cards writes as UUIDs.
@@ -22,12 +23,13 @@ import (
 // audiocpp_device hold only indices). A pin a macro writes is not a literal list to the serving config reader
 // (internal/servingcfg) and is not read; `audit-yaml` expands macros and judges it.
 const (
-	effectComfyOrder = "ComfyUI's device order is not declared, so a command naming --cuda-device N (comfy_cuda_device) is reserved as the whole node and card-scoped media leases fall back to whole-node holds"
-	effectPrimary    = "/fleet/health's headline VRAM falls back to the largest-total-VRAM card, so the node advertises another card's capacity"
-	effectDisplay    = "the layer's display-card guards cannot resolve the card, so they refuse every placement on that layer (they fail closed)"
-	effectLayerSeat  = "the seat's placed devices name no card, and the display-floor guard cannot show the seat to be off the display card, so it counts the seat as on it"
-	effectLayerSet   = "documentary only (the seats carry the pins), but it names a card that is not there"
-	effectServing    = "CUDA hides every device from the first pin it cannot resolve, so a seat pinned only to it sees no GPU and llama.cpp loads it on the CPU (host RAM); a seat that also pins a live card runs on fewer cards than it was sized for"
+	effectComfyOrder     = "ComfyUI's device order is not declared, so a command naming --cuda-device N (comfy_cuda_device) is reserved as the whole node and card-scoped media leases fall back to whole-node holds"
+	effectMulticardOrder = "the preference names a card that is not there, so that element is skipped and the card-only placement orders the rest of the cards by lease id"
+	effectPrimary        = "/fleet/health's headline VRAM falls back to the largest-total-VRAM card, so the node advertises another card's capacity"
+	effectDisplay        = "the layer's display-card guards cannot resolve the card, so they refuse every placement on that layer (they fail closed)"
+	effectLayerSeat      = "the seat's placed devices name no card, and the display-floor guard cannot show the seat to be off the display card, so it counts the seat as on it"
+	effectLayerSet       = "documentary only (the seats carry the pins), but it names a card that is not there"
+	effectServing        = "CUDA hides every device from the first pin it cannot resolve, so a seat pinned only to it sees no GPU and llama.cpp loads it on the CPU (host RAM); a seat that also pins a live card runs on fewer cards than it was sized for"
 )
 
 // uuidKeys picks the UUID-valued elements out of a comma list. loose accepts any element a card key can be (a UUID
@@ -56,6 +58,9 @@ func uuidKeys(list string, loose bool) []string {
 func (c Config) CardRefs() (refs []gpuprobe.Ref, unchecked []string) {
 	for _, k := range uuidKeys(c.GPUComfyOrder, true) {
 		refs = append(refs, gpuprobe.Ref{Setting: "gpu_comfy_order", Key: k, Effect: effectComfyOrder})
+	}
+	for _, k := range uuidKeys(c.GPUMulticardOrder, true) {
+		refs = append(refs, gpuprobe.Ref{Setting: "gpu_multicard_order", Key: k, Effect: effectMulticardOrder})
 	}
 	if k := strings.TrimSpace(c.PrimaryGPUUUID); k != "" {
 		refs = append(refs, gpuprobe.Ref{Setting: "primary_gpu_uuid", Key: k, Effect: effectPrimary, Exact: true})

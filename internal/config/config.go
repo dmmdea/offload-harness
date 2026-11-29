@@ -1493,6 +1493,14 @@ type Config struct {
 	// is set (or the box has one card). Unset, such a lease stays whole-node and says
 	// why; nothing is ever guessed. Measure it with a CUDA_VISIBLE_DEVICES=<uuid> probe.
 	GPUComfyOrder string `json:"gpu_comfy_order,omitempty"`
+	// GPUMulticardOrder is which of this box's non-display cards the card-only placement at the typed doors (imagegen_placement, gen_edit_placement, musicgen_placement,
+	// videogen_placement, animategen_placement: multicard) prefers: a comma list of nvidia-smi indices or UUID prefixes, the same element format as gpu_comfy_order ("2,0,1").
+	// It matters on a box with more non-display cards than a recipe takes: the two-card recipes take the first two cards of the order and the LTX-2.5 video recipe the first
+	// two to four (it takes every card it can use up to four), so listing the cards first is how a card on a narrower PCIe link, such as one in an external dock, is kept out of
+	// the two-card recipes while LTX-2.5 may still use it for storage. Cards the list does not name follow the listed ones in lease-id order; unset is lease-id order. An element
+	// that matches no card, a display card or a card whose display state the driver did not report is skipped, not an error. The display card is never in the placement
+	// whatever this says.
+	GPUMulticardOrder string `json:"gpu_multicard_order,omitempty"`
 	// GPUHostRAMHeadroomGiB is the host memory every GPU lease grant keeps free beyond what
 	// the lease declares (`gpu reserve --ram` and --ram-commit, the estimate from its model files, the class
 	// default; internal/hostneed): a grant is admitted only while the available RAM, less the working set it

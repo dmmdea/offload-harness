@@ -90,7 +90,7 @@ func resolveReserveHostRAMWith(ramGiven bool, ramGiB float64, class gpulease.Cla
 	call, recognised := hostneed.ParseRenderCall(cmdArgs)
 	if readCards && !ramGiven && (recognised || class == gpulease.ClassMedia) {
 		// CardsGiB is each leased card's size: the card-only Wan placement (comfy-video.mjs --wan-placement multicard) runs on
-		// exactly two of them and is sized against the pair, where every other call is sized against the largest one.
+		// two of them (the LTX-2.5 graph on two to four) and is sized against those, where every other call is sized against the largest one.
 		if known != nil {
 			facts.VRAMGiB = hostneed.LargestCardGiB(known, ids)
 			facts.CardsGiB = hostneed.LeasedCardsGiB(known, ids)
