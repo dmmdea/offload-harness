@@ -140,8 +140,12 @@ export function planImageMulticard({
   checkPeaks(recipe, residentGb, pair, flags);
   // a compute-first row (rowDevices) is launched with the compute card first, under that order's own instance key
   const devices = rowDevices(recipe);
-  const launch = launchFn ? launchFn(pair, { comfyDir, recipe }) : relabel(() => multicardLaunch(pair, { comfyDir, packDirsFn: (d) => imagePackDirs(d, recipe, listFn), order: devices.order }));
-  const plan = { pair, launch, residentGb, recipe, comfyDir, env: multicardEnv(env, launch, table) };
+  const built = launchFn ? launchFn(pair, { comfyDir, recipe }) : relabel(() => multicardLaunch(pair, { comfyDir, packDirsFn: (d) => imagePackDirs(d, recipe, listFn), order: devices.order }));
+  // A GGUF recipe is loaded by ComfyUI-GGUF, so that pack is in this launch's whitelist (imagePackDirs) and `gguf` rides the launch, as it does for a GGUF Wan expert:
+  // a kept instance of the pair that was launched for a recipe without the pack is then replaced, not reused (comfy-lifecycle.mjs). Without it a krea2 call
+  // followed inside the idle bound by a 2512 GGUF one reused the instance and failed on ComfyUI's KeyError 'unet_gguf'.
+  const launch = (recipe.packs || []).includes("gguf") ? { ...built, gguf: true } : built;
+  const plan ={ pair, launch, residentGb, recipe, comfyDir, env: multicardEnv(env, launch, table) };
   const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
   const share = residentGb === null ? "the whole DiT on the compute card" : `${residentGb} GiB of the DiT resident on the compute card`;
   const cardLines = devices.compute === "cuda:0"

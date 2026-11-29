@@ -118,12 +118,20 @@ export function buildQwenImage({
   g["7"] = String(negative).trim()
     ? { class_type: "CLIPTextEncode", inputs: { text: negative, clip: ["2", 0] } }
     : { class_type: "ConditioningZeroOut", inputs: { conditioning: ["6", 0] } };
+  // multicard: a card-only (--gpu-only) launch never moves a loaded model off its card on its own, and the storage card holds the text encoder where the
+  // DiT's donor blocks land at the sampler. So the harness's OffloadFreeAfterEncode (render/comfyui-ext) takes the encoder off the card once the prompt is
+  // encoded; the sampler reads the conditioning through it, so the release lands before the DiT does (wf-krea2.mjs has the run that failed without it).
+  let cond = [["6", 0], ["7", 0]];
+  if (recipe) {
+    g["12"] = { class_type: "OffloadFreeAfterEncode", inputs: { positive: cond[0], negative: cond[1], clip: ["2", 0] } };
+    cond = [["12", 0], ["12", 1]];
+  }
   g["8"] = { class_type: "EmptySD3LatentImage", inputs: { width, height, batch_size: 1 } };
   g["9"] = {
     class_type: "KSampler",
     inputs: {
       seed, steps, cfg, sampler_name: sampler, scheduler, denoise: 1.0,
-      model: ["5", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["8", 0],
+      model: ["5", 0], positive: cond[0], negative: cond[1], latent_image: ["8", 0],
     },
   };
   g["10"] = { class_type: "VAEDecode", inputs: { samples: ["9", 0], vae: ["3", 0] } };

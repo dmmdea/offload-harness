@@ -1141,6 +1141,20 @@ The launchable card-only IMAGE rows are therefore the 2.1 bf16 and int8 convrot 
   - At `--resolution 1024`: the encoder phase peaked at 12.41 and 6.63 GiB, and the sampler at 9.61 GiB with the cache kept, in 88.8 s (about 3.7 s per step).
   - The row's figures, 12.9 and 7.5, are the cap run's peaks (nvidia-smi, CUDA context included). ComfyUI's anonymous memory peaked at 1.60 GiB, and host free memory never fell under 11.24 GiB.
 
+**Every card-only image and edit graph releases its text encoder through a node.** A `--gpu-only` launch never moves a loaded model off its card by itself, and on the two-card rows the
+storage card holds the text encoder where the DiT's donor blocks land at the sampler. The 2.1 graphs have routed their conditioning through `OffloadFreeAfterEncode` since they were written; the
+krea2, 2512 and 2511 graphs did not, so they ran only when ComfyUI dropped the encoder by itself (the 2026-10-20 peaks above show it did then). Observed 2026-11-28: a krea2 render at
+1024x1024 on two 16 GiB cards failed at the sampler with `Allocation on device 0 would exceed allowed memory`, the 8.27 GiB encoder still on the storage card when 12.88 GiB of the DiT
+arrived there. Under the multicard placement `wf-krea2.mjs` (node 12), `wf-qwen-image.mjs` (node 12) and `wf-qwen-image-edit.mjs` (node 14, after the reference VAE encode) now route the
+conditioning through the same node, so the encoder is off the card before the DiT is placed; the single placement's graphs are unchanged. Measured the same day through the typed doors on the
+same two cards (RTX 5060 Ti 16 GB): krea2 1024x1024 in 84.5 s of ComfyUI time (`text encoder released`, 8.27 GiB freed on the storage card), the 2511 fp8mixed edit of one 1024x1024 source in
+134.1 s (7.72 GiB freed), and the 2512 Q5_1 GGUF at 1328x1328 in 612 s (7.72 GiB freed).
+
+**A GGUF image recipe marks its launch.** The 2512 Q5_1 row's launch whitelist carries ComfyUI-GGUF, and the launch itself is marked `gguf`, as a GGUF Wan expert's is, so a kept two-card
+instance that was launched for a recipe without that pack (krea2, the 2511 fp8mixed edit) is replaced and not reused. Until 2026-11-28 the image planner did not mark it: a 2512 call inside the
+idle bound of a krea2 instance reused that instance and failed in 4 s on ComfyUI's `KeyError: 'unet_gguf'`. The 2512 run above followed a krea2 render inside that bound: the instance was
+replaced by one whose import list carries ComfyUI-GGUF, and the render completed.
+
 Every image arm of the 10-11 benchmark ran the stock loader, which charges each weight file to host
 commit, so the 2511 Q5_1 GGUF edit row keeps what the arms showed and
 its split share and peaks are arithmetic from them: it is *predicted*, and the file says so per row (`basis`, `evidence`). A live run
