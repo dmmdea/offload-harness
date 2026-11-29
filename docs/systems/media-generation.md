@@ -564,7 +564,7 @@ the graph names before submitting (`render/comfy-nodes.mjs`), so a missing pack 
 **The post-decode upscaler is the machine's, not the family's.** `upscale: true` enlarges the decoded frames with
 `videogen_upscale_model` to `videogen_upscale_width` x `videogen_upscale_height`. A `videogen_families` entry replaces the
 flat keys for its family, with this one exception: an entry that names no `upscale_model` keeps the three flat keys, and an
-entry that names its own keeps its own model and size. Until 0.241.1 the entry replaced them too, so on a box seated to
+entry that names its own keeps its own model and size. Through 0.241.2 the entry replaced them too, so on a box seated to
 LTX-2.5 with a `wan22` entry a Wan render with `upscale: true` was written at its native size and reported as a success
 (2026-11-29, a two-card Ampere box: 1920x1080 asked, 768x432 written; with the keys reaching the runner the same request
 wrote 1920x1080 in 1,526 s).
