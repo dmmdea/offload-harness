@@ -123,10 +123,15 @@ test("the 2.1 edit graph under multicard changes the three loaders and routes th
 
 const Q2512 = { prompt: "a matte bottle", unet: "qwen-image-2512-Q5_1.gguf", ...QWEN_IMAGE_PRESETS.full, seed: 7 };
 
-test("2512 GGUF multicard: the GGUF DisTorch2 loader on cuda:1, the fp8 encoder and the VAE whole on cuda:0, the rest unchanged", () => {
+test("2512 GGUF multicard: the GGUF DisTorch2 loader on cuda:1, the fp8 encoder and the VAE whole on cuda:0, the conditioning routed through the encoder release (node 12), the rest unchanged", () => {
   const single = buildQwenImage({ ...Q2512 });
   const g = buildQwenImage({ ...Q2512, placement: "multicard" });
-  assert.deepEqual(rest(g), rest(single));
+  // the sampler reads positive and negative through node 12, which hands on nodes 6 and 7 unchanged
+  const back = JSON.parse(JSON.stringify(rest(g)), (k, v) => (Array.isArray(v) && v.length === 2 && v[0] === "12" ? [v[1] === 0 ? "6" : "7", 0] : v));
+  delete back["12"];
+  assert.deepEqual(back, rest(single), "every node but the three loaders and the release is the single graph's, link for link");
+  assert.deepEqual(g["12"], { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["6", 0], negative: ["7", 0], clip: ["2", 0] } });
+  assert.ok(!("12" in single), "the single graph has no release: nothing shares the card with the encoder there");
   assert.deepEqual(g["1"], {
     class_type: "UnetLoaderGGUFDisTorch2MultiGPU",
     inputs: { unet_name: Q2512.unet, compute_device: "cuda:1", virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: "cuda:1,10gb;cuda:0,*", eject_models: false },
@@ -170,9 +175,12 @@ test("2511 fp8mixed multicard: the measured split, with the bypass LoRA loader (
   assert.deepEqual(g["2"], { class_type: "CLIPLoaderMultiGPU", inputs: { clip_name: "qwen_2.5_vl_7b_fp8_scaled.safetensors", type: "qwen_image", device: "cuda:0" } });
   assert.deepEqual(g["3"], { class_type: "VAELoaderMultiGPU", inputs: { vae_name: "qwen_image_vae.safetensors", device: "cuda:0" } });
   assert.deepEqual(g["6"], { class_type: "LoraLoaderBypassModelOnly", inputs: { model: ["1", 0], lora_name: QWEN_EDIT_PRESETS.lightning8.lora, strength_model: 1.0 } });
-  // every other node is the single graph's, except the LoRA node's class
-  const strip = (x) => Object.fromEntries(Object.entries(x).filter(([id]) => !["1", "2", "3", "6"].includes(id)));
-  assert.deepEqual(strip(g), strip(single));
+  // every other node is the single graph's, except the LoRA node's class and the encoder release (node 14), through which the sampler reads nodes 8 and 9
+  const strip = (x) => Object.fromEntries(Object.entries(x).filter(([id]) => !["1", "2", "3", "6", "14"].includes(id)));
+  const back = JSON.parse(JSON.stringify(strip(g)), (k, v) => (Array.isArray(v) && v.length === 2 && v[0] === "14" ? [v[1] === 0 ? "8" : "9", 0] : v));
+  assert.deepEqual(back, strip(single));
+  assert.deepEqual(g["14"], { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["8", 0], negative: ["9", 0], clip: ["2", 0] } });
+  assert.ok(!("14" in single), "the single graph has no release");
   assert.equal(single["6"].class_type, "LoraLoaderModelOnly", "the single graph keeps the merging loader");
 });
 

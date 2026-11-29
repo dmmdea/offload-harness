@@ -193,11 +193,20 @@ export function buildQwenImageEdit({
   g["8"] = { class_type: "TextEncodeQwenImageEditPlus", inputs: { clip: ["2", 0], prompt, vae: ["3", 0], image1: ["5", 0] } };
   g["9"] = { class_type: "TextEncodeQwenImageEditPlus", inputs: { clip: ["2", 0], prompt: negative, vae: ["3", 0], image1: ["5", 0] } };
   g["10"] = { class_type: "VAEEncode", inputs: { pixels: ["5", 0], vae: ["3", 0] } };
+  // multicard: a card-only (--gpu-only) launch never moves a loaded model off its card on its own, and the storage card holds the text encoder where the
+  // DiT's donor blocks land at the sampler. So the harness's OffloadFreeAfterEncode (render/comfyui-ext) takes the encoder off the card once both prompts
+  // are encoded (its text and its vision pass are done by then); the sampler reads the conditioning through it, so the release lands before the DiT does
+  // (wf-krea2.mjs has the run that failed without it).
+  let cond = [["8", 0], ["9", 0]];
+  if (recipe) {
+    g["14"] = { class_type: "OffloadFreeAfterEncode", inputs: { positive: cond[0], negative: cond[1], clip: ["2", 0] } };
+    cond = [["14", 0], ["14", 1]];
+  }
   g["11"] = {
     class_type: "KSampler",
     inputs: {
       seed, steps, cfg, sampler_name: sampler, scheduler, denoise: 1.0,
-      model: ["7", 0], positive: ["8", 0], negative: ["9", 0], latent_image: ["10", 0],
+      model: ["7", 0], positive: cond[0], negative: cond[1], latent_image: ["10", 0],
     },
   };
   g["12"] = { class_type: "VAEDecode", inputs: { samples: ["11", 0], vae: ["3", 0] } };
