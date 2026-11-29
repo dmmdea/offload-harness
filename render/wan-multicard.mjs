@@ -1377,12 +1377,14 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     // Every block on the card that stores it is the default whenever each card has room to run its own blocks at this clip. A clip that leaves none (a long
     // 1080p one takes the whole compute card for the sampler) runs on one compute card, as the placement always did, and that is said once; named, it is refused.
     let compute = ltxCompute(flags);
+    let computeNote = "";
     const stored = compute === LTX_COMPUTE_STORED ? ltxStoredShare(pair, flags, widths) : null;
     if (stored && !stored.ok) {
       const room = `at ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) a card needs about ${ltxStoredWorkGib(clip.tokens).toFixed(1)} GiB beside its share of the DiT to run its own blocks`;
       if ("ltx-compute" in flags) throw placementError(`--ltx-compute ${LTX_COMPUTE_STORED} runs every block of the DiT on the card that stores it, and ${room}, which these cards do not have: ${stored.why}. Leave the flag out (one card then computes and the others store) or lease more cards`);
       compute = LTX_COMPUTE_ONE;
-      say(`LTX-COMPUTE-NOTE: ${room}, which these cards do not have, so one card computes and the others store (--ltx-compute ${LTX_COMPUTE_ONE}): every stored block's weights cross to the compute card at every sampler step`);
+      // said once the one-card placement below stands: a refusal both placements share (a display share the card has no room for) is then not preceded by this
+      computeNote = `LTX-COMPUTE-NOTE: ${room}, which these cards do not have, so one card computes and the others store (--ltx-compute ${LTX_COMPUTE_ONE}): every stored block's weights cross to the compute card at every sampler step`;
     }
     const set = (pair.rest || []).length > 0;
     let placed = null;
@@ -1401,8 +1403,9 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
       placed = set ? ltxPlacement(pair, residentGb, flags, widths) : null;
       if (!set) checkLtxResident(residentGb, pair, flags);
     }
+    if (computeNote) say(computeNote);
     const decode = ltxDecode(flags, pair, { vaeDevice: placed ? placed.vaeDevice : LTX25_STORAGE_DEVICE });
-    say("LTX-PLACEMENT-NOTE: two LTX-2.5 clips were measured, on three 16 GiB cards: 1280x704x121 with the default " + LTX25_RESIDENT_GB_DEFAULT + " GiB share peaked at 11.06 GiB on the compute card (14.34 GiB with a 12 GiB share), and 1920x1088x481 with no share peaked at 15.31 GiB; a size between them is interpolated and a larger one unmeasured. With this build's defaults the first took 88 to 98 s of ComfyUI time and the second 495 s, and the " + MULTICARD_WAIT_SEC + " s default wait is the Wan film's (pass --wait-sec to change it)");
+    say("LTX-PLACEMENT-NOTE: two LTX-2.5 clips were measured, on three 16 GiB cards: 1280x704x121 with the default " + LTX25_RESIDENT_GB_DEFAULT + " GiB share peaked at 11.06 GiB on the compute card (14.34 GiB with a 12 GiB share), and 1920x1088x481 with no share peaked at 15.31 GiB; a size between them is interpolated and a larger one unmeasured. With this build's defaults the first took 88 to 101 s of ComfyUI time and the second 495 s, and the " + MULTICARD_WAIT_SEC + " s default wait is the Wan film's (pass --wait-sec to change it)");
     const launch = launchFn(pair, { comfyDir, packDirsFn: (d) => packDirs(d, undefined, [PACK_MULTIGPU]), order: CARD_ORDER_COMPUTE_FIRST });
     // what the graph takes beyond the pair's defaults: the shares of a larger set, and the frames' card when the clip is decoded tile by tile (ltxDecode)
     // a display card stores blocks and never computes: under stored compute the router runs its blocks on the card the pass is on
