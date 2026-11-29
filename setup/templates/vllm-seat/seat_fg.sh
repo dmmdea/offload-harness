@@ -69,6 +69,19 @@ MPX=(); [ -n "${SEAT_MP_EXTRA_ARGS:-}" ] && read -r -a MPX <<< "$SEAT_MP_EXTRA_A
 
 # Everything the engine prints must reach llama-swap's per-model log AND the seat log.
 exec > >(tee -a "$LOG") 2>&1
+# THE LAUNCH MARKER. This script prepares for 40 to 150 s (the share, the MP server, the VRAM precheck) before it BECOMES the
+# engine (exec, at the end), and until then nothing of it is what seat_stop.sh stops: there is no `vllm serve` and no VLLM::
+# process yet. A stop that arrived in that time stopped nothing, said "seat stopped", and the engine came up after it with
+# nobody tracking it. Measured 2026-11-29 on the reference workstation: a render's unload stopped the seat one second after
+# its start was requested, the engine came up 39 s later on the two cards the render had just been granted, llama-swap
+# listed no model, and it held 8.9 GiB on each card and 50 GiB of host commit for the render's 25 minutes (the render never
+# finished). So the launcher says who it is: its pid and its start time (a recycled pid is never taken for it), in a file
+# named by the engine port, which is how seat_stop.sh matches a seat. seat_stop.sh ends a launcher it finds there. After the
+# exec the same pid is `vllm serve`, which the stop already matches. A marker that cannot be written is said and costs only
+# this protection.
+LAUNCH_MARK="${SEAT_LAUNCH_MARK:-$WORK/seat-launching-$PORT}"
+proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+printf '%s %s\n' "$$" "$(proc_start $$)" > "$LAUNCH_MARK" 2>/dev/null || echo "seat_fg: WARN could not write the launch marker $LAUNCH_MARK — a stop that arrives before the engine starts will not end this launch"
 case "$KV_POLICY" in
   ""|recompute|fail) ;;
   *) echo "seat_fg: REFUSING to start — SEAT_KV_LOAD_FAILURE_POLICY=$KV_POLICY (want recompute, fail, or empty)"; exit 1 ;;

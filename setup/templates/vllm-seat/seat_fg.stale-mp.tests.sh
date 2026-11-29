@@ -402,6 +402,28 @@ record_sleeps; out="$(bash "$T/seat_stop.sh" "$T/seat.env" 2>&1)"; stop_recordin
 if has "scratch seat_stop: reaping done" && gone mine && gone mine-worker && alive other12 && alive other12-worker && grep -qx 3 "$SLEEP_LOG"; then pass "the stop path stops this seat's engine tree and only that"; else failcase "stop path" "sleeps: $(tr '\n' ' ' < "$SLEEP_LOG"): $out"; fi
 reset
 
+# 12a. a LAUNCH IN PROGRESS is stopped. The launcher has not become the engine yet, so nothing matches `vllm serve`, and a
+#      stop that left it alone was followed by an engine nobody tracked (2026-11-29: it sat on a render's cards for 25
+#      minutes). The stop ends the launcher its marker names, with what the launcher started; the launcher's own crash
+#      cleanup (SEAT_STOP_ATTACHED) never ends its caller; and a marker whose start time is not that process's (a recycled
+#      pid) ends nothing. The stand-in is a script named seat_fg.sh that starts a child and waits.
+mkdir -p "$T/launch"; printf '%s\n' '#!/usr/bin/env bash' 'sleep 300 & echo $! > "$1"; wait' > "$T/launch/seat_fg.sh"
+proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+launcher() {   # name, optional start time to write in the marker in place of the real one
+  bash "$T/launch/seat_fg.sh" "$T/$1-child.pid" >/dev/null 2>&1 & echo $! > "$T/$1.pid"; disown $!
+  local i; for i in $(seq 1 50); do [ -s "$T/$1-child.pid" ] && break; sleep 0.1; done
+  printf '%s %s\n' "$(cat "$T/$1.pid")" "${2:-$(proc_start "$(cat "$T/$1.pid")")}" > "$T/seat-launching-$PORT"
+}
+launcher la; out="$(SEAT_STOP_ATTACHED=1 bash "$T/seat_stop.sh" "$T/seat.env" 2>&1)"
+kept_attached=0; alive la && alive la-child && [ -s "$T/seat-launching-$PORT" ] && kept_attached=1
+out="$(bash "$T/seat_stop.sh" "$T/seat.env" 2>&1)"
+ended=0; has "a launch of this seat is in progress" && ! has "still alive" && gone la && gone la-child && [ ! -e "$T/seat-launching-$PORT" ] && ended=1
+reset
+launcher lb 1; out2="$(bash "$T/seat_stop.sh" "$T/seat.env" 2>&1)"
+kept_recycled=0; alive lb && alive lb-child && ! grep -q "a launch of this seat is in progress" <<<"$out2" && kept_recycled=1
+if [ "$kept_attached" = 1 ] && [ "$ended" = 1 ] && [ "$kept_recycled" = 1 ]; then pass "a stop ends a launch in progress, never its own caller, never a recycled pid"; else failcase "launch in progress" "attached kept=$kept_attached, ended=$ended, recycled pid kept=$kept_recycled: $out / $out2"; fi
+reset; rm -f "$T/seat-launching-$PORT"
+
 # 12b. the production shape: the stack's own MP server runs in its transient systemd unit (as seat_fg.sh starts it) and
 #      outlives its engine. Needs root and a running systemd, so it is not run everywhere (a runner without them says so).
 UNIT="lmcache-mp-scratch-$$"

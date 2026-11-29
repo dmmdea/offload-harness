@@ -2128,6 +2128,17 @@ rules, never by the port a process holds (engine processes with no live vLLM API
 server); a foreign listener on the MP HTTP port is still refused. `seat_stop.sh` writes its output to `seat.log`. To take
 effect, copy `seat_fg.sh` and `seat_stop.sh` into the distro's seat directory and re-render and deploy BOTH
 `seat-cmd.ps1` and `seat-cmdstop.ps1` — diff a deployed stub before replacing it, since one may have been edited by hand.
+**A stop during a launch (2026-11-29):** `seat_fg.sh` prepares for 40 to 150 s before it becomes the engine, and until
+then there is no `vllm serve` for a stop to find. A stop that arrived in that time stopped nothing and said so, and the
+engine came up afterwards with llama-swap listing no model: on the reference workstation it sat on the two cards a render
+had just been granted, 8.9 GiB on each and 50 GiB of host commit, for the render's 25 minutes, and no idle unload applies
+to an engine llama-swap does not list. Now the launcher leaves its pid and start time in `seat-launching-<port>` in the
+seat directory, `seat_stop.sh` ends a launcher it finds there with everything it started, and on a Windows/WSL seat
+`seat-cmdstop.ps1` reports a stop only once the port is silent AND the start task has ended and its own stop task has
+begun; while the start task still runs it runs the stop task again (three times at most), and ends the task itself when
+the wait runs out. The file is a marker like `seat-stop-requested-<seat>`, removed by the next stop. To take effect: the
+same three files (`seat_fg.sh`, `seat_stop.sh`, `seat-cmdstop.ps1`). If a seat's cards hold memory while `/running` lists
+no model, look for the engine by process (`pgrep -af 'vllm serve'` in the distro) and run the stop task.
 Optional knobs in the seat env: `SEAT_REAP_WAIT_SEC`, `SEAT_MP_PORT_WAIT_SEC` (both default 10, a number of seconds;
 anything else is said in the log and means 10). Details: `docs/systems/cache-server.md` 4g.
 **KV pool pinned from free memory (2026-09-07, `seat_fg.sh`):** `--gpu-memory-utilization` budgets a fraction of the
