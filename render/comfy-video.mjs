@@ -43,8 +43,11 @@
 //   first: an int8 DiT that computes on another device faults, ComfyUI-MultiGPU #220) and the storage card cuda:1; --wan-resident-gb N (default 9) is the GiB of the DiT kept on
 //   the compute card, the encoder is split over both cards and taken off them once the prompt is encoded (OffloadFreeAfterEncode), and both VAEs sit on the storage card. No
 //   --wan-decode, --high-unet or --low-unet; a bf16 or GGUF --transformer is refused. A split model stays on its cards when ComfyUI loads the latent upscaler (the
-//   pack's eviction guard), and OffloadFreeForDecode (check false) empties both cards before the tiled decodes. Measured on one run at 1280x704x121 with the default shares:
-//   peaks 11.54 GiB compute and 12.71 GiB storage, 124.0 s of ComfyUI time; a larger share or clip is unmeasured.
+//   pack's eviction guard), and OffloadFreeForDecode (check false) empties both cards before the tiled decodes. Measured on two cards at 1280x704x121 with the default shares:
+//   peaks 11.54 GiB compute and 12.71 GiB storage, 124.0 s of ComfyUI time. A lease of three or four cards is one compute card and storage cards (the DiT's donor blocks
+//   spread over them; --wan-display-gb N lets a display card store N GiB of it, last, inside 60 percent of that card): measured on three 16 GiB cards, 1280x704x121 in 130.0 s
+//   (11.06 GiB on the compute card) and 1920x1088x481 in 1,414.5 s with no share on the compute card (15.31 GiB there), its frames decoded one temporal tile at a time and kept
+//   on a card (OffloadVAEDecodeTiledOnCards). With no --wan-resident-gb the planner lowers the default share to what the clip leaves the compute card (LTX-RESIDENT-NOTE).
 //   --wan-decode plain under multicard frees both cards of the experts before the plain VAEDecode and saves the sampled latent
 //   (a LATENT line names it); a plain decode that ComfyUI retried tiled fails the run (WAN-DECODE-FALLBACK) and keeps the clip beside <out> as
 //   <name>.seamed<ext>; --wan-loader is not used. Needs --high-unet / --low-unet to name the experts: the fp8 safetensors files, or the Q8_0 GGUF files (14.349 GiB each, loaded through the
@@ -264,7 +267,8 @@ export function buildGraphFromArgs(pos, flags, { stage = stageInput, vramTotalBy
       if (flags["pool-compute"]) common.poolCompute = flags["pool-compute"];
       if (flags["pool-donor"]) common.poolDonor = flags["pool-donor"];
       // multicard (planMulticard) is the card-only placement: the DiT's resident share on the compute card (the builder holds the encoder's split)
-      if (multicard) common.multicard = { residentGb: multicard.residentGb };
+      // and, from a plan that carries them (multicard.ltx), the shares of a set of more than two cards and the card the decoded frames are kept on
+      if (multicard) common.multicard = { residentGb: multicard.residentGb, ...(multicard.ltx || {}) };
       graph = buildLtx25I2V(common);
     } else {
       // The decode mode goes to the Wan builder alone: Hunyuan 1.5 and LTX 2.5 keep their own
@@ -337,7 +341,7 @@ export async function verifyMulticardDevices(api, plan, { fetchImpl = fetch } = 
 // and, unlike that preflight, an answer that cannot be had is a refusal too (the server just answered /system_stats).
 export async function verifyMulticardPack(api, plan, { fetchImpl = fetch } = {}) {
   // the LTX-2.5 graph names the pack's encoder loader and release beside the decode's free node
-  const asked = plan?.family === "ltx25" ? ["OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode", "OffloadFreeForDecode"] : ["OffloadFreeForDecode"];
+  const asked = plan?.family === "ltx25" ? ["OffloadCLIPLoaderDisTorch2", "OffloadFreeAfterEncode", "OffloadFreeForDecode", ...(plan?.ltx?.decodeFramesDevice ? ["OffloadVAEDecodeTiledOnCards"] : [])] : ["OffloadFreeForDecode"];
   const res = await missingNodeClasses(api, Object.fromEntries(asked.map((cls, i) => [i + 1, { class_type: cls }])), { fetchImpl });
   if (!res.checked) throw new Error(`WAN-PLACEMENT-PACK: cannot tell whether the harness's node pack (offload_multicard) loaded: ${res.reason}. Nothing was submitted.`);
   if (res.missing.length) {
@@ -376,7 +380,7 @@ export async function generate(out, API, pos, flags, multicard, io = {}) {
   // chose, by flag or environment, is theirs.
   const chosen = flags["wait-sec"] || x.env.COMFY_WAIT_SEC;
   const waitSec = Number(chosen || (multicard ? MULTICARD_WAIT_SEC : 5400));
-  if (multicard && !chosen) x.stderr(`WAN-WAIT-NOTE: no --wait-sec or COMFY_WAIT_SEC, so the wait for the video is ${MULTICARD_WAIT_SEC} s (${multicard.family === "ltx25" ? "the one LTX-2.5 run on the two cards, 1280x704x121, took 124 s of ComfyUI time and 146 s of runner wall" : "the 20-step film recipe was projected at about 5170 s and measured 5136 s of runner wall"}); pass --wait-sec <seconds> to change it`);
+  if (multicard && !chosen) x.stderr(`WAN-WAIT-NOTE: no --wait-sec or COMFY_WAIT_SEC, so the wait for the video is ${MULTICARD_WAIT_SEC} s (${multicard.family === "ltx25" ? "the measured LTX-2.5 clips took 124 s of ComfyUI time at 1280x704x121 on two cards and 1,415 s at 1920x1088x481 on three" : "the 20-step film recipe was projected at about 5170 s and measured 5136 s of runner wall"}); pass --wait-sec <seconds> to change it`);
   const h = await x.poll({
     api: API, promptId, waitSec,
     isDone: (entry) => !!firstOutputFile(entry.outputs, graph),

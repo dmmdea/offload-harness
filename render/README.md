@@ -161,8 +161,16 @@ node render/comfy-animate.mjs out.mp4 ref.png driver.mp4 "<prompt>" --placement 
   (`OffloadCLIPLoaderDisTorch2`, `ltxv`, split `cuda:0,7gb;cuda:1,*`) is released from both cards by `OffloadFreeAfterEncode` after the prompt is encoded and before the first sampler places the DiT
   (`OFFLOAD-TE-STILL-RESIDENT` if any weight stays); both VAEs sit on cuda:1. The pack's eviction guard keeps the split DiT on its cards when ComfyUI loads the latent upscaler
   (under `--gpu-only` an unload would gather it onto cuda:0 and run it out of memory), and `OffloadFreeForDecode` (`check` false) empties both cards before the tiled decodes.
-  A bf16 or GGUF `--transformer` and `--pool-vvram-gb` are refused. Measured on one run at 1280x704x121 with the default shares: peaks 11.54 GiB on the compute card and 12.71 GiB
-  on the storage card, 124.0 s of ComfyUI time; a larger share or clip is unmeasured (`LTX-PLACEMENT-NOTE`). Details: `docs/systems/media-generation.md`, "LTX-2.5 on two cards".
+  A bf16 or GGUF `--transformer` and `--pool-vvram-gb` are refused. Measured on two cards at 1280x704x121 with the default shares: peaks 11.54 GiB on the compute card and 12.71 GiB
+  on the storage card, 124.0 s of ComfyUI time. Details: `docs/systems/media-generation.md`, "LTX-2.5 on two cards".
+- **LTX-2.5 on three or four cards** (the same flags; the lease names the cards). More cards add storage for the weights, never compute: one card computes (cuda:0) and the others
+  hold the DiT's donor blocks, widest PCIe link first, with both VAEs on the last. That is what a long 1080p clip needs: at 1920x1088x481 the sampler and the latent upsampler take
+  the whole 16 GiB compute card, so the planner keeps no share of the DiT there (`LTX-RESIDENT-NOTE`; with no `--wan-resident-gb` the default 9 is lowered to what the clip leaves) and
+  the 20.1 GiB DiT sits on the storage cards, which two cards cannot hold and three can. The decoded frames stay on a card too: above 6 GiB of stock tiled-decode buffers the graph
+  decodes one temporal tile at a time (`OffloadVAEDecodeTiledOnCards`, the harness pack) and keeps the float32 frames on the compute card. A display card joins only as the last
+  storage card and only with `--wan-display-gb <GiB>`, a share inside 60 percent of that card. Measured on three 16 GiB cards (2026-11-28): 1280x704x121 in 130.0 s of ComfyUI time
+  (11.06 GiB peak on the compute card; 123.2 s and 14.34 GiB with `--wan-resident-gb 12`), and 1920x1088x481 in 1,414.5 s (15.31 GiB peak on the compute card, 14.28 and 7.97 GiB on
+  the storage cards). A clip above that size is refused when the compute card cannot hold it, and noted as unmeasured otherwise (`LTX-GEOMETRY-NOTE`).
 - **Qwen-Image on two cards, `--placement multicard`** (`comfy-generate.mjs`, `comfy-render.mjs`, `comfy-edit.mjs`; default `single`, today's graph, byte for byte). The text encoder and the VAE
   load on one leased non-display card and the DiT on the other, or split between them, through the MultiGPU loaders, with the
   recipe of `render/multicard-recipes.json` (the 2512 Q5_1 GGUF, the krea2 DiT, the 2.1 bf16 and int8 convrot DiTs and the 2511 edit fp8mixed and Q5_1; 2512 bf16 and sdxl

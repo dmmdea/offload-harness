@@ -77,6 +77,26 @@ export const LTX25_RESIDENT_GB_DEFAULT = 9;
 /** The DisTorch2 split of the Gemma encoder over the two cards: 7 GiB on the compute card, the rest on the storage card (measured 7.07 and 7.26 GiB allocated). */
 export const LTX25_TE_ALLOCATION_DEFAULT = `${LTX25_COMPUTE_DEVICE},7gb;${LTX25_STORAGE_DEVICE},*`;
 
+/**
+ * cardOnlyAllocation: a DisTorch2 byte allocation string a card-only placement may hand the loaders, or a throw that says why not. DisTorch2 gives what the
+ * quotas leave over to the string's wildcard device, and with no wildcard that device is the CPU, which is system RAM (ComfyUI-MultiGPU distorch_2.py,
+ * calculate_fraction_from_byte_expert_string): so the string must end the model on a card, with exactly one `cuda:N,*`, and may name no cpu device at all.
+ * A set of more than two cards hands its strings over (wan-multicard.mjs ltxAllocation); the two-card defaults above pass the same test.
+ */
+export function cardOnlyAllocation(text, what) {
+  const parts = String(text || "").split(";").map((p) => p.trim()).filter(Boolean);
+  const bad = (why) => new Error(`buildLtx25I2V: the ${what} allocation ${JSON.stringify(text)} ${why}`);
+  if (parts.length === 0) throw bad("names no device");
+  let wild = 0;
+  for (const p of parts) {
+    const m = /^cuda:(\d+),\s*(\*|\d+(?:\.\d+)?gb)$/i.exec(p);
+    if (!m) throw bad(`has the entry ${JSON.stringify(p)}, which is not cuda:<n>,<GiB>gb or cuda:<n>,* (a cpu entry would put weights in system RAM)`);
+    if (m[2] === "*") wild++;
+  }
+  if (wild !== 1) throw bad(`has ${wild} wildcard entries: exactly one card takes what the quotas leave (without one DisTorch2 sends it to the CPU, which is system RAM)`);
+  return parts.join(";");
+}
+
 export function buildLtx25I2V({
   imagePath, prompt, negative = "",
   transformer = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
@@ -90,7 +110,7 @@ export function buildLtx25I2V({
   i2vStrengthBase = 0.7, i2vStrengthRefine = 1.0,
   imgCompression = 18, resizeLonger = 1536,
   poolVvramGb = 0, poolCompute = "cuda:0", poolDonor = "cuda:1",
-  multicard = null,                      // { residentGb, teAllocation }: the card-only placement (header)
+  multicard = null,                      // { residentGb, teAllocation, ditAllocation, vaeDevice, decodeFramesDevice }: the card-only placement (header)
   filenamePrefix = "render_ltx25",
 } = {}) {
   if (!imagePath) throw new Error("buildLtx25I2V: imagePath is required");
@@ -108,7 +128,22 @@ export function buildLtx25I2V({
   if (multicard && (!Number.isFinite(residentGb) || residentGb < 0)) {
     throw new Error(`buildLtx25I2V: multicard.residentGb must be >= 0, got ${multicard.residentGb}`);
   }
-  const teAllocation = multicard ? String(multicard.teAllocation || LTX25_TE_ALLOCATION_DEFAULT) : "";
+  const teAllocation = multicard ? cardOnlyAllocation(multicard.teAllocation || LTX25_TE_ALLOCATION_DEFAULT, "text encoder") : "";
+  // A set of more than two cards hands over the DiT's whole split (multicard.ditAllocation: one quota per card, wan-multicard.mjs ltxAllocation) and the card
+  // both VAEs sit on (multicard.vaeDevice); absent, they are the two-card ones: the share on the compute card, the rest and both VAEs on the storage card.
+  const ditAllocation = multicard
+    ? cardOnlyAllocation(multicard.ditAllocation || `${LTX25_COMPUTE_DEVICE},${Number(residentGb.toFixed(2))}gb;${LTX25_STORAGE_DEVICE},*`, "DiT")
+    : "";
+  const vaeDevice = multicard ? String(multicard.vaeDevice || LTX25_STORAGE_DEVICE) : "";
+  if (multicard && !/^cuda:\d+$/.test(vaeDevice)) {
+    throw new Error(`buildLtx25I2V: multicard.vaeDevice must be a card (cuda:<n>), got ${JSON.stringify(multicard.vaeDevice)}`);
+  }
+  // A clip whose frames do not fit beside the VAE is decoded one temporal tile at a time by the harness's node, the frames kept on this card
+  // (multicard.decodeFramesDevice, wan-multicard.mjs ltxDecode); absent, the decode is the template's VAEDecodeTiled.
+  const framesDevice = multicard && multicard.decodeFramesDevice ? String(multicard.decodeFramesDevice) : "";
+  if (framesDevice && !/^cuda:\d+$/.test(framesDevice)) {
+    throw new Error(`buildLtx25I2V: multicard.decodeFramesDevice must be a card (cuda:<n>), got ${JSON.stringify(multicard.decodeFramesDevice)}`);
+  }
   if (!negative) negative = LTX25_TEMPLATE_NEGATIVE;
   // Template arithmetic, done here: final dims /32-aligned (ResolutionSelector
   // multiple=32); stage-1 runs at exactly half; length = seconds*fps + 1 unless
@@ -123,8 +158,8 @@ export function buildLtx25I2V({
         inputs: {
           unet_name: transformer, weight_dtype: "default",
           compute_device: LTX25_COMPUTE_DEVICE, virtual_vram_gb: 0,
-          donor_device: "cpu",           // the donor is the storage card, named in the allocation string, never system RAM
-          expert_mode_allocations: `${LTX25_COMPUTE_DEVICE},${Number(residentGb.toFixed(2))}gb;${LTX25_STORAGE_DEVICE},*`,
+          donor_device: "cpu",           // the donors are the storage cards, named in the allocation string, never system RAM
+          expert_mode_allocations: ditAllocation,
           eject_models: false,
         },
       }
@@ -156,12 +191,12 @@ export function buildLtx25I2V({
       : { class_type: "CLIPLoader", inputs: { clip_name: textEncoder, type: "ltxv", device: "default" } },
     "5": loader,
     "6": multicard
-      ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: videoVae, device: LTX25_STORAGE_DEVICE } }
+      ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: videoVae, device: vaeDevice } }
       : poolVvramGb > 0
       ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: videoVae, device: poolDonor } }
       : { class_type: "VAELoader", inputs: { vae_name: videoVae } },
     "7": multicard
-      ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: audioVae, device: LTX25_STORAGE_DEVICE } }
+      ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: audioVae, device: vaeDevice } }
       : poolVvramGb > 0
       ? { class_type: "VAELoaderMultiGPU", inputs: { vae_name: audioVae, device: poolDonor } }
       : { class_type: "VAELoader", inputs: { vae_name: audioVae } },
@@ -196,7 +231,9 @@ export function buildLtx25I2V({
     ...(multicard ? { "36": { class_type: "OffloadFreeForDecode", inputs: { samples: ["29", 0], vae: ["6", 0], check: false } } } : {}),
     "30": { class_type: "LTXVSeparateAVLatent", inputs: { av_latent: [multicard ? "36" : "29", 0] } },
     // ---- decode + mux (template tile params) ----
-    "31": { class_type: "VAEDecodeTiled", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, samples: ["30", 0], vae: ["6", 0] } },
+    "31": framesDevice
+      ? { class_type: "OffloadVAEDecodeTiledOnCards", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, frames_device: framesDevice, samples: ["30", 0], vae: ["6", 0] } }
+      : { class_type: "VAEDecodeTiled", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, samples: ["30", 0], vae: ["6", 0] } },
     "32": { class_type: "LTXVAudioVAEDecode", inputs: { samples: ["30", 1], audio_vae: ["7", 0] } },
     "33": { class_type: "CreateVideo", inputs: { fps: frameRate, bit_depth: 8, images: ["31", 0], audio: ["32", 0] } },
     "34": { class_type: "SaveVideo", inputs: { filename_prefix: filenamePrefix, format: "auto", codec: "auto", video: ["33", 0] } },
