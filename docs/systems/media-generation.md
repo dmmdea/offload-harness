@@ -858,6 +858,21 @@ line through two measured points (`LTX_PEAK_SMALL`, `LTX_PEAK_LARGE`): 2.34 GiB 
 (no share at all, while the x2 latent upscaler ran; the second sampler then held 13.6 to 13.8 GiB), which leaves 0.6 GiB, so the share is 0 and an `LTX-RESIDENT-NOTE` says why. A clip between the two is interpolated, not measured; a clip above the larger is the
 same line with nothing measured behind it, and an `LTX-GEOMETRY-NOTE` says so. A share the caller names is the caller's, and the checks judge it. Under `--ltx-compute stored` the storage cards' own working room is judged too (the least-share and storage-card messages then say each card is less `ltxStoredWorkGib` "to run its own blocks"), and a share that is not named may be moved either way by it, as above.
 
+**Memory the plan did not count (the room check, 2026-11-29).** The planner sizes every card by its whole memory, from a card table read before the
+lease clears the cards, so it cannot see memory held by a process outside the harness. A 20 s 1080p door call ran on three 16 GiB cards while a video editor
+held 2.7 GiB on the compute card (the editor was set to use every card). The clip leaves that card 0.6 GiB at its peak, so PyTorch logged 35 recovered
+allocation failures, ComfyUI's shared GPU memory there rose by 96 MiB for 13 s, and the clip still came out right. Nothing reported any of it. Once
+ComfyUI is up, inside the lease and after the slot's clear, the runner now reads each card's `memory.used` again (`queryCardUse`). That is the figure
+the peaks were measured in; total less free also counts the driver's reserve. On each card whose use beside this job's ComfyUI (anything above
+`LTX_ROOM_FLOOR_MIB`, 400 MiB: a freed kept instance held 278 to 356 MiB per card) is more than the plan leaves free there at the clip's peak, the
+runner prints `LTX-ROOM-NOTE`. The compute card's peak is its share plus `ltxBeyondShareGib`. A storage card's peak is its share, the VAEs on the last
+card, the context, and its working room under `--ltx-compute stored`. The display card is left out. The note names the card, its role, the memory
+in use and what the plan leaves free there. It changes nothing: the render goes on, and the video door repeats the line on its own stderr (`gpugen: LTX-ROOM-NOTE: ...`) and in a failure's
+reason. It is one reading taken before the graph is submitted, so memory taken after that reading is not seen. The cards are shared: any application
+may use them as fully as the harness does, so the harness neither asks another process to leave nor refuses the clip. Moving the compute role to the card with
+the most room was not done: the editor's use was on every card and moved as the editor was used (0.7 GiB on one card at 19:48, 2.5 GiB at 20:33), and
+the roles name the instance, so a moved role launches a second ComfyUI beside the kept one.
+
 **The decode, one temporal tile at a time.** ComfyUI's tiled decode (`VAEDecodeTiled`) builds the whole clip's frames, and a one-channel weight map beside them, on the VAE's card, at 16 bytes per pixel per frame as float32: 1.6 GiB at 1280x704x121 and 15.0 GiB at
 1920x1088x481, which no 16 GiB card holds beside the VAE (without `--gpu-only` the same buffers would sit in system RAM). Above 6 GiB of that buffer (`LTX_STOCK_DECODE_MAX_GIB`, chosen, not measured: it leaves the VAE's card half its size; at 1920x1088 that is above 192 frames) the graph decodes with the harness's own
 node `OffloadVAEDecodeTiledOnCards`, and at or under it with the stock node, as the first measured recipe did, unless cards besides the VAE's own can decode tiles at once (below), which also takes the harness's node. The node cuts the same temporal tiles (temporal size 64, overlap 16: 57 frames a tile), decodes one at a time with the VAE's own tiled decode, so the spatial tiles and
@@ -1069,6 +1084,7 @@ and the wait ended; ComfyUI must be restarted); `WAN-OOM-WATCH` (the console can
 was used). Under `--model ltx25` the runner adds `LTX-RESIDENT-NOTE` (no share was named and the default was moved: lowered to what the clip leaves the compute card, or set so that every storage card keeps the room to run its own blocks under `--ltx-compute stored`),
 `LTX-GEOMETRY-NOTE` (the clip is bigger than the largest one measured, so its sizing is extrapolated), `LTX-PLACEMENT-NOTE` (what was measured, said on every run),
 `LTX-ATTENTION-NOTE` (no `--ltx-attention` was named and the clip is long enough for the planner to pick block-sparse attention), `LTX-COMPUTE-NOTE` (the cards have no room to run their own blocks at this clip, so one card computes),
+`LTX-ROOM-NOTE` (memory the placement did not plan for is in use on a card, more than the plan leaves free there at the clip's peak: the render runs short there and goes on; "Memory the plan did not count" above),
 `OFFLOAD-TE-STILL-RESIDENT` (the text encoder was still on a card when the DiT was to be placed) and the decode node's `OFFLOAD-DECODE-NOTVIDEO`, `-DEVICE`, `-NOFIT`, `-GAP` and `-ONE-CARD` (the decode on several cards failed and ran again on one)
 (here the NOFIT is the tile-by-tile decode's: the card that keeps the frames lacks room for them); the cases are in "LTX-2.5 on two cards" and "LTX-2.5 on three or four cards" above.
 

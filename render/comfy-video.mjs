@@ -359,11 +359,23 @@ export const GENERATE_IO = Object.freeze({
   stdout: (...a) => console.log(...a), stderr: (...a) => console.error(...a), env: process.env, comfyDir: COMFY_DIR,
 });
 
+/**
+ * sayRoom: the LTX-2.5 placement's room check (wan-multicard.mjs ltxRoomNote), run here because this is inside the lease, after the slot cleared the cards
+ * and with ComfyUI up: it names a card on which memory the plan did not count is in use. Best effort: a card table that cannot be read says nothing.
+ */
+function sayRoom(multicard, say) {
+  if (!multicard || typeof multicard.roomNote !== "function") return;
+  let note = "";
+  try { note = multicard.roomNote(); } catch { /* no card table: nothing to say */ }
+  if (note) say(note);
+}
+
 export async function generate(out, API, pos, flags, multicard, io = {}) {
   const x = { ...GENERATE_IO, ...io };
   if (multicard) {
     await x.verifyDevices(API, multicard);
     await x.verifyPack(API, multicard);
+    sayRoom(multicard, x.stderr);
   }
   const { graph, seed, model } = await x.buildGraph(pos, flags, API, { multicard });
   // Shared submission/polling/retrieval (comfy-submit.mjs): CLI-preferred submit with
@@ -445,6 +457,7 @@ export async function generateBatch(API, jobs, flags, multicard, { record = () =
   }
   await x.verifyDevices(API, multicard);
   await x.verifyPack(API, multicard);
+  sayRoom(multicard, x.stderr);
   const per = Math.max(1, Number(multicard.batchClips) || 1);
   const summary = { total: jobs.length, ok: 0, failed: 0 };
   const cli = x.resolveCli();

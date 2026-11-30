@@ -293,6 +293,9 @@ func Generate(ctx context.Context, spec Spec) (string, error) {
 	if n := reapedNote(tw.Contents()); n != "" {
 		fmt.Fprintln(os.Stderr, "gpugen: "+n)
 	}
+	if n := roomNote(tw.Contents()); n != "" {
+		fmt.Fprintln(os.Stderr, "gpugen: "+n)
+	}
 	// SUCCESS only: a failed/phantom run's peak may be partial, so it never records.
 	if spec.Footprint != nil && spec.OnFootprint != nil && peak > 0 {
 		spec.OnFootprint(peak)
@@ -384,10 +387,30 @@ func reapedNote(out []byte) string {
 	return strings.ReplaceAll(n, "IGPU_CLASS=", "IGPU_CLASS~")
 }
 
-// withReaped appends the COMFY-REAPED line to a failure's detail, so the ledger reason says that an instance was ended on the way.
+// roomLine matches a runner's room check (render/wan-multicard.mjs ltxRoomNote): memory the placement did not plan for was in use on the render's cards.
+var roomLine = regexp.MustCompile(`(?m)^[A-Z]+-ROOM-NOTE: .*`)
+
+// roomNote is the last room-check line of the output (at most 600 bytes), "" when there is none. A successful run's output is
+// otherwise dropped, and this line is the one that says why a render that came out right was slow: it ran short of memory.
+func roomNote(out []byte) string {
+	all := roomLine.FindAll(out, -1)
+	if len(all) == 0 {
+		return ""
+	}
+	n := strings.TrimSpace(string(all[len(all)-1]))
+	if len(n) > 600 {
+		n = n[:600] + "..."
+	}
+	return strings.ReplaceAll(n, "IGPU_CLASS=", "IGPU_CLASS~")
+}
+
+// withReaped appends the COMFY-REAPED line, and the room check's line, to a failure's detail, so the ledger reason says that an
+// instance was ended on the way, or that the render's cards held memory the placement did not plan for.
 func withReaped(detail string, tw *tailWriter) string {
-	if n := reapedNote(tw.Contents()); n != "" && !strings.Contains(detail, n) {
-		return detail + " [" + n + "]"
+	for _, n := range []string{reapedNote(tw.Contents()), roomNote(tw.Contents())} {
+		if n != "" && !strings.Contains(detail, n) {
+			detail += " [" + n + "]"
+		}
 	}
 	return detail
 }

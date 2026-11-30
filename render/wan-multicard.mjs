@@ -1020,6 +1020,64 @@ export function ltxGeometryNote(flags) {
 }
 
 /**
+ * The room check (2026-11-29). The placement sizes each card by its whole memory, from a card table read before the lease clears the cards (the llama-swap
+ * unload runs in the slot, after the plan), so it cannot see memory that a process outside the harness holds. A 20 s 1080p door call ran while a video
+ * editor held 2.7 GiB on the compute card, which this clip leaves 0.6 GiB at its peak: PyTorch recovered from 35 allocation failures, 96 MiB went to shared
+ * GPU memory for 13 s, and nothing said so. ltxRoomPeaks is what the plan puts on each card at its peak: the compute card its share of the DiT and what the
+ * clip holds beyond it; a storage card its share, both VAEs on the last one, the context, and its working room when it runs the blocks it stores. The display
+ * card is left out, because its share is already planned against what is in use on it. ltxRoomNote reads the cards again once ComfyUI is up, inside the lease
+ * (comfy-video.mjs), and names each card on which the memory in use beside this job's ComfyUI is more than the plan leaves free there. It changes nothing: it
+ * is said, and the render goes on, because the clip that ran short still came out right.
+ * The use is nvidia-smi's memory.used (queryCardUse), the figure the peaks were measured in: total less free also counts the driver's own reserve (260 MiB
+ * on a 16 GiB card), which no process holds. LTX_ROOM_FLOOR_MIB is what this job's own ComfyUI may already hold on a card before it loads anything: a kept
+ * instance after its free held 222 to 224 MiB per card by Windows' counters, 278 to 356 MiB of memory.used with nothing else on the card (2026-11-29);
+ * use above it is someone else's.
+ */
+export const LTX_ROOM_FLOOR_MIB = 400;
+
+/**
+ * queryCardUse: each card's memory in use now, nvidia-smi memory.used, as a map from the lower-cased UUID to MiB. A query of its own (the card table's
+ * columns stay what its display ladder needs), best effort: a driver that does not answer gives an empty map, and a use that is no number is left out.
+ */
+export function queryCardUse(spawnSync = nodeSpawnSync) {
+  const use = new Map();
+  let r;
+  try { r = spawnSync("nvidia-smi", ["--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"], { encoding: "utf8", timeout: 30000, windowsHide: true }); } catch { return use; }
+  if (!r || r.status !== 0 || !r.stdout) return use;
+  for (const raw of String(r.stdout).split(/\r?\n/)) {
+    const cols = raw.split(",").map((c) => c.trim());
+    const mib = Number(cols[1]);
+    if (/^GPU-/i.test(cols[0]) && cols[1] !== "" && Number.isFinite(mib) && mib >= 0) use.set(cols[0].toLowerCase(), mib);
+  }
+  return use;
+}
+export function ltxRoomPeaks(pair, residentGb, flags, placed = null, { stored = false } = {}) {
+  const { tokens } = ltxGeometry(flags);
+  const computePeak = residentGb + ltxBeyondShareGib(tokens);
+  const work = stored ? ltxStoredWorkGib(tokens) + (pair.display ? LTX_DONOR_BLOCK_GIB : 0) : 0;
+  const peak = (card, role, peakGib) => ({ uuid: card.uuid, index: card.index, totalMiB: card.totalMiB, role, peakGib });
+  if (!placed) {
+    return [peak(pair.compute, "compute", computePeak), peak(pair.storage, "storage", Math.max(0, LTX_DIT_GIB - residentGb) + LTX_STORAGE_VAES_GIB + LTX_STORAGE_OVERHEAD_GIB)];
+  }
+  return placed.shares.filter((s) => !s.display).map((s) => (s.card === pair.compute
+    ? peak(s.card, "compute", computePeak)
+    : peak(s.card, "storage", s.ditGib + (s.vaes ? LTX_STORAGE_VAES_GIB : 0) + LTX_STORAGE_OVERHEAD_GIB + (s.ditGib > 0 ? work : 0))));
+}
+export function ltxRoomNote(peaks, use, { floorMiB = LTX_ROOM_FLOOR_MIB } = {}) {
+  const short = [];
+  for (const p of peaks || []) {
+    // a card the query did not answer for is left to the plan
+    const usedMiB = use instanceof Map ? use.get(String(p.uuid).toLowerCase()) : undefined;
+    if (!Number.isFinite(usedMiB)) continue;
+    const otherGib = Math.max(0, usedMiB - floorMiB) / 1024;
+    const spareGib = Math.max(0, p.totalMiB / 1024 - p.peakGib);
+    if (otherGib > spareGib) short.push(`idx ${p.index} (${p.role}) has ${otherGib.toFixed(1)} GiB in use beside this job's ComfyUI, and the plan leaves ${spareGib.toFixed(1)} GiB of its ${(p.totalMiB / 1024).toFixed(1)} GiB free at the clip's peak (${p.peakGib.toFixed(1)} GiB there)`);
+  }
+  if (short.length === 0) return "";
+  return `LTX-ROOM-NOTE: memory the placement did not plan for is in use on this render's cards: ${short.join("; ")}. The render goes on. Where it runs short, PyTorch frees its cache and retries, which is slower, and what still does not fit goes to shared GPU memory in host RAM, which is slower still. The memory belongs to another process (local-offload gpu status names it on its foreign GPU memory holders line), and the cards are shared, so the harness leaves it where it is`;
+}
+
+/**
  * The decode of an LTX-2.5 clip under the card-only launch. ComfyUI's tiled decode (VAEDecodeTiled) builds the whole clip's frames, and a one-channel weight map
  * beside them, on the VAE's card (comfy.utils.tiled_scale_multidim under --gpu-only): 16 bytes per pixel per frame, float32. That is 1.6 GiB at 1280x704x121
  * and 15.0 GiB at 1920x1088x481, which no 16 GiB card holds beside the VAE. So above LTX_STOCK_DECODE_MAX_GIB of that buffer the graph decodes with the
@@ -1341,7 +1399,7 @@ export function portNote(flags, env, api, label = "wan-placement") {
  * (injectable); `isWanGraph` says whether this invocation builds the Wan 2.2 graph; `isLtxGraph` whether it builds the LTX-2.5 one (--model ltx25: the same
  * placement with the compute card first, its own sizes and no experts, --fast or GGUF to refuse); `leaseDevicesFn` names the cards the lease holds.
  */
-export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, isLtxGraph = false, isAnimateGraph = false, spawnSync: smiRun, cards = () => queryCardsRanked(smiRun), links = () => queryLinkWidths(smiRun), launchFn = multicardLaunch, leaseDevicesFn = leaseDevices, say = () => {} }) {
+export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, isLtxGraph = false, isAnimateGraph = false, spawnSync: smiRun, cards = () => queryCardsRanked(smiRun), links = () => queryLinkWidths(smiRun), cardUse = () => queryCardUse(smiRun), launchFn = multicardLaunch, leaseDevicesFn = leaseDevices, say = () => {} }) {
   // WAN-Animate-2 (comfy-animate.mjs) has its own flags (--placement, --resident-gb, --cards) and its own plan below; the Wan and LTX flags are not read for it.
   if (isAnimateGraph) return planAnimateMulticard({ flags, env, comfyDir, cards, launchFn, leaseDevicesFn, say });
   refuseEqualsSpelling(flags);
@@ -1417,7 +1475,9 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
       ...(compute === LTX_COMPUTE_STORED ? { computeOnCards: true, ...(screen ? { computeSkip: screen.device } : {}) } : {}),
     };
     const kernelClause = `; attention ${attention === LTX25_ATTENTION_SPARSE ? "block-sparse on long sequences, int8 (comfy kitchen) elsewhere" : attention === LTX25_ATTENTION_KITCHEN ? "int8 (comfy kitchen)" : "pytorch"}; ${compute === LTX_COMPUTE_STORED ? `every block runs on the card that stores it${screen ? ` (the display card's on the card the pass is on)` : ""}` : "one card computes, the stored blocks cross to it at every step"}`;
-    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), batchClips: ltxBatchClips(flags, pair, decode), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}) };
+    // roomNote: the room check, run by the runner inside the lease once ComfyUI is up (ltxRoomNote), on what the cards have in use then (cardUse)
+    const roomPeaks = ltxRoomPeaks(pair, residentGb, flags, placed, { stored: compute === LTX_COMPUTE_STORED });
+    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), batchClips: ltxBatchClips(flags, pair, decode), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}), roomNote: () => ltxRoomNote(roomPeaks, cardUse()) };
     const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
     const decodeClause = decode.mode === "cards"
       ? `; decode ${decode.decodeDevices.length ? `the ${decode.temporalTiles} temporal tiles on ${decode.decodeDevices.length + 1} cards at once (the VAE's and ${decode.decodeDevices.join(", ")})` : "one temporal tile at a time"}, the ${decode.framesGib.toFixed(1)} GiB of frames kept on ${decode.framesDevice}${decode.stockGib > LTX_STOCK_DECODE_MAX_GIB ? ` (the stock tiled decode would build ${decode.stockGib.toFixed(1)} GiB beside the VAE)` : ""}`
