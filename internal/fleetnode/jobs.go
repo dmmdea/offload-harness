@@ -483,13 +483,39 @@ func (j *Jobs) AcceptAgent(id string, run func(context.Context) (json.RawMessage
 // ownership across two layers for one resource; "admitted and then never ran"
 // stays the hook's ONLY meaning.
 func (j *Jobs) Admit(id string, spec AcceptSpec, run func(context.Context) (json.RawMessage, error)) (created bool) {
+	created, _, _, _ = j.AdmitBounded(id, spec, 0, nil, run)
+	return created
+}
+
+// AdmitBounded is Admit with an optional atomic queue-depth cap checked under
+// the store mutex: concurrent dispatches cannot race past queueLimit.
+// When queueLimit > 0 and accepted+running >= queueLimit (after draining and
+// duplicate checks so known jobs still re-ack idempotently), AdmitBounded
+// refuses with queueFull=true and returns the exact depth and cappedDepth seen
+// under the lock. onAdmitted, if non-nil, runs under the lock after insertion
+// and before waking workers so a queued card frame can never trail a terminal
+// one and is never emitted on a refusal.
+func (j *Jobs) AdmitBounded(id string, spec AcceptSpec, queueLimit int, onAdmitted func(), run func(context.Context) (json.RawMessage, error)) (created bool, queueFull bool, depth int, cappedDepth int) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.draining {
-		return false
+		return false, false, 0, 0
 	}
 	if _, exists := j.m[id]; exists {
-		return false
+		return false, false, 0, 0
+	}
+	if queueLimit > 0 {
+		for _, jb := range j.m {
+			if jb.state == JobAccepted || jb.state == JobRunning {
+				depth++
+				if jb.capped {
+					cappedDepth++
+				}
+			}
+		}
+		if depth >= queueLimit {
+			return false, true, depth, cappedDepth
+		}
 	}
 	j.m[id] = &job{
 		state:      JobAccepted,
@@ -510,8 +536,11 @@ func (j *Jobs) Admit(id string, spec AcceptSpec, run func(context.Context) (json
 	// from the moment it is admitted, and must not need a first poll to age.
 	j.m[id].polledAt = j.m[id].acceptedAt
 	j.pending = append(j.pending, id)
+	if onAdmitted != nil {
+		onAdmitted()
+	}
 	j.cond.Broadcast() // wake the scheduler: there is work
-	return true
+	return true, false, depth + 1, cappedDepth
 }
 
 // The wire's two terminal errors for a job that was taken out of the backlog

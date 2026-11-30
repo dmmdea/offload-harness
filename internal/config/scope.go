@@ -95,7 +95,40 @@ func (c Config) RemoteAdmitsScope(base, scope string) bool {
 // delegate_remotes, the bases of cascade_remote_lanes and seat_endpoints, and fleet_queue_holder. What it removes
 // is listed in ScopeExcluded (offload_status and doctor print it). The maps are copied, never edited in place: a
 // Config is a value shared by copy.
+// unscopedRemotes saves the unfiltered remote lists before the first ForScope
+// call so an initial Unknown scope can be cleanly upgraded to a Known scope.
+type unscopedRemotes struct {
+	delegateRemotes    []string
+	cascadeRemoteLanes map[string]string
+	seatEndpoints      map[string]string
+	fleetQueueHolder   string
+}
+
 func (c Config) ForScope(s callscope.Scope) Config {
+	if c.unscoped == nil {
+		u := &unscopedRemotes{
+			delegateRemotes:  append([]string(nil), c.DelegateRemotes...),
+			fleetQueueHolder: c.FleetQueueHolder,
+		}
+		if len(c.CascadeRemoteLanes) > 0 {
+			u.cascadeRemoteLanes = make(map[string]string, len(c.CascadeRemoteLanes))
+			for k, v := range c.CascadeRemoteLanes {
+				u.cascadeRemoteLanes[k] = v
+			}
+		}
+		if len(c.SeatEndpoints) > 0 {
+			u.seatEndpoints = make(map[string]string, len(c.SeatEndpoints))
+			for k, v := range c.SeatEndpoints {
+				u.seatEndpoints[k] = v
+			}
+		}
+		c.unscoped = u
+	} else {
+		c.DelegateRemotes = append([]string(nil), c.unscoped.delegateRemotes...)
+		c.CascadeRemoteLanes = c.unscoped.cascadeRemoteLanes
+		c.SeatEndpoints = c.unscoped.seatEndpoints
+		c.FleetQueueHolder = c.unscoped.fleetQueueHolder
+	}
 	c.CallerScope = s
 	c.ScopeExcluded = nil
 	if len(c.DelegateRemoteScopes) == 0 {
@@ -188,8 +221,15 @@ func applyCallerScope(c Config) Config {
 	if len(c.DelegateRemoteScopes) == 0 && len(c.CallerScopeRoots) == 0 && strings.TrimSpace(os.Getenv(callscope.EnvScope)) == "" {
 		return c
 	}
-	if s, ok := callscope.Process(); ok {
-		return c.ForScope(s)
+	prev, hadPrev := callscope.Process()
+	if hadPrev && prev.Known() {
+		return c.ForScope(prev)
+	}
+	wait := 1500 * time.Millisecond
+	if hadPrev {
+		// Previously resolved Unknown (e.g. session file had not been flushed
+		// yet at MCP startup): re-check non-blocking so later loads pick it up.
+		wait = 0
 	}
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
@@ -199,7 +239,7 @@ func applyCallerScope(c Config) Config {
 		Home:   home,
 		Cwd:    cwd,
 		Roots:  c.CallerScopeRoots,
-		Wait:   1500 * time.Millisecond,
+		Wait:   wait,
 	}))
 	s, _ := callscope.Process()
 	return c.ForScope(s)

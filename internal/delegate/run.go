@@ -1124,6 +1124,7 @@ func (r *runner) attempt(ctx context.Context, i int, contract core.AgentContract
 		return PlacedResult{waitCapacity: true, gated: true, pendingReason: why, PlacementReason: why}
 	}
 	defer release()
+	r.noteDispatched(base)
 	pr := r.runRemote(ctx, base, jobID, dispatched, chosen, runSeat)
 	// The node's part of the job is over: runRemote returns on its terminal answer, on
 	// the delegator giving up on the job, or on a refusal. What finish() does next can be

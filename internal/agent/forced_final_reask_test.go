@@ -55,8 +55,8 @@ func TestForcedFinalToolCallAsTextIsReaskedOnceWithAChangedPrompt(t *testing.T) 
 	}
 	seen := client.seen[2]
 	last := seen[len(seen)-1]
-	if last.Role != "user" || last.Content == FinalAnswerTurn || !strings.Contains(last.Content, "<tool_call>") {
-		t.Fatalf("the re-ask's last turn = %+v, want a user turn that is not the answer-now turn again and quotes the offending text", last)
+	if last.Role != "user" || last.Content == FinalAnswerTurn || strings.Contains(last.Content, "<tool_call>") || strings.Contains(last.Content, "<function=") {
+		t.Fatalf("the re-ask's last turn = %+v, want a user turn that is not the answer-now turn again and never echoes raw tool-call tags back into the prompt", last)
 	}
 	for _, m := range seen {
 		if m.Role == "assistant" && strings.Contains(m.Content, "<tool_call>") {

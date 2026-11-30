@@ -156,6 +156,11 @@ type repackOpts struct {
 	NeedWhat string
 	// Trace, when set, receives one record per attempt, for the wire.
 	Trace *repackTrace
+	// OnAttempt, when set, runs at the start of every re-pack HTTP attempt
+	// (grammar attempts and the chat fallback) so the liveness monitor resets
+	// PhaseRepack (folding prior callTok into tokens, clearing stale post-ready
+	// state, and re-arming the seat probe) before the new stream starts at token 0.
+	OnAttempt func()
 }
 
 // repackRate is the decode rate the node sizes a re-pack against: the seat-rates

@@ -248,20 +248,36 @@ func (m *Monitor) checkEngineLocked() {
 		}
 		m.engSum = "seat " + rd.State
 		hook, ph, allow = m.enterLoadingLocked(rd.State)
-	case err == nil && rd.NotLoaded && m.phase == PhaseQueued && m.engFP != "":
-		// The seat left llama-swap's /running inside an established hold (ADR
-		// 0066): its engine worked for others a moment ago and nothing lists it
-		// now — it died or was stopped, and nothing is loading it. One sighting
-		// may be a transition; two are a dead engine, and waiting out the flat
-		// bound on reads that can only fail would hold the run for it. The FIRST
-		// look never comes here (m.engFP is empty): absence alone keeps the ADR
-		// 0055 rule.
+	case err == nil && rd.NotLoaded && ((m.phase == PhaseQueued && m.engFP != "") || m.phase == PhaseColdLoad || m.warming):
+		// The seat left llama-swap's /running inside an established hold or after
+		// a cold-load/warm-up (ADR 0066): its engine was serving or loading and
+		// nothing lists it now — it died or was stopped, and nothing is loading it.
+		// One sighting may be a transition; two are a dead engine, and waiting out
+		// the flat bound on reads that can only fail would hold the run for it.
+		// A bare first look with no prior hold or load (m.engFP empty and not in
+		// PhaseColdLoad/warming) keeps the ADR 0055 rule.
 		m.engGone++
 		// m.engSum keeps the last reading WITH counters: it is what the reason
 		// says the engine was doing before it vanished.
+		if m.engSum == "" && rd.Summary != "" {
+			m.engSum = rd.Summary
+		}
 		if m.engGone >= 2 {
-			m.closeQueuedLocked(now, m.engChangedAt)
-			m.fileSeatDownLocked(&SeatDownError{Kind: SeatDownDied, Phase: m.busyResume, Silent: now.Sub(m.engChangedAt),
+			since := m.engChangedAt
+			if since.IsZero() {
+				since = m.last
+			}
+			resume := m.busyResume
+			if resume == "" {
+				resume = m.resume
+			}
+			if resume == "" {
+				resume = m.phase
+			}
+			if m.phase == PhaseQueued {
+				m.closeQueuedLocked(now, since)
+			}
+			m.fileSeatDownLocked(&SeatDownError{Kind: SeatDownDied, Phase: resume, Silent: now.Sub(since),
 				Engine: m.engSum, Note: "the seat left llama-swap's /running inside a hold: its engine died or was stopped and nothing is loading it",
 				Tokens: m.tokens + m.callTok})
 			m.mu.Unlock()

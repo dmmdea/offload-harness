@@ -1489,13 +1489,73 @@ func TestDispatchQueueFullRetryAfterFromRecentWall(t *testing.T) {
 
 	rec := dispatchImage(t, s, "rf-1")
 	wantErrorShape(t, rec, http.StatusServiceUnavailable, "queue full")
-	if got := rec.Header().Get("Retry-After"); got != "120" {
-		t.Fatalf("Retry-After = %q, want 120 (excess 2 x wall 60s / maxConcurrent 1)", got)
+	if got := rec.Header().Get("Retry-After"); got != "180" {
+		t.Fatalf("Retry-After = %q, want 180 (newJobWaitSec: (3 - 1 + 1) x wall 60s / maxConcurrent 1)", got)
 	}
 	m := decodeMap(t, rec)
 	msg, _ := m["error"].(string)
-	if !strings.Contains(msg, "~120 s until a worker frees") {
+	if !strings.Contains(msg, "~180 s until a worker frees") {
 		t.Fatalf("error = %q, want the same estimate named in the body", msg)
+	}
+}
+
+// TestDispatchQueueFullAtMaxConcurrentDoesNotClampTo5s pins the Wave 2 fix for
+// the 503 thundering herd: when fleet_max_queue_depth == fleet_max_concurrent_jobs
+// (every worker busy, zero queued), Retry-After must reflect one worker turn
+// (newJobWaitSec) instead of clamping to 5 s.
+func TestDispatchQueueFullAtMaxConcurrentDoesNotClampTo5s(t *testing.T) {
+	base := time.Date(2026, 9, 17, 10, 0, 0, 0, time.UTC)
+	jobs := newJobs(time.Hour, func() time.Time { return base }, time.Hour, 1)
+	t.Cleanup(func() { jobs.DrainAndStop(time.Second) })
+	jobs.mu.Lock()
+	jobs.m["done-agent"] = &job{state: JobDone, agent: true, startedAt: base, finishedAt: base.Add(60 * time.Second)}
+	jobs.m["running-1"] = &job{state: JobRunning, capped: true}
+	jobs.mu.Unlock()
+
+	cfg := imageCfg()
+	cfg.FleetMaxConcurrentJobs = 1
+	cfg.FleetMaxQueueDepth = 1
+	s := New(&fakeRunner{}, jobs, Options{NodeID: "testnode", Snapshot: goodSnapshot,
+		Footprints: func() []FootprintEntry { return nil }, GpuVendor: "nvidia", GpuArch: "ampere", LoopbackListener: true, Cfg: cfg})
+
+	rec := dispatchImage(t, s, "rf-at-cap")
+	wantErrorShape(t, rec, http.StatusServiceUnavailable, "queue full")
+	if got := rec.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60 (1 worker busy at limit 1, wall 60s)", got)
+	}
+}
+
+// TestJobsAdmitBoundedEnforcesLimitAtomically pins atomic queue-cap admission
+// under concurrent dispatch bursts.
+func TestJobsAdmitBoundedEnforcesLimitAtomically(t *testing.T) {
+	jobs := NewJobs(time.Hour, 1)
+	t.Cleanup(func() { jobs.DrainAndStop(time.Second) })
+	gate := make(chan struct{})
+	defer close(gate)
+	const burst = 12
+	const limit = 2
+	var admitted, full atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		id := fmt.Sprintf("burst-%d", i)
+		go func() {
+			defer wg.Done()
+			ok, qf, _, _ := jobs.AdmitBounded(id, AcceptSpec{Agent: true}, limit, nil, func(ctx context.Context) (json.RawMessage, error) {
+				<-gate
+				return json.RawMessage(`{}`), nil
+			})
+			if ok {
+				admitted.Add(1)
+			}
+			if qf {
+				full.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if admitted.Load() != limit || full.Load() != burst-limit {
+		t.Fatalf("admitted=%d full=%d, want admitted=%d full=%d", admitted.Load(), full.Load(), limit, burst-limit)
 	}
 }
 

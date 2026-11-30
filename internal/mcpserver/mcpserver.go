@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -170,6 +171,9 @@ type Server struct {
 	// xw is what the exit-when-stale decision reads: the client named at initialize, the calls in flight, the last one's end
 	// (exit_when_stale.go).
 	xw exitWatch
+	// scopeProbed guards the post-initialize scope re-check (late Claude session
+	// file + MCP roots/list fallback) so it runs at most once per MCP server.
+	scopeProbed atomic.Bool
 }
 
 func New(p *pipeline.Pipeline) *Server {

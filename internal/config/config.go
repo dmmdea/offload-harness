@@ -2257,6 +2257,10 @@ type Config struct {
 	// policy removed from this config's node lists (ForScope). Never serialized: they describe the process.
 	CallerScope   callscope.Scope  `json:"-"`
 	ScopeExcluded []ScopeExclusion `json:"-"`
+	// unscoped captures the pre-filter remote lists on the first ForScope call
+	// so upgrading an initial Unknown scope to a Known scope (e.g. once a late
+	// Claude session file or MCP roots/list arrives) restores filtered remotes.
+	unscoped *unscopedRemotes `json:"-"`
 	// RetiredKeys are the retired config keys the FILE this value was loaded
 	// from still carries, sorted. Never serialized: it describes the file, not
 	// the settings. Load fills it from the raw bytes so `doctor` can print one
