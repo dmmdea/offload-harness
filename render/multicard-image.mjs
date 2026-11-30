@@ -19,7 +19,7 @@ import { leaseDevices } from "./gpu-lock.mjs";
 import { fetchNodeInfo, missingNodeMessage } from "./comfy-nodes.mjs";
 import { comfyLogPath, comfyLogCursor } from "./comfy-lifecycle.mjs";
 import {
-  queryCardsRanked, computeOverride, computeChosen, wanCardTokens, resolveWanCards, confirmWithLease, refuseEqualsSpelling, multicardLaunch, multicardEnv, packDirs,
+  queryCardsRanked, queryLinkWidths, pairNeedsLinkTieBreak, computeOverride, computeChosen, wanCardTokens, resolveWanCards, confirmWithLease, refuseEqualsSpelling, multicardLaunch, multicardEnv, packDirs,
   checkComfyDevices, createOomWatch, PACK_MULTIGPU, PACK_GGUF,
 } from "./wan-multicard.mjs";
 import {
@@ -116,7 +116,7 @@ function checkPeaks(recipe, residentGb, pair, flags) {
  */
 export function planImageMulticard({
   route, family, unet, clip, flags, env = process.env, comfyDir, isGraph = false, canvas,
-  spawnSync, cards = () => queryCardsRanked(spawnSync), launchFn, listFn, leaseDevicesFn = leaseDevices, say = () => {},
+  spawnSync, cards = () => queryCardsRanked(spawnSync), links = () => queryLinkWidths(spawnSync), launchFn, listFn, leaseDevicesFn = leaseDevices, say = () => {},
 }) {
   refuseEqualsSpelling(flags, IMAGE_FLAG_NAMES);
   if (imagePlacementMode(flags) !== "multicard") return null;
@@ -132,7 +132,8 @@ export function planImageMulticard({
     const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn, cardsFlag: "cards" });
     // no card named: refused before the driver is asked anything
     table = tokens.length ? cards() : [];
-    const found = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env) });
+    const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+    const found = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
     if (source === "--cards") confirmWithLease(found, leaseDevicesFn(env), "cards");
     return { ...found, source };
   });

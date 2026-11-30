@@ -272,7 +272,8 @@ func largestCardRefuses(v delegate.NodeView, minGB float64, why string) string {
 	return ""
 }
 
-// matchFor is the verdict of node v for this call: the recipe match for an image, the graph rules for a graph.
+// matchFor is the verdict of node v for this call: the recipe match for an image/edit, the graph rules for a graph,
+// or the configured ACE-Step music route for music generation.
 func matchFor(local localID, v delegate.NodeView, n need) (nodeMatch, bool) {
 	if n.graph != nil {
 		return matchGraph(v, n)
@@ -280,7 +281,29 @@ func matchFor(local localID, v delegate.NodeView, n need) (nodeMatch, bool) {
 	if n.edit {
 		return matchEditNode(local, v)
 	}
+	if n.music {
+		return matchMusic(v, n)
+	}
 	return matchNode(local, v, n)
+}
+
+// matchMusic checks whether node v advertises audio-gen with its generate_audio:music route CONFIGURED.
+func matchMusic(v delegate.NodeView, n need) (nodeMatch, bool) {
+	miss := func(why string) (nodeMatch, bool) { return nodeMatch{why: why, state: "not-capable"}, false }
+	if !contains(v.Tasks, taskAudio) {
+		return miss("does not serve " + taskAudio)
+	}
+	st, known := v.RouteState("generate_audio:music")
+	if !known {
+		return miss("does not advertise route generate_audio:music")
+	}
+	if st != delegate.MediaRouteConfigured {
+		return miss(fmt.Sprintf("its route generate_audio:music is %s on that node", st))
+	}
+	if why := n.refuses(v); why != "" {
+		return miss(why)
+	}
+	return nodeMatch{}, true
 }
 
 // matchGraph compares what node v publishes with what a graph asks. There is no recipe: the node holds the graph's files or

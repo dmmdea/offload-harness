@@ -705,9 +705,10 @@ func poolCards(cards []gpuprobe.Card, keys []string) (ids []string, why string) 
 // poolMayBeScoped says whether a job that runs in the DEFAULT instance may lease only some
 // cards. Two default-instance jobs must never run at once (one process, one port, one marker; a
 // second would reuse the first's instance on the first's cards), and the lease is what keeps
-// them apart, so the sets have to overlap whatever they are. Two sets of at least two cards on a
-// box of at most three always overlap; on a larger box they need not, so the whole node is held.
-func poolMayBeScoped(set, total int) bool { return set >= 2 && total <= 3 }
+// them apart, so the sets have to overlap whatever they are. By the pigeonhole principle, any
+// two subsets of size `set` out of `total` cards necessarily intersect iff 2*set > total (for
+// example 2 of 3 or 3 of 4); otherwise two disjoint pools could exist and the whole node is held.
+func poolMayBeScoped(set, total int) bool { return set >= 2 && 2*set > total }
 
 // mediaGrantEnv is the lease env a runner is handed. Devices (lease ids) are exported only for a
 // card-scoped lease, so a whole-node call's env is what it always was.

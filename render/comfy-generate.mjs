@@ -97,7 +97,7 @@ if (flags.batch) {
   mkdirSync(dirname(resultsPath) || ".", { recursive: true });
   writeFileSync(resultsPath, "");
   withGpuSlot(
-    { noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api: API, reserveVram: flags["reserve-vram"], warm: true,
+    { noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api: API, reserveVram: flags["reserve-vram"], warm: !placement,
       family: familySignature(flags.family || "sdxl", flags.ckpt || process.env.COMFY_CKPT),
       ...lifecycleOptions(placement) },
     () => runBatchJobs({

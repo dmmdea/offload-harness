@@ -158,6 +158,15 @@ func classifyProfile(f Facts) Verdict {
 			Reason: "2 GPUs, both Ampere, every card in the 14-20GB band (A2 / RTX A4000 class), Linux -> the two-card pinned tier"}
 	}
 
+	// FOUR or more homogeneous Blackwell 16GB cards -> blackwell-4x16 (3x 5060 Ti + 5070 Ti
+	// utility + compute-pair + interactive display workstation). Placed before the 3-card and
+	// generic multi-GPU rules so a 4-card homogeneous Blackwell rig never falls through to dual-gpu.
+	if f.GPUCount >= 4 && vendor == "nvidia" && allArchs(f, "blackwell") &&
+		f.VRAMGb >= 12 && f.VRAMGb < 24 {
+		return Verdict{Profile: "blackwell-4x16", BigRAM: f.RAMGb >= 120,
+			Reason: "four or more homogeneous Blackwell cards in the 16GB band"}
+	}
+
 	// Multi-GPU with at least one NVIDIA outranks any single-card band: the
 	// dual-resident rig serves two models at once rather than swapping.
 	// THREE homogeneous Blackwell 16GB cards -> blackwell-3x16, the reference

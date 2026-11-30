@@ -129,7 +129,8 @@ func TestHomogeneousBlackwellPairGetsItsOwnTier(t *testing.T) {
 		{"three blackwell, 64GB", []string{"blackwell", "blackwell", "blackwell"}, 3, 64, "blackwell-3x16", false},
 		{"three cards, mixed arch", []string{"blackwell", "blackwell", "ampere"}, 3, 128, "dual-gpu", true},
 		{"three counted, archs not captured", nil, 3, 128, "dual-gpu", true},
-		{"FOUR blackwell cards (no tier yet)", []string{"blackwell", "blackwell", "blackwell", "blackwell"}, 4, 128, "dual-gpu", true},
+		{"FOUR blackwell cards", []string{"blackwell", "blackwell", "blackwell", "blackwell"}, 4, 128, "blackwell-4x16", true},
+		{"FOUR blackwell, 64GB", []string{"blackwell", "blackwell", "blackwell", "blackwell"}, 4, 64, "blackwell-4x16", false},
 		{"single blackwell stays in its band", []string{"blackwell"}, 1, 128, "blackwell-16", false},
 	} {
 		got := Classify(Facts{Vendor: "nvidia", Arch: "blackwell", VRAMGb: 16,
@@ -137,7 +138,7 @@ func TestHomogeneousBlackwellPairGetsItsOwnTier(t *testing.T) {
 		if got.Profile != tc.want {
 			t.Errorf("%s: profile = %q, want %q", tc.label, got.Profile, tc.want)
 		}
-		if (got.Profile == "blackwell-2x16" || got.Profile == "blackwell-3x16") && got.BigRAM != tc.wantBig {
+		if (got.Profile == "blackwell-2x16" || got.Profile == "blackwell-3x16" || got.Profile == "blackwell-4x16") && got.BigRAM != tc.wantBig {
 			t.Errorf("%s: big_ram = %v, want %v", tc.label, got.BigRAM, tc.wantBig)
 		}
 	}

@@ -414,12 +414,17 @@ const powerKnown = (c) => Number.isFinite(c.powerLimitW) && c.powerLimitW > 0;
  * equal cards the one with the higher UUID does, the lower storing (cuda:0), which is the order a lease sorts its ids in (internal/gpulease
  * NormalizeDevices): a pair named with --wan-cards gets the roles the same pair gets under a lease, whatever order the caller typed it in.
  */
-export function chooseRoles(first, second) {
+export function chooseRoles(first, second, links = new Map()) {
   const oneSize = sameSizeClass(first, second);
   const bothKnown = powerKnown(first) && powerKnown(second);
   const [slow, fast] = first.powerLimitW <= second.powerLimitW ? [first, second] : [second, first];
   if (oneSize && bothKnown && fast.powerLimitW >= POWER_RANK_RATIO * slow.powerLimitW) {
     return { storage: slow, compute: fast, why: `the faster card: ${fast.powerLimitW} W board power against ${slow.powerLimitW} W` };
+  }
+  const wa = linkWidth(first, links), wb = linkWidth(second, links);
+  if (oneSize && first.totalMiB === second.totalMiB && wa > 0 && wb > 0 && wa !== wb) {
+    const [narrow, wide] = wa < wb ? [first, second] : [second, first];
+    return { storage: narrow, compute: wide, why: `the wider PCIe link: idx ${wide.index} on ${Math.max(wa, wb)} lanes against idx ${narrow.index} on ${Math.min(wa, wb)}` };
   }
   let storage, compute;
   if (first.totalMiB !== second.totalMiB) [storage, compute] = second.totalMiB > first.totalMiB ? [first, second] : [second, first];
@@ -428,6 +433,22 @@ export function chooseRoles(first, second) {
   const unread = [first, second].filter((c) => !powerKnown(c)).map((c) => `idx ${c.index}`).join(", ");
   const remark = !oneSize ? "" : bothKnown ? `board power ${slow.powerLimitW} W and ${fast.powerLimitW} W differ by less than ${POWER_RANK_RATIO} times` : `board power not reported for ${unread}`;
   return { storage, compute, why: remark ? `${why} (${remark})` : why };
+}
+
+/**
+ * pairNeedsLinkTieBreak reports whether a 2-card selection could actually use PCIe link widths to break a tie:
+ * both matched cards exist, share the same VRAM size, and neither beats the other by POWER_RANK_RATIO.
+ * Avoids an extra nvidia-smi spawn when VRAM size or board power already decides the compute card.
+ */
+export function pairNeedsLinkTieBreak(tokens, cards) {
+  if (!Array.isArray(tokens) || tokens.length !== 2 || !Array.isArray(cards) || cards.length < 2) return false;
+  const a = matchCard(tokens[0], cards), b = matchCard(tokens[1], cards);
+  if (!a || !b || a === b || a.totalMiB !== b.totalMiB) return false;
+  if (powerKnown(a) && powerKnown(b)) {
+    const [slow, fast] = a.powerLimitW <= b.powerLimitW ? [a, b] : [b, a];
+    if (fast.powerLimitW >= POWER_RANK_RATIO * slow.powerLimitW) return false;
+  }
+  return true;
 }
 
 /** computeChosen: the clause the planners' one-line summary ends with: the rule that chose the compute card, and the note of an override that was ignored. */
@@ -465,7 +486,7 @@ function namedCards({ tokens, source, cards, cardsFlag = "wan-cards" }) {
  * driver's table is refused (an explicit setting must not run quietly on a typo or a stale id); one that names a card outside the pair, or begins more than
  * one card of the table, is ignored: the roles are ranked and `note` says so.
  */
-export function resolveWanCards({ tokens, source, cards, cardsFlag = "wan-cards", compute: computeToken = "" }) {
+export function resolveWanCards({ tokens, source, cards, cardsFlag = "wan-cards", compute: computeToken = "", links = new Map() }) {
   const found = namedCards({ tokens, source, cards, cardsFlag });
   if (found.length !== 2) {
     throw placementError(`the multicard placement runs on exactly two cards, and ${source} names ${found.length} (${found.map((c) => `idx ${c.index}`).join(", ")}): lease the two non-display cards`);
@@ -488,7 +509,7 @@ export function resolveWanCards({ tokens, source, cards, cardsFlag = "wan-cards"
     if (named.length === 1 && found.includes(named[0])) return { storage: found.find((c) => c !== named[0]), compute: named[0], source, why: "named by WAN_COMPUTE_UUID", note: "" };
     note = `WAN_COMPUTE_UUID names ${JSON.stringify(token)}, which does not name exactly one of the two cards (${pairText}); ranked instead`;
   }
-  const { storage, compute, why } = chooseRoles(first, second);
+  const { storage, compute, why } = chooseRoles(first, second, links);
   return { storage, compute, source, why, note };
 }
 
@@ -540,7 +561,7 @@ export function chooseCompute(cards, links = new Map()) {
  */
 export function resolveLtxCards({ tokens, source, cards, compute: computeToken = "", displayGb = 0, links = new Map() }) {
   const found = namedCards({ tokens, source, cards });
-  if (found.length === 2 && !(displayGb > 0)) return resolveWanCards({ tokens, source, cards, compute: computeToken });
+  if (found.length === 2 && !(displayGb > 0)) return resolveWanCards({ tokens, source, cards, compute: computeToken, links });
   const listed = found.map((c) => `idx ${c.index}`).join(", ");
   if (found.length < 2 || found.length > LTX_MAX_CARDS) {
     throw placementError(`the LTX-2.5 multicard placement runs on two to ${LTX_MAX_CARDS} cards, and ${source} names ${found.length} (${listed}): lease two to ${LTX_MAX_CARDS} cards`);
@@ -1401,7 +1422,7 @@ export function portNote(flags, env, api, label = "wan-placement") {
  */
 export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, isLtxGraph = false, isAnimateGraph = false, spawnSync: smiRun, cards = () => queryCardsRanked(smiRun), links = () => queryLinkWidths(smiRun), cardUse = () => queryCardUse(smiRun), launchFn = multicardLaunch, leaseDevicesFn = leaseDevices, say = () => {} }) {
   // WAN-Animate-2 (comfy-animate.mjs) has its own flags (--placement, --resident-gb, --cards) and its own plan below; the Wan and LTX flags are not read for it.
-  if (isAnimateGraph) return planAnimateMulticard({ flags, env, comfyDir, cards, launchFn, leaseDevicesFn, say });
+  if (isAnimateGraph) return planAnimateMulticard({ flags, env, comfyDir, cards, links, launchFn, leaseDevicesFn, say });
   refuseEqualsSpelling(flags);
   const mode = wanPlacementMode(flags);
   if (mode !== "multicard") return null;
@@ -1422,7 +1443,7 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     // The LTX-2.5 launch lists the compute card first (cuda:0 computes: ComfyUI-MultiGPU #220), loads the MultiGPU pack and the harness's own and nothing else (the graph
     // writes its mp4 with core nodes), and is sized by LTX's own stages: the planner says what was and was not measured, once. Two cards are the pair it always
     // was; three or four (or a display card's share) are one compute card and storage cards, whose link widths are then read (resolveLtxCards, ltxPlacement).
-    const widths = tokens.length > 2 || displayGb > 0 ? links() : new Map();
+    const widths = tokens.length > 2 || displayGb > 0 || pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
     const pair = resolveLtxCards({ tokens, source, cards: table, compute: computeOverride(env), displayGb, links: widths });
     if (source === "--wan-cards") confirmWithLease(pair, leaseDevicesFn(env));
     // The share is the caller's when named; unnamed it is the default, lowered to what this clip leaves the compute card (ltxResidentGb), which is said once.
@@ -1490,7 +1511,8 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     say(`ltx25-placement: multicard on ${source}: ${line("compute", LTX25_COMPUTE_DEVICE, pair.compute)}; ${line("storage", LTX25_STORAGE_DEVICE, pair.storage)}; ${residentGb} GiB of the DiT resident on the compute card; text encoder split ${LTX25_TE_ALLOCATION_DEFAULT}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
     return plan;
   }
-  const pair = resolveWanCards({ tokens, source, cards: table, compute: computeOverride(env) });
+  const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+  const pair = resolveWanCards({ tokens, source, cards: table, compute: computeOverride(env), links: widths });
   if (source === "--wan-cards") confirmWithLease(pair, leaseDevicesFn(env));
   const attention = wanAttentionMode(env);
   const unsized = geometryNote(flags, attention);
@@ -1514,14 +1536,15 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
  * hold, a display card, a share one of the cards cannot hold, a missing pack) and the same plan: the launch lists the COMPUTE card first (cuda:0), loads the MultiGPU pack and the harness's own
  * and nothing else (the graph writes its mp4 with core nodes), and the environment names the instance.
  */
-function planAnimateMulticard({ flags, env, comfyDir, cards, launchFn, leaseDevicesFn, say }) {
+function planAnimateMulticard({ flags, env, comfyDir, cards, links = () => new Map(), launchFn, leaseDevicesFn, say }) {
   refuseEqualsSpelling(flags, ANIMATE_OWN_FLAGS);
   if (animatePlacementMode(flags) !== "multicard") return null;
   refuseUnmeasuredAnimate(flags);
   const residentGb = animateResidentGb(flags);
   const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn, cardsFlag: "cards" });
   const table = cards();
-  const pair = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env) });
+  const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+  const pair = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
   if (source === "--cards") confirmWithLease(pair, leaseDevicesFn(env), "cards");
   checkAnimateResident(residentGb, pair, flags);
   say("ANIMATE-PLACEMENT-NOTE: no WAN-Animate-2 run was ever made on two cards: the stage sizes are chosen from the Wan 2.2 benchmark and the file sizes (wan-multicard.mjs, ANIMATE_*), so a larger share or clip can run out of memory in the first sampler step (lower --resident-gb if it does)");

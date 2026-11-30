@@ -126,6 +126,8 @@ type need struct {
 	voiceSampling bool
 	// edit: the call is a generative edit, matched on the edit recipe a node publishes (edit.go).
 	edit bool
+	// music: the call is an ACE-Step music generation job, matched on audio-gen + generate_audio:music CONFIGURED.
+	music bool
 	// imageFamily is the named image family of a generate_image call ("" for a call that names none, which any node with the
 	// lane may take). A node that does not serve it refuses the job by name, so pickNodeFor leaves such a node out (imageFamilyMiss).
 	imageFamily string
@@ -133,7 +135,7 @@ type need struct {
 
 func needOf(req core.Request) need {
 	_, steps := posInt(req.Params, "steps")
-	n := need{refineOff: refineOff(req.Params), steps: steps, graph: graphNeedOf(req), vram: vramNeedOf(req), voiceSampling: req.Task == core.TaskGenerateAudio && core.VoiceSamplingGiven(req.Params), edit: req.Task == core.TaskEditImageGenerative}
+	n := need{refineOff: refineOff(req.Params), steps: steps, graph: graphNeedOf(req), vram: vramNeedOf(req), voiceSampling: req.Task == core.TaskGenerateAudio && core.VoiceSamplingGiven(req.Params), edit: req.Task == core.TaskEditImageGenerative, music: isMusicReq(req)}
 	if req.Task == core.TaskGenerateImage {
 		n.imageFamily = strings.TrimSpace(str(req.Params, "family"))
 	}

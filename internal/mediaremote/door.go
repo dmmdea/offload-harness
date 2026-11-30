@@ -89,17 +89,23 @@ func (q *queueRT) runQueued(ctx context.Context, cfg config.Config, runner Runne
 	return res
 }
 
-// ticketable says which tasks have a busy-lane path that is a ticket: an image call (identified by its recipe) and a whole-node
-// graph (identified by its content, and by the files a node holds). Video, animation and audio carry no identity yet.
-func ticketable(t core.TaskType) bool {
-	return t == core.TaskGenerateImage || t == core.TaskRunGraph || t == core.TaskEditImageGenerative
+// isMusicReq reports whether req is a music generation call (ACE-Step on ComfyUI).
+func isMusicReq(req core.Request) bool {
+	return req.Task == core.TaskGenerateAudio && strings.EqualFold(str(req.Params, "kind"), "music")
+}
+
+// ticketable says which tasks have a busy-lane path that is a ticket: an image/edit call (identified by its recipe),
+// a whole-node graph (identified by its content and node files), and ACE-Step music generation (identified by the
+// node's configured generate_audio:music route). Video, animation and voice carry no overflow identity yet.
+func ticketable(req core.Request) bool {
+	return req.Task == core.TaskGenerateImage || req.Task == core.TaskRunGraph || req.Task == core.TaskEditImageGenerative || isMusicReq(req)
 }
 
 // admit decides what a call is: a result already (the lane was free and the call ran, or it joined a ticket and waited for
 // it), or a ticket this process just made and the caller is to wait for.
 func (q *queueRT) admit(ctx context.Context, cfg config.Config, runner Runner, req core.Request, remotes []string, w Wait) (core.Result, *liveTicket) {
 	st, ok := storeFor(cfg)
-	if !ticketable(req.Task) || !ok {
+	if !ticketable(req) || !ok {
 		return runner.Run(ctx, req), nil
 	}
 	key := reqKey(req)
@@ -204,7 +210,7 @@ func (q *queueRT) create(ctx context.Context, cfg config.Config, runner Runner, 
 	// An image ticket fixes one seed (ADR 0083 decision 3). A graph owns its own sampling (the harness reads no meaning into it),
 	// so the ticket gives it none and the node's payload and the local run are the graph as the caller sent it.
 	seed := 0
-	if req.Task == core.TaskGenerateImage || req.Task == core.TaskEditImageGenerative {
+	if req.Task == core.TaskGenerateImage || req.Task == core.TaskEditImageGenerative || isMusicReq(req) {
 		var given bool
 		if seed, given = posInt(params, "seed"); !given {
 			seed = mintSeed()
