@@ -497,6 +497,20 @@ func TestResolveVideoFamilyBindingFallsBackToFlatKeysUnlessExplicitlyOverridden(
 		t.Errorf("wan22 override: UnetHigh = %q, want \"\" — the override REPLACES the binding wholesale, it does not merge with the flat keys", wan.UnetHigh)
 	}
 
+	// The post-decode upscaler is the machine's, not the family's: an entry that names
+	// none keeps the box's videogen_upscale_* keys (a Wan render with `upscale: true` on
+	// an ltx25-seated box used to come out at its native size), and one that names its
+	// own keeps its own.
+	up := c
+	up.VideoGenUpscaleModel, up.VideoGenUpscaleWidth, up.VideoGenUpscaleHeight = "4x-UltraSharp.pth", 1920, 1080
+	if fb := up.ResolveVideoFamilyBinding("wan22"); fb.UpscaleModel != "4x-UltraSharp.pth" || fb.UpscaleWidth != 1920 || fb.UpscaleHeight != 1080 {
+		t.Errorf("wan22 entry with no upscaler: got %q %dx%d, want the box's videogen_upscale_* keys", fb.UpscaleModel, fb.UpscaleWidth, fb.UpscaleHeight)
+	}
+	up.VideoGenFamilies = map[string]VideoFamilyBinding{"wan22": {UpscaleModel: "own.pth"}}
+	if fb := up.ResolveVideoFamilyBinding("wan22"); fb.UpscaleModel != "own.pth" || fb.UpscaleWidth != 0 {
+		t.Errorf("wan22 entry with its own upscaler: got %q width %d, want own.pth at the model's own factor", fb.UpscaleModel, fb.UpscaleWidth)
+	}
+
 	// The box's OWN default family (ltx25) is never affected by an override
 	// named for a DIFFERENT family, and still reads the flat keys even if an
 	// override happened to exist under its own name (unusual, but must not

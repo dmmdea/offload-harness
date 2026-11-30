@@ -260,6 +260,11 @@ func (c Config) VideoDefaultFamilyBinding() VideoFamilyBinding {
 // this key existed; an operator closes a specific leak by adding ONLY the keys
 // that need their own family-distinct value, nothing else has to change.
 //
+// The post-decode upscaler (upscale_model with its width and height) is the one part
+// of an explicit entry that falls back to the flat keys: it belongs to the machine,
+// so an entry that names none keeps videogen_upscale_*; an entry that names its own
+// model keeps its own model and size.
+//
 // The license pair is the one exception to "the default family never reads its
 // videogen_families entry": a license describes the model, not the weight files, so
 // the pair is read from the family's own entry whichever way the weights resolved
@@ -270,6 +275,14 @@ func (c Config) ResolveVideoFamilyBinding(renderFamily string) VideoFamilyBindin
 	if renderFamily != "" && renderFamily != c.defaultVideoFamily() {
 		if ov, ok := c.VideoGenFamilies[renderFamily]; ok {
 			fb = ov
+			// The post-decode upscaler is this MACHINE's (one ESRGAN file that enlarges any
+			// family's frames), not a family weight: an entry that names none keeps the box's
+			// videogen_upscale_* keys. Replaced with the rest of the binding, a Wan entry on an
+			// ltx25-seated box rendered `upscale: true` at the native size and reported success
+			// (2026-11-29: 1920x1080 asked, 768x432 written).
+			if fb.UpscaleModel == "" {
+				fb.UpscaleModel, fb.UpscaleWidth, fb.UpscaleHeight = c.VideoGenUpscaleModel, c.VideoGenUpscaleWidth, c.VideoGenUpscaleHeight
+			}
 		}
 	}
 	name := renderFamily
