@@ -320,11 +320,14 @@ type Monitor struct {
 	phase   Phase
 	pending int
 	allow   time.Duration
-	tokens  int // run total of the calls already folded in
-	callTok int // the current call's count so far
-	last    time.Time
-	ewma    float64
-	timer   *time.Timer
+	tokens       int // run total of the calls already folded in
+	callTok      int // the current call's count so far
+	last         time.Time
+	ewma           float64
+	rateWinStart   time.Time // window start for bucketed tok/s (eliminates sub-ms SSE burst spikes)
+	rateWinTok     int       // tokens accumulated since rateWinStart
+	firstDeltaRate float64   // fallback rate from a slow single-delta turn (>=500ms), used only while ewma == 0
+	timer        *time.Timer
 	cause   error
 	stopped bool
 	// The cold-load hold (0.140.0). probe reads the seat while a request
@@ -841,9 +844,15 @@ func (m *Monitor) onProbeTick() {
 		// /running, and let the short post-ready bound decide.
 		hook, ph, allow = m.enterPostReadyLocked(unreadableState(err), false, time.Now())
 	case m.phase == PhaseColdLoad:
-		// The load is over and the seat reads ready: the first completion
-		// after it gets the post-ready bound, not the rest of the ceiling.
-		hook, ph, allow = m.enterPostReadyLocked(warmupState, true, time.Now())
+		// Only claim warmupState ("ready") when /running actually reported the
+		// seat ready (or returned an empty state in a bare test double). A probe
+		// reporting "not resident, nothing loading" means the seat is absent —
+		// never lie that it read ready.
+		if state != "" && state != "ready" {
+			hook, ph, allow = m.enterPostReadyLocked(state, false, time.Now())
+		} else {
+			hook, ph, allow = m.enterPostReadyLocked(warmupState, true, time.Now())
+		}
 	default:
 		m.armProbeLocked()
 	}
@@ -967,6 +976,8 @@ func (m *Monitor) ToolPhase(cap time.Duration) {
 	m.endBusyLocked(time.Now())
 	m.tokens += m.callTok
 	m.callTok = 0
+	m.rateWinStart = time.Time{}
+	m.rateWinTok = 0
 	m.parked, m.down = false, nil // the loop moved on: a seat-down verdict for the call before is moot
 	m.phase, m.pending = PhaseTool, 0
 	m.epoch++
@@ -992,6 +1003,8 @@ func (m *Monitor) Phase(ph Phase, pendingPromptTokens int) {
 	m.endBusyLocked(time.Now())
 	m.tokens += m.callTok
 	m.callTok = 0
+	m.rateWinStart = time.Time{}
+	m.rateWinTok = 0
 	m.parked, m.down = false, nil // the loop moved on: a seat-down verdict for the call before is moot
 	m.phase, m.pending = ph, pendingPromptTokens
 	m.load = load
@@ -1020,12 +1033,28 @@ func (m *Monitor) Progress(tokensSoFar int) {
 	}
 	now := time.Now()
 	if d := tokensSoFar - m.callTok; d > 0 {
-		if dt := now.Sub(m.last).Seconds(); dt > 0 {
-			inst := float64(d) / dt
-			if m.ewma == 0 {
-				m.ewma = inst
-			} else {
-				m.ewma = ewmaAlpha*inst + (1-ewmaAlpha)*m.ewma
+		// Bucket decode throughput across a real window (>=500 ms, or >=8 tokens
+		// over >=100 ms) anchored at the first streamed token of the phase so
+		// TCP/SSE buffer bursts arriving <1 ms apart never produce 3,000+ tok/s
+		// artifacts and prefill silence is never charged to decode speed.
+		if m.rateWinStart.IsZero() {
+			if dt := now.Sub(m.last); dt >= 500*time.Millisecond {
+				m.firstDeltaRate = float64(d) / dt.Seconds()
+			}
+			m.rateWinStart = now
+			m.rateWinTok = 0
+		} else {
+			m.rateWinTok += d
+			dt := now.Sub(m.rateWinStart)
+			if dt >= 500*time.Millisecond || (m.rateWinTok >= 8 && dt >= 100*time.Millisecond) {
+				inst := float64(m.rateWinTok) / dt.Seconds()
+				if m.ewma == 0 {
+					m.ewma = inst
+				} else {
+					m.ewma = ewmaAlpha*inst + (1-ewmaAlpha)*m.ewma
+				}
+				m.rateWinStart = now
+				m.rateWinTok = 0
 			}
 		}
 		m.callTok = tokensSoFar
@@ -1082,7 +1111,16 @@ func (m *Monitor) Cause() error {
 func (m *Monitor) Snapshot() (tokens int, tokS float64, lastProgress time.Time, allowance time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.tokens + m.callTok, m.ewma, m.last, m.allow
+	rate := m.ewma
+	if rate == 0 && m.rateWinTok > 0 && !m.rateWinStart.IsZero() {
+		if dt := m.last.Sub(m.rateWinStart); dt >= 50*time.Millisecond {
+			rate = float64(m.rateWinTok) / dt.Seconds()
+		}
+	}
+	if rate == 0 {
+		rate = m.firstDeltaRate
+	}
+	return m.tokens + m.callTok, rate, m.last, m.allow
 }
 
 // CurrentPhase is the liveness phase the run is in.

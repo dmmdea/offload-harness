@@ -56,6 +56,7 @@ func (r *runner) runRemote(ctx context.Context, base, jobID string, contract cor
 	}
 	// The node ACKED: from here the job can be orphaned by delegator death,
 	// so persist the intent before any polling (Option A, intent.go).
+	r.cool.noteAccepted(base)
 	r.intent.dispatched(jobID, base, contract.Goal)
 	pr.intentRecorded = true
 	// And say so in the ledger now, not when the job ends: a hang, or a ghost that

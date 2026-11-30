@@ -20,6 +20,7 @@ package callscope
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -103,8 +104,13 @@ func Resolve(in Inputs) Scope {
 	if session := strings.TrimSpace(getenv("CLAUDE_CODE_SESSION_ID")); session != "" {
 		dir, src, ok := sessionDir(in, session)
 		if !ok {
+			dirs := sessionsDirs(in)
+			where := strings.Join(dirs, ", ")
+			if where == "" {
+				where = "<none>"
+			}
 			return Scope{Name: Unknown, Source: "claude session", Session: session,
-				Why: fmt.Sprintf("no Claude Code session file under %s names session %s, so its working directory is unknown", sessionsDir(in.Home), short(session))}
+				Why: fmt.Sprintf("no Claude Code session file under %s names session %s, so its working directory is unknown", where, short(session))}
 		}
 		s := classify(dir, in.Roots)
 		s.Source, s.Session = src, session
@@ -131,21 +137,23 @@ func sessionDir(in Inputs, session string) (dir, source string, ok bool) {
 	if sleep == nil {
 		sleep = time.Sleep
 	}
-	root := sessionsDir(in.Home)
-	if root == "" {
+	roots := sessionsDirs(in)
+	if len(roots) == 0 {
 		return "", "", false
 	}
 	const step = 150 * time.Millisecond
 	for waited := time.Duration(0); ; waited += step {
-		if in.PPID > 0 {
-			if f, ok := readSession(readFile, filepath.Join(root, strconv.Itoa(in.PPID)+".json")); ok && f.SessionID == session && strings.TrimSpace(f.Cwd) != "" {
-				return f.Cwd, "claude session file of the parent process", true
+		for _, root := range roots {
+			if in.PPID > 0 {
+				if f, ok := readSession(readFile, filepath.Join(root, strconv.Itoa(in.PPID)+".json")); ok && f.SessionID == session && strings.TrimSpace(f.Cwd) != "" {
+					return f.Cwd, "claude session file of the parent process", true
+				}
 			}
-		}
-		if paths, err := glob(filepath.Join(root, "*.json")); err == nil {
-			for _, p := range paths {
-				if f, ok := readSession(readFile, p); ok && f.SessionID == session && strings.TrimSpace(f.Cwd) != "" {
-					return f.Cwd, "claude session file naming the session", true
+			if paths, err := glob(filepath.Join(root, "*.json")); err == nil {
+				for _, p := range paths {
+					if f, ok := readSession(readFile, p); ok && f.SessionID == session && strings.TrimSpace(f.Cwd) != "" {
+						return f.Cwd, "claude session file naming the session", true
+					}
 				}
 			}
 		}
@@ -168,11 +176,99 @@ func readSession(readFile func(string) ([]byte, error), path string) (sessionFil
 	return f, true
 }
 
+// sessionsDirs returns candidate Claude Code sessions directories in priority order:
+// CLAUDE_CONFIG_DIR/sessions first (for multi-profile / isolated Claude setups),
+// followed by <Home>/.claude/sessions when distinct.
+func sessionsDirs(in Inputs) []string {
+	var dirs []string
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		norm := Normalize(d)
+		for _, existing := range dirs {
+			if Normalize(existing) == norm {
+				return
+			}
+		}
+		dirs = append(dirs, d)
+	}
+	if in.Getenv != nil {
+		if cfgDir := strings.TrimSpace(in.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
+			add(filepath.Join(cfgDir, "sessions"))
+		}
+	}
+	if def := sessionsDir(in.Home); def != "" {
+		add(def)
+	}
+	return dirs
+}
+
 func sessionsDir(home string) string {
 	if strings.TrimSpace(home) == "" {
 		return ""
 	}
 	return filepath.Join(home, ".claude", "sessions")
+}
+
+// ResolveFromRoots resolves a caller scope from MCP client roots (file:// URIs
+// or filesystem paths). Fail-closed: every root that matches a configured scope
+// root must agree on the same scope; zero matches or a mix of business and
+// personal roots returns Unknown.
+func ResolveFromRoots(uris []string, roots map[string][]string) Scope {
+	if len(uris) == 0 {
+		return Scope{Name: Unknown, Source: "mcp roots", Why: "MCP client reported no workspace roots"}
+	}
+	var chosen Scope
+	for _, raw := range uris {
+		dir := rootURIToPath(raw)
+		if dir == "" {
+			continue
+		}
+		sc := classify(dir, roots)
+		if !sc.Known() {
+			continue
+		}
+		if !chosen.Known() {
+			chosen = sc
+			continue
+		}
+		if sc.Name != chosen.Name {
+			return Scope{
+				Name:   Unknown,
+				Source: "mcp roots",
+				Why:    fmt.Sprintf("MCP workspace roots span conflicting scopes (%s and %s)", chosen.Name, sc.Name),
+			}
+		}
+	}
+	if !chosen.Known() {
+		return Scope{Name: Unknown, Source: "mcp roots", Why: "no MCP workspace root matches caller_scope_roots"}
+	}
+	chosen.Source = "mcp roots"
+	return chosen
+}
+
+func rootURIToPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(raw), "file://") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	p := u.Path
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		p = "//" + u.Host + p
+	}
+	// file:///C:/Users/... has a leading slash before the Windows drive letter.
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return p
 }
 
 // classify maps a directory to the scope whose root is its longest prefix. A directory under no root, or
@@ -240,10 +336,27 @@ func short(id string) string {
 // process is the scope this process resolved, once, when its config loaded (config.Load).
 var process atomic.Pointer[Scope]
 
-// SetProcess records the scope this process resolved. The first call wins: a process serves one caller, and a
-// second config load (a CLI verb that loads twice) must not move it.
+// SetProcess records the scope this process resolved. Once a Known scope
+// (business or personal) is latched it can never be overwritten — a process
+// serves one caller. An initial Unknown result (e.g. a Claude session file not
+// yet written during pre-initialize MCP startup) may be upgraded once to a
+// Known scope when later evidence arrives.
 func SetProcess(s Scope) {
-	process.CompareAndSwap(nil, &s)
+	for {
+		cur := process.Load()
+		if cur == nil {
+			if process.CompareAndSwap(nil, &s) {
+				return
+			}
+			continue
+		}
+		if cur.Known() || !s.Known() {
+			return
+		}
+		if process.CompareAndSwap(cur, &s) {
+			return
+		}
+	}
 }
 
 // Process is the scope SetProcess recorded, and false when none was (a config without scope keys never

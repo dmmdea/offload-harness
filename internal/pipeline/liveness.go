@@ -434,12 +434,14 @@ func ceilingReason(m *agent.Monitor, wallSec int) string {
 // Reports are throttled to one per progressReportEvery: the job store's mutex
 // must never see one write per streamed token.
 type progressObserver struct {
-	ctx        context.Context
-	inner      *gpuactivity.Handle
-	ceilingSec int
-	mu         sync.Mutex
-	p          core.LiveProgress
-	lastReport time.Time
+	ctx            context.Context
+	inner          *gpuactivity.Handle
+	ceilingSec     int
+	mu             sync.Mutex
+	p              core.LiveProgress
+	lastReport     time.Time
+	rateWinStartMs int64
+	rateWinTok     int
 }
 
 // progressReportEvery is a var so a test can watch the record move at test speed.
@@ -451,7 +453,12 @@ func newProgressObserver(ctx context.Context, inner *gpuactivity.Handle, ceiling
 
 func (o *progressObserver) OnStep(step, tokensOut int) {
 	o.inner.OnStep(step, tokensOut)
-	o.update(func(p *core.LiveProgress) { p.Step = step; p.TokensOut = tokensOut }, true)
+	o.update(func(p *core.LiveProgress) {
+		p.Step = step
+		p.TokensOut = tokensOut
+		o.rateWinStartMs = 0
+		o.rateWinTok = 0
+	}, true)
 }
 
 func (o *progressObserver) OnPhase(phase string) { o.inner.OnPhase(phase) }
@@ -460,13 +467,25 @@ func (o *progressObserver) OnProgress(tokensOut int) {
 	o.inner.OnProgress(tokensOut)
 	o.update(func(p *core.LiveProgress) {
 		now := time.Now().UnixMilli()
-		if d := tokensOut - p.TokensOut; d > 0 && p.LastProgressMs > 0 {
-			if dt := float64(now-p.LastProgressMs) / 1000; dt > 0 {
-				inst := float64(d) / dt
-				if p.TokS == 0 {
-					p.TokS = inst
-				} else {
-					p.TokS = 0.2*inst + 0.8*p.TokS
+		if d := tokensOut - p.TokensOut; d > 0 {
+			// Bucket decode rate over >=500 ms (or >=8 tokens over >=100 ms),
+			// anchored at the first streamed token so burst SSE chunks arriving
+			// 1 ms apart never publish 3,000+ tok/s artifacts.
+			if o.rateWinStartMs == 0 {
+				o.rateWinStartMs = now
+				o.rateWinTok = 0
+			} else {
+				o.rateWinTok += d
+				dtMs := now - o.rateWinStartMs
+				if dtMs >= 500 || (o.rateWinTok >= 8 && dtMs >= 100) {
+					inst := float64(o.rateWinTok) / (float64(dtMs) / 1000.0)
+					if p.TokS == 0 {
+						p.TokS = inst
+					} else {
+						p.TokS = 0.2*inst + 0.8*p.TokS
+					}
+					o.rateWinStartMs = now
+					o.rateWinTok = 0
 				}
 			}
 		}
@@ -486,6 +505,8 @@ func (o *progressObserver) OnAllowance(phase string, allowance time.Duration) {
 	o.inner.OnAllowance(phase, allowance)
 	o.update(func(p *core.LiveProgress) {
 		p.Phase, p.AllowanceMs, p.LastProgressMs = phase, allowance.Milliseconds(), time.Now().UnixMilli()
+		o.rateWinStartMs = 0
+		o.rateWinTok = 0
 	}, true)
 }
 

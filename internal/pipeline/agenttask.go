@@ -1498,9 +1498,30 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	// Every streamed delta of the re-pack feeds the watch AND the job record, the
 	// way the loop's own steps do (Loop.progressFunc): the delegator polling the
 	// node sees the re-pack producing, not a record frozen at the loop's last step.
+	// Across multiple re-pack attempts (grammar 1/2 + chat fallback), each attempt
+	// streams from n=1, so onRepackAttempt resets live.Phase(PhaseRepack) (folding
+	// the prior attempt's callTok and re-arming the seat probe) and advances the
+	// observer's base token offset.
+	repackBaseTok := res.TokensOut
+	repackLastTok := 0
+	repackAttemptCount := 0
+	onRepackAttempt := func() {
+		repackAttemptCount++
+		if repackAttemptCount == 1 {
+			return
+		}
+		repackBaseTok += repackLastTok
+		repackLastTok = 0
+		live.Phase(agent.PhaseRepack, expectedRepackTokens(res.Output))
+		_, _, _, allow := live.Snapshot()
+		obs.OnAllowance(string(agent.PhaseRepack), allow)
+	}
 	repackProgress := func(n int) {
+		if n > repackLastTok {
+			repackLastTok = n
+		}
 		live.Progress(n)
-		obs.OnProgress(res.TokensOut + n)
+		obs.OnProgress(repackBaseTok + n)
 	}
 	var trace repackTrace
 	// The decode rate the re-pack is sized against: the store's, else this run's
@@ -1538,7 +1559,7 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		}
 	}
 	structured, tokensOut, transport, attempts, serr := p.repackStructuredWith(agent.ContextWithProgress(cctx, repackProgress), seat, outSchema, res.Output, repackAttemptFloor(wall), 0,
-		repackOpts{WallEnd: wallEnd, OwedEnd: owedEnd, OwedCap: owedCap, Grace: livePolicy.Slack, TokS: repackTokS, RateBasis: repackBasis, Trace: &trace})
+		repackOpts{WallEnd: wallEnd, OwedEnd: owedEnd, OwedCap: owedCap, Grace: livePolicy.Slack, TokS: repackTokS, RateBasis: repackBasis, Trace: &trace, OnAttempt: onRepackAttempt})
 	wire.RepackMs = time.Since(repackStart).Milliseconds()
 	wire.RepackAttempts = attempts
 	// Every attempt on the wire, and every attempt's generation in tokens_out: a
@@ -2075,6 +2096,9 @@ func (p *Pipeline) repackStructuredWith(ctx context.Context, seat string, rawSch
 			clampedFrom = budget
 		}
 		attempts++
+		if opts.OnAttempt != nil {
+			opts.OnAttempt()
+		}
 		// WithoutThinking: the re-pack is a mechanical shape transformation over
 		// text the loop has ALREADY finished reasoning about, so it should never
 		// think — and on a thinking seat, thinking is not merely wasted, it
@@ -2262,6 +2286,9 @@ func (p *Pipeline) repackStructuredWith(ctx context.Context, seat string, rawSch
 	}
 	if skipped == nil && attempts < limit && !seatBusyExhausted(lastRaw) {
 		attempts++
+		if opts.OnAttempt != nil {
+			opts.OnAttempt()
+		}
 		chatSent, chatClamped, chatClampNote := cfit.Tokens, 0, ""
 		if cfit.Clamped {
 			chatClamped, chatClampNote = chatBudget, cfit.Note

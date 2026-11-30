@@ -16,6 +16,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/breaker"
 	"github.com/dmmdea/offload-harness/internal/cache"
+	"github.com/dmmdea/offload-harness/internal/callscope"
 	"github.com/dmmdea/offload-harness/internal/comfyinst"
 	"github.com/dmmdea/offload-harness/internal/confhead"
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -198,6 +199,11 @@ type Pipeline struct {
 	seatVerdictFn func(ctx context.Context, model string) seatguard.Verdict
 	// laneFaults keeps the media lane probe's card-table fault lines to one per probe and cause per minute (laneCardTable).
 	laneFaults laneFaultLog
+	// liveCfg holds a scope-upgraded copy of cfg when an initially Unknown
+	// process scope is resolved later (e.g. via late Claude session file or
+	// MCP roots/list after initialize). Atomic so concurrent Cfg() reads stay
+	// race-free without taking a lock.
+	liveCfg atomic.Pointer[config.Config]
 }
 
 // digestMedia resolves a media file's content identity (test seam aware).
@@ -221,7 +227,23 @@ func (p *Pipeline) mediaStillMatches(id mediahash.Ident, path string) bool {
 // side-channel tools (e.g. the explicit NIM remote tool) from the same
 // configuration without re-loading it. It returns a shallow copy — read-only
 // use only (the slice/map fields share backing with the live config).
-func (p *Pipeline) Cfg() config.Config { return p.cfg }
+func (p *Pipeline) Cfg() config.Config {
+	if lc := p.liveCfg.Load(); lc != nil {
+		return *lc
+	}
+	return p.cfg
+}
+
+// UpgradeCallerScope re-applies a newly resolved Known caller scope onto this
+// pipeline's config when it started Unknown (e.g. before MCP initialize). Never
+// overwrites an already-Known scope.
+func (p *Pipeline) UpgradeCallerScope(s callscope.Scope) bool {
+	if !s.Known() || p.Cfg().CallerScope.Known() {
+		return false
+	}
+	upgraded := p.cfg.ForScope(s)
+	return p.liveCfg.CompareAndSwap(nil, &upgraded)
+}
 
 // Cache exposes this pipeline's result-cache handle so a SECOND pipeline built in
 // the same process (the in-loop offload — see recordless.go) can share the one

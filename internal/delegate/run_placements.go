@@ -235,6 +235,21 @@ type liftedCooldown struct {
 	until time.Time
 }
 
+// noteAccepted clears cooldown state for base after a dispatch succeeds (202):
+// the node's health proved truthful and accepted work, so a sibling losing a
+// simultaneous race must not permanently brand the node firm for the rest of the run.
+func (c *cooldowns) noteAccepted(base string) {
+	if base == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.until, base)
+	delete(c.lifted, base)
+	delete(c.firm, base)
+	delete(c.liftNote, base)
+}
+
 // hold records that base is off limits until `until` (never shortening a hold
 // already in force).
 func (c *cooldowns) hold(base string, until time.Time) {

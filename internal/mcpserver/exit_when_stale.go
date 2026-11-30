@@ -54,6 +54,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/dmmdea/offload-harness/internal/callscope"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
 	"github.com/dmmdea/offload-harness/internal/mediaremote"
 )
@@ -161,6 +162,7 @@ func (s *Server) exitWatchMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch method {
 		case "tools/call":
+			s.maybeUpgradeCallerScope(ctx, req)
 			s.xw.mu.Lock()
 			s.xw.inflight++
 			s.xw.mu.Unlock()
@@ -178,6 +180,58 @@ func (s *Server) exitWatchMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			defer release()
 		}
 		return next(ctx, method, req)
+	}
+}
+
+// maybeUpgradeCallerScope retries scope resolution once after MCP initialize
+// when startup latched Unknown (e.g. Claude Code wrote its session file after
+// the MCP server booted, or another MCP client exposes workspace roots via
+// roots/list). Never overwrites an already-Known scope and never blocks for
+// more than 2 s.
+func (s *Server) maybeUpgradeCallerScope(ctx context.Context, req mcp.Request) {
+	if s.p == nil {
+		return
+	}
+	cfg := s.p.Cfg()
+	if cfg.CallerScope.Known() || len(cfg.CallerScopeRoots) == 0 {
+		return
+	}
+	if !s.scopeProbed.CompareAndSwap(false, true) {
+		return
+	}
+	// 1) Non-blocking re-check of Claude session files (covers startup race).
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
+	resolved := callscope.Resolve(callscope.Inputs{
+		Getenv: os.Getenv,
+		PPID:   os.Getppid(),
+		Home:   home,
+		Cwd:    cwd,
+		Roots:  cfg.CallerScopeRoots,
+		Wait:   0,
+	})
+	// 2) MCP roots/list fallback when the client advertises roots support.
+	if !resolved.Known() {
+		if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss != nil {
+			if ip := ss.InitializeParams(); ip != nil && ip.Capabilities != nil && (ip.Capabilities.RootsV2 != nil || ip.Capabilities.Roots.ListChanged) {
+				rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				res, err := ss.ListRoots(rctx, &mcp.ListRootsParams{})
+				cancel()
+				if err == nil && res != nil && len(res.Roots) > 0 {
+					uris := make([]string, 0, len(res.Roots))
+					for _, rt := range res.Roots {
+						if rt != nil && rt.URI != "" {
+							uris = append(uris, rt.URI)
+						}
+					}
+					resolved = callscope.ResolveFromRoots(uris, cfg.CallerScopeRoots)
+				}
+			}
+		}
+	}
+	if resolved.Known() {
+		callscope.SetProcess(resolved)
+		s.p.UpgradeCallerScope(resolved)
 	}
 }
 

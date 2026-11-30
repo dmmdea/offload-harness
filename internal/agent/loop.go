@@ -501,21 +501,26 @@ func finalOffence(m Msg) (offence, quoted string, ok bool) {
 	if n := len(m.ToolCalls); n > 0 {
 		first := m.ToolCalls[0]
 		return fmt.Sprintf("the seat answered with %d tool call(s) (first: %s)", n, first.Name),
-			fmt.Sprintf("a call to %s with the arguments %s", first.Name, clip(first.Args, 160)), true
+			fmt.Sprintf("a call to %s", first.Name), true
 	}
 	if UnparsedToolCallMarker(m.Content) != "" {
 		text := clip(strings.TrimSpace(m.Content), 200)
-		return fmt.Sprintf("the seat wrote a tool call as text (%q)", text), text, true
+		// Never paste raw tool-call XML/markup back into the re-ask prompt:
+		// echoing literal markers primes small seats (e.g. 9B) to emit another
+		// tool call on the re-ask turn. Keep the clipped text in `offence` for
+		// telemetry/notes only.
+		return fmt.Sprintf("the seat wrote a tool call as text (%q)", text), "an unparsed tool call in text", true
 	}
 	return "", "", false
 }
 
 // finalReaskTurn is the user turn that re-asks a forced final step the seat answered with a tool call. It differs
-// from FinalAnswerTurn on purpose: it names what the seat did, says what happened to it, and says how to begin.
+// from FinalAnswerTurn on purpose: it names what the seat did without echoing literal tool-call markup tokens back
+// into the prompt, says what happened to it, and says how to begin.
 func finalReaskTurn(quoted string) string {
-	return "Your last reply was not an answer. It was a tool call: " + quoted + "\n\nThere are no tools in this step, so that call did not run " +
-		"and has been discarded, and writing another will not run either. Do not write <tool_call>, <function=...> or any other tool syntax. " +
-		"Begin your reply with the answer itself, in the requested shape, using only what the tool results above already contain; " +
+	return "Your last reply was not an answer. It attempted " + quoted + ".\n\nThere are no tools available in this step, so that call did not run " +
+		"and has been discarded, and writing another will not run either. Do not emit any tool-call tags, function markup, or XML wrappers. " +
+		"Begin your reply immediately with the final answer itself, in the requested shape, using only what the tool results above already contain; " +
 		"where something could not be found, say so inside the answer."
 }
 

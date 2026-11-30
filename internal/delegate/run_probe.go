@@ -87,33 +87,88 @@ func (r *runner) fetchViewsSince(ctx context.Context, notBefore time.Time) ([]No
 }
 
 func (r *runner) fetchViewsDetailedSince(ctx context.Context, notBefore time.Time) ([]NodeView, []string, []string, map[string]string) {
-	if s := r.memoisedProbe(notBefore); s != nil {
-		v, b, e := s.copyOut()
-		return v, b, e, maps.Clone(s.failed)
+	if v, b, e, f, ok := r.memoisedProbeCopy(notBefore); ok {
+		return v, b, e, f
 	}
 	s := &probeSnapshot{at: time.Now()}
 	s.views, s.bases, s.probeErrs, s.failed = r.probeRemotes(ctx)
 	r.probeMu.Lock()
 	r.probeMemo = s
-	r.probeMu.Unlock()
 	v, b, e := s.copyOut()
-	return v, b, e, maps.Clone(s.failed)
+	f := maps.Clone(s.failed)
+	r.probeMu.Unlock()
+	return v, b, e, f
 }
 
 // copyOut hands every caller its OWN slices. The snapshot is shared by the
 // run's subtask goroutines, and callers index views/bases and build derived
 // lists from them (untried, Place) — a shared backing array is how one
 // subtask's filtering would silently rewrite a sibling's roster.
+// Caller must hold r.probeMu if the snapshot is published in r.probeMemo.
 func (s *probeSnapshot) copyOut() ([]NodeView, []string, []string) {
-	return append([]NodeView(nil), s.views...),
+	views := append([]NodeView(nil), s.views...)
+	for i := range views {
+		if views[i].NewJobWaitSec != nil {
+			v := *views[i].NewJobWaitSec
+			views[i].NewJobWaitSec = &v
+		}
+	}
+	return views,
 		append([]string(nil), s.bases...),
 		append([]string(nil), s.probeErrs...)
 }
 
+// memoisedProbeCopy returns a fresh copy of the run's snapshot while it is
+// inside the memo window, holding probeMu across the copy so noteDispatched
+// can update cached queue depths race-free.
+func (r *runner) memoisedProbeCopy(notBefore time.Time) ([]NodeView, []string, []string, map[string]string, bool) {
+	if fetchViewsMemoTTL <= 0 {
+		return nil, nil, nil, nil, false
+	}
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	if r.probeMemo == nil || time.Since(r.probeMemo.at) >= fetchViewsMemoTTL {
+		return nil, nil, nil, nil, false
+	}
+	if !notBefore.IsZero() && !r.probeMemo.at.After(notBefore) {
+		return nil, nil, nil, nil, false
+	}
+	v, b, e := r.probeMemo.copyOut()
+	return v, b, e, maps.Clone(r.probeMemo.failed), true
+}
+
+// noteDispatched reflects a local dispatch in the run's cached fleet snapshot
+// so sibling subtasks sharing the 2 s probe memo immediately see the occupied
+// queue slot instead of stampeding the same node and triggering 503 refusals.
+func (r *runner) noteDispatched(base string) {
+	if base == "" {
+		return
+	}
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	if r.probeMemo == nil {
+		return
+	}
+	for i, b := range r.probeMemo.bases {
+		if b != base {
+			continue
+		}
+		v := &r.probeMemo.views[i]
+		v.JobsQueued++
+		if v.NewJobWaitSec != nil && v.MaxConcurrentJobs > 0 && v.RecentAgentWallSec > 0 {
+			ahead := (v.JobsRunning + v.JobsQueued) - v.MaxConcurrentJobs + 1
+			wait := 0.0
+			if ahead > 0 {
+				wait = float64(ahead) * v.RecentAgentWallSec / float64(v.MaxConcurrentJobs)
+			}
+			v.NewJobWaitSec = &wait
+		}
+		break
+	}
+}
+
 // memoisedProbe returns the run's snapshot while it is inside the memo window,
-// else nil. A non-positive TTL switches the memo off — what a test compressing
-// the capacity wait's clocks does, because at a 20 ms tick a 2 s memo would
-// swallow every re-read the wait exists to make.
+// else nil. Retained for white-box tests inspecting memo boundary checks.
 func (r *runner) memoisedProbe(notBefore time.Time) *probeSnapshot {
 	if fetchViewsMemoTTL <= 0 {
 		return nil

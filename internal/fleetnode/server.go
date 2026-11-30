@@ -902,7 +902,13 @@ func retryAfterFor(cappedDepth, maxConcurrent int, recentWallSec float64) (heade
 	if recentWallSec <= 0 {
 		return 30, "no recent completions yet — retry in 30 s"
 	}
-	sec := int(math.Ceil(queueWaitEstimateSec(cappedDepth, maxConcurrent, recentWallSec)))
+	// Size from newJobWaitSec (depth - max + 1), NOT queueWaitEstimateSec (depth - max):
+	// when fleet_max_queue_depth == fleet_max_concurrent_jobs (all workers busy, zero queued),
+	// queueWaitEstimateSec returned 0 and clamped Retry-After to 5s, causing every refused
+	// delegator to hammer the node every 5s during multi-minute runs. When cappedDepth < maxConcurrent
+	// (e.g. uncapped media jobs filled the backlog while agent slots are idle), newJobWaitSec is
+	// still 0 and keeps the 5s floor.
+	sec := int(math.Ceil(newJobWaitSec(cappedDepth, maxConcurrent, recentWallSec)))
 	switch {
 	case sec < 5:
 		return 5, "~5 s until a worker frees, from recent completions"
@@ -3142,16 +3148,25 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, env dispatchEnvel
 			card = nil
 		}
 	}
-	card.queued()
-	admitted := s.jobs.Admit(env.JobID, spec, run)
+	queueLimit := s.opts.Cfg.FleetQueueLimit()
+	admitted, queueFull, fullDepth, fullCapped := s.jobs.AdmitBounded(env.JobID, spec, queueLimit, func() { card.queued() }, run)
 	s.cardAdmitMu.Unlock()
+	if queueFull {
+		cleanup()
+		card.discard()
+		retryAfter, suffix := retryAfterFor(fullCapped, s.jobs.MaxConcurrent(), medianSeconds(s.jobs.FinishedAgentWalls(recentAgentWallSamples)))
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusServiceUnavailable,
+			fmt.Sprintf("queue full (%d jobs accepted+running, limit %d): retry later, or raise fleet_max_queue_depth (%s)", fullDepth, queueLimit, suffix))
+		return
+	}
 	if !admitted {
 		cleanup() // duplicate/drain refusal: this request's materialized files never run
 		view, ok := s.jobs.Get(env.JobID)
 		if !ok {
 			// Accept refused but the id is absent: drain began between the
 			// Draining() check and Accept.
-			card.fail("node draining")
+			card.discard()
 			writeError(w, http.StatusServiceUnavailable, "node draining")
 			return
 		}
