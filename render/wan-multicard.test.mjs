@@ -1445,3 +1445,26 @@ test("reuseVerdict: a kept sage instance is replaced (ours) or refused (not ours
   assert.deepEqual(await verdictFor(false, marker(plain), plain), { reuse: true }, "a default call on a default instance");
   assert.deepEqual(await verdictFor(true, marker(plain), plain), { reuse: true }, "a sage call on a kept default instance wastes a cold start at most, and is reused");
 });
+
+// ---- the LTX-2.5 room check (2026-11-29) ------------------------------------------------------------------------------------------------
+// The incident: a 20 s 1080p clip on three 16 GiB cards while another process held 3.3 GiB on the compute card, which the clip leaves 0.6 GiB at its peak.
+// The render ran short there (PyTorch recovered from 35 allocation failures, 96 MiB went to shared GPU memory) and nothing said so.
+test("the LTX room check names the card where memory the plan did not count is in use, and says nothing for this job's own ComfyUI or an unread card", () => {
+  const U3 = "GPU-dddd4444-eeee-ffff-0000-111111111111";
+  const three = M.parseCardTable([U0, U2, U3].map((u, i) => `${i}, ${u}, Test GPU A, 16311, 16000, Disabled, No`).join("\n"));
+  let use = new Map();
+  const plan = M.planMulticard({
+    flags: { "wan-placement": "multicard", model: "ltx25", width: 1920, height: 1088, frames: 481 },
+    env: { GPU_LEASE_DEVICES: [U0, U2, U3].map((u) => u.toLowerCase()).join(",") }, comfyDir: "/c", isWanGraph: false, isLtxGraph: true,
+    cards: () => three, links: () => new Map(), cardUse: () => use, launchFn: (p) => ({ key: "k", pair: p }),
+  });
+  const compute = plan.pair.compute.uuid.toLowerCase();
+  use = new Map([U0, U2, U3].map((u) => [u.toLowerCase(), 300]));
+  assert.equal(plan.roomNote(), "", "this job's own ComfyUI alone on each card");
+  use.set(compute, 3327);
+  const note = plan.roomNote();
+  assert.ok(note.startsWith("LTX-ROOM-NOTE: "), note);
+  assert.ok(note.includes(`idx ${plan.pair.compute.index} (compute) has 2.9 GiB in use beside this job's ComfyUI, and the plan leaves 0.6 GiB`), note);
+  use.delete(compute);
+  assert.equal(plan.roomNote(), "", "a card the query did not answer for is left to the plan");
+});
