@@ -323,9 +323,10 @@ type Monitor struct {
 	tokens       int // run total of the calls already folded in
 	callTok      int // the current call's count so far
 	last         time.Time
-	ewma         float64
-	rateWinStart time.Time // window start for bucketed tok/s (eliminates sub-ms SSE burst spikes)
-	rateWinTok   int       // tokens accumulated since rateWinStart
+	ewma           float64
+	rateWinStart   time.Time // window start for bucketed tok/s (eliminates sub-ms SSE burst spikes)
+	rateWinTok     int       // tokens accumulated since rateWinStart
+	firstDeltaRate float64   // fallback rate from a slow single-delta turn (>=500ms), used only while ewma == 0
 	timer        *time.Timer
 	cause   error
 	stopped bool
@@ -1037,6 +1038,9 @@ func (m *Monitor) Progress(tokensSoFar int) {
 		// TCP/SSE buffer bursts arriving <1 ms apart never produce 3,000+ tok/s
 		// artifacts and prefill silence is never charged to decode speed.
 		if m.rateWinStart.IsZero() {
+			if dt := now.Sub(m.last); dt >= 500*time.Millisecond {
+				m.firstDeltaRate = float64(d) / dt.Seconds()
+			}
 			m.rateWinStart = now
 			m.rateWinTok = 0
 		} else {
@@ -1112,6 +1116,9 @@ func (m *Monitor) Snapshot() (tokens int, tokS float64, lastProgress time.Time, 
 		if dt := m.last.Sub(m.rateWinStart); dt >= 50*time.Millisecond {
 			rate = float64(m.rateWinTok) / dt.Seconds()
 		}
+	}
+	if rate == 0 {
+		rate = m.firstDeltaRate
 	}
 	return m.tokens + m.callTok, rate, m.last, m.allow
 }

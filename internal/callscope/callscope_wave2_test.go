@@ -19,7 +19,7 @@ func TestResolveUsesClaudeConfigDirBeforeHome(t *testing.T) {
 			return ""
 		},
 		PPID: 4242,
-		Home: filepath.FromSlash("C:/Users/tester"),
+		Home: filepath.FromSlash("D:/Profiles/home"),
 		Roots: map[string][]string{
 			Business: {"D:/Work"},
 			Personal: {"D:/Personal"},
@@ -66,10 +66,10 @@ func TestSetProcessUpgradesUnknownToKnownNeverOverwritesKnown(t *testing.T) {
 
 func TestResolveFromRootsFailClosed(t *testing.T) {
 	roots := map[string][]string{
-		Personal: {"*:/My Drive/AI Ecosystem", "D:/Personal"},
+		Personal: {"*:/Projects/HomeLab", "D:/Personal"},
 		Business: {"D:/Business"},
 	}
-	sc := ResolveFromRoots([]string{"file:///G:/My%20Drive/AI%20Ecosystem"}, roots)
+	sc := ResolveFromRoots([]string{"file:///G:/Projects/HomeLab"}, roots)
 	if sc.Name != Personal {
 		t.Fatalf("personal root = %q (why=%s), want %q", sc.Name, sc.Why, Personal)
 	}

@@ -518,7 +518,7 @@ func finalOffence(m Msg) (offence, quoted string, ok bool) {
 // from FinalAnswerTurn on purpose: it names what the seat did without echoing literal tool-call markup tokens back
 // into the prompt, says what happened to it, and says how to begin.
 func finalReaskTurn(quoted string) string {
-	return "Your last reply was not an answer; it attempted " + quoted + ".\n\nThere are no tools available in this step, so that call did not run " +
+	return "Your last reply was not an answer. It attempted " + quoted + ".\n\nThere are no tools available in this step, so that call did not run " +
 		"and has been discarded, and writing another will not run either. Do not emit any tool-call tags, function markup, or XML wrappers. " +
 		"Begin your reply immediately with the final answer itself, in the requested shape, using only what the tool results above already contain; " +
 		"where something could not be found, say so inside the answer."
