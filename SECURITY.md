@@ -15,10 +15,8 @@ We will acknowledge your report and work with you on a fix and coordinated discl
 
 offload-harness is designed to be safe by default:
 
-- **The default path runs entirely on your machine.** All cascade inference happens against a local llama.cpp
-  server; there is no cloud fallback, and when the harness cannot do a task confidently it returns a structured
-  *defer* instead of guessing.
-- **The cascade holds no cloud credentials.** It cannot escalate to a hosted model.
+- **The default path runs entirely on your machine.** All local agent-seat, media, and accelerator inference happens on your own hardware; there is no cloud fallback, and when the harness cannot do a task confidently it returns a structured *defer* instead of guessing.
+- **Local lanes hold no cloud credentials.** They cannot escalate to a hosted model.
 - **No media egress.** Images, audio, and video are accepted only as a local file path or a
   `data:` URI — never a remote URL — so there is no network egress for media.
 - **Fleet nodes are local infrastructure.** Delegation targets must be loopback or the operator's own tailnet; a public
@@ -34,4 +32,4 @@ configure it, do send content off the box, and the README says so where they are
 - **The coding agent's `--allow-fetch`, `--allow-search` and `--allow-github`** flags reach the hosts you allow-list,
   DuckDuckGo, and GitHub with your token. They are off by default.
 
-See the [Security](README.md#security) section of the README for the agent's full posture.
+See the [Security](docs/REFERENCE.md#security) section of the reference for the agent's full posture.

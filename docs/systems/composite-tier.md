@@ -15,9 +15,15 @@ below behaves exactly as it did before this existed.
 
 ## The layers on the reference box
 
-The reference workstation installs as `blackwell-3x16`: three 16 GB Blackwell cards where
-devices 0 and 2 are a measured 5060 Ti pair and device 1 is the RTX 5070 Ti driving the
-desktop. It declares itself a complete instance of three tiers, and three layers:
+The reference workstation installs as `blackwell-3x16` (3×16 GB) or `blackwell-4x16` (4×16 GB,
+three compute RTX 5060 Ti cards plus one desktop RTX 5070 Ti).
+
+On `blackwell-4x16`, one compute card acts as the dedicated utility/single lane (Whisper STT,
+OCR/small vision, Timestral forecast, and single-card ComfyUI renders), a second compute pair
+hosts the vLLM `agent-pool` (163,840 ctx, 32 concurrent), long-context 27B, and `qwen3-vl-32b`
+vision, while the desktop RTX 5070 Ti stays in the dormant `display` layer (≤60% VRAM, idle/away
+only). On `blackwell-3x16`, devices 0 and 2 form the 5060 Ti pair and device 1 is the desktop RTX
+5070 Ti. It declares itself a complete instance of three tiers, and three layers:
 
 | layer | tier | devices | seats | chosen when | state |
 |---|---|---|---|---|---|

@@ -1,44 +1,48 @@
 # CLAUDE.md — agent orientation map for offload-harness
 
-Local-first Go harness that offloads grunt work (summarize/classify/extract/triage + vision/OCR/STT/
-media-gen) to a free **Gemma-4 cascade** on llama.cpp. Ships as a CLI, an **MCP server**
-(`local-offload`), and an optional local **coding agent** (`local-agent`). The **cascade** never
-calls cloud; on low confidence it returns a structured **defer** and the caller does the task.
-(`offload_nim` is the one remote surface — an explicit, caller-invoked side channel that nothing
-escalates or falls back into.) Every command below was executed successfully while writing this file.
+Local-first Go harness that delegates bounded agent contracts, code review, web research,
+multimodal/media generation, and NPU/accelerator work across local GPUs and tailnet fleet nodes.
+Its primary lane is the **agent seat** (vLLM or llama.cpp sized per hardware tier to utilize the
+GPUs and accelerators each tier provides); legacy single-shot Gemma-4 text cascade verbs
+(`summarize`/`classify`/`extract`/`triage`) remain supported for backward compatibility, though the
+text cascade is retired as the primary offload lane. Ships as a CLI, an **MCP server**
+(`local-offload`), and a standalone **coding agent** (`local-agent`). Local lanes never call cloud;
+when a seat cannot satisfy a contract it returns a structured **defer** and the caller handles it.
+(`offload_nim` is the one remote model surface — an explicit, caller-invoked side channel that
+nothing escalates or falls back into.)
 
 ## Components & ports
 
 | Binary / service | Role | Port | Config | Health check |
 |---|---|---|---|---|
-| `llama-swap` (fronts llama.cpp) | Serves the model tiers | `127.0.0.1:11436` | `$OFFLOAD_HOME\llama-swap.yaml` | `local-offload doctor` → `health: OK` |
+| `llama-swap` (fronts llama.cpp / vLLM seats) | Serves local model seats | `127.0.0.1:11436` (or behind `seat-proxy`) | `$OFFLOAD_HOME\llama-swap.yaml` | `local-offload doctor` → `health: OK` |
+| `local-offload seat-proxy` | Lease-enforcing reverse proxy fronting `llama-swap` (blocks direct loopback callers from loading models onto leased cards) | `127.0.0.1:11436` → upstream `:11437` | reads machine-wide GPU lease state | `GET /health` |
 | `local-offload` | Offload CLI + MCP (stdio) | — (talks to :11436) | `~/.local-offload/config.json` | `local-offload doctor` |
+| `local-offload fleet-serve` | Tailnet fleet worker (agent, media, vision, STT, forecast, accel) | `<tailnet>:18811` | `~/.local-offload/config.json` | `GET /fleet/health` |
 | `local-agent` | Coding-agent loop; one-shot, `--queue`, or `--serve` | `127.0.0.1:18800` (serve, OPTIONAL, OFF by default) | shares harness config; flags | `curl 127.0.0.1:18800/v1/models` |
 | OpenWebUI | Chat GUI over the agent (OPTIONAL) | `127.0.0.1:8081` | env in `scripts/openwebui-stack.sh` | `curl 127.0.0.1:8081/health` |
 
 The `--serve` endpoint is **unauthenticated** and drives write/GitHub tools → **loopback-only**;
 `--listen-trusted-network` is required to bind beyond loopback (loud warning).
 
-## Model tiers (served by llama-swap on :11436)
+## Model seats (served by llama-swap on :11436)
 
-| Alias | Config key | Role |
+Each hardware tier in `setup/templates/profiles.json` declares the seats that use its GPUs and
+accelerators (see `docs/tiers/README.md`).
+
+| Seat / Alias | Config key | Role |
 |---|---|---|
-| `gemma4-e2b` | `triage_model` | Fast entry tier — triage / classify. |
-| `offload-e4b` (alias `gemma4-e4b`) | `model` | Workhorse — summarize / extract; default agent planner. |
-| `gemma4-26b-a4b` | `escalation_model` / `reasoning_model` | MoE tier tried before deferring. |
+| Tier agent seat (e.g. `qwen3.8-27b-vllm` / `agent-pool`, `qwen38-27b-gsq-vllm`, `qwen3.5-4b`, `mimo-9b`) | `agent_model` / `layers` | **Primary lane** — agent contracts, review, research, and coding loops (`agent_delegate`, `offload_ask`, `agent_run`, `offload_review_diff`, `offload_research`). |
 | `embeddinggemma` | (memory stack) | Embeddings. |
 | `embeddinggemma2` | (memory stack) | EmbeddingGemma-2; opt-in per tier (`include_embeddinggemma2`), with its multimodal projector on the memory authority's tier and text-only (`embeddinggemma2_projector: false`, no `--mmproj`) on replicas; no aliases, beside `embeddinggemma`. |
-| `qwen3vl-4b`, `whisper-stt`, `whisper-stt-hq` | `vision_model` / `stt_model[_hq]` | Vision + speech. All opt-in and DERIVED: a tier declares a `media_seats` entry, which renders the llama-swap seat and writes the binding together. No seat, no binding, route defers. |
+| `qwen3-vl-32b` / `qwen3-vl-8b` / `qwen3vl-4b`, `whisper-stt`, `whisper-stt-hq` | `vision_model` / `ocr_model` / `stt_model[_hq]` | Vision, OCR, and speech. All opt-in and DERIVED: a tier declares a `media_seats` entry, which renders the llama-swap seat and writes the binding together. No seat, no binding, route defers. |
 | `timestral-209m` (aliases `forecast`, `timestral`) | `forecast_model` | Time-series forecasting (`offload_forecast`; Timestral-209M, torch, fp32). A llama-swap media seat of kind `forecast`, DERIVED like the vision and speech seats: resident on tiers with cards of 16 GB or more, swappable on `ampere-8`/`blackwell-8`/`ampere-6`, unseated elsewhere (those boxes forward to a fleet node). Runtime placed by `local-offload install forecast`. |
+| Legacy cascade (`gemma4-e2b`, `offload-e4b`, `gemma4-26b-a4b`) | `triage_model` / `model` / `escalation_model` | Retired as primary offload lane; kept for backward compatibility with single-shot text verbs (`summarize`/`classify`/`extract`/`triage`). |
 
-On a COMPOSITE box (ADR 0052) these aliases are not the whole story: the box declares device
-LAYERS, and placement picks the layer and seat per task, recording it on every result as
-`placed`. "Tier" in that sentence is the HARDWARE tier, not a row of this table —
-`docs/systems/composite-tier.md` keeps the two apart.
-
-The cascade enters small and escalates only on validation failure or low decision-confidence; all
-tiers exhausted → **defer**. It is model-family, not vendor, specific — CUDA/Vulkan/CPU all serve the
-same aliases via the templates in `setup/templates/`.
+On a COMPOSITE box (ADR 0052 — such as `blackwell-3x16`, `blackwell-4x16`, and `ampere-16`)
+these aliases are not the whole story: the box declares device LAYERS, and placement picks the
+layer and seat per task, recording it on every result as `placed`. "Tier" in that sentence is the
+HARDWARE tier, not a legacy cascade rung — `docs/systems/composite-tier.md` keeps the two apart.
 
 ## Golden commands (all verified on this machine)
 
@@ -99,8 +103,8 @@ prompt/exemplars; can only narrow — UNSET resolves to config `agent_profile`, 
 1. **Grammar-reliable serving flags.** Universal on every task-serving entry, every backend:
    `--jinja --reasoning off`, **no MTP/draft**. Never `--json-schema` / `response_format` — they
    crash the model; the harness passes a raw GBNF `grammar` field. `--reasoning off` is mandatory or
-   output comes back empty. **Profile-driven, NOT universal:** `--cache-type-k/v` is `q8_0` on 11 of
-   17 profiles (`f16` only on blackwell-48/72, amd-rdna3, amd-gcn, cpu and rockchip-rk3588; K and V always symmetric, and
+   output comes back empty. **Profile-driven, NOT universal:** `--cache-type-k/v` is `q8_0` on 13 of
+   20 profiles (`f16` only on blackwell-48/72, maxwell-3, amd-rdna3, amd-gcn, cpu and rockchip-rk3588; K and V always symmetric, and
    `q8_0` V requires flash-attn on), and `--flash-attn` is on for every GPU profile (`amd-gcn` joined 2026-09-20, measured;
    `rockchip-rk3588` serves no llama.cpp entry: llama.cpp Vulkan faults its Mali GPU, measured), and omitted entirely by the cpu template. The `embeddinggemma` and `embeddinggemma2` entries bypass the shared flag
    macro altogether. **Residency is declared with `matrix:`, never legacy `groups:`** (ADR 0020):
@@ -116,12 +120,12 @@ prompt/exemplars; can only narrow — UNSET resolves to config `agent_profile`, 
    writes no key and is not counted by the one-writer check (`BindingKey()` is empty; install.ps1
    `Get-MediaSeatBindings` mirrors the skip). Detail: `docs/systems/setup-installer.md`.
 1b. **The display card is never a `single` or `pair` layer device, and the display layer is
-   dormant until the operator enables it** (ADR 0052). On the three-card reference box device 1
-   is the RTX 5070 Ti driving the desktop: no default seat is pinned to it (tests assert the
-   tier table and the rendered yaml), the only entries that may name it are the display layer's
-   twins, and every placement onto it passes a ≥4 GiB free-minus-footprint floor, a host-RAM
-   guard and an operator-presence guard — all failing CLOSED, with `operator_presence`
-   defaulting to `present`.
+   dormant until the operator enables it** (ADR 0052). On multi-card workstations (`blackwell-3x16`
+   and `blackwell-4x16`), compute cards (`5060 Ti` cards) run the utility/single and pair layers,
+   while the RTX 5070 Ti driving the desktop stays off default compute seats: the only entries that
+   may name it are the display layer's twins (capped at ≤60% VRAM), and every placement onto it
+   passes a ≥4 GiB free-minus-footprint floor, a host-RAM guard and an operator-presence guard —
+   all failing CLOSED, with `operator_presence` defaulting to `present`.
 2. **Defer, never crash.** A `{"deferred":true,...}` result is a *valid* success signal (low
    confidence / over-long / all tiers failed), not an error. Do not "fix" defers by adding a cloud
    fallback — the harness holds no cloud credentials by design.
@@ -169,5 +173,5 @@ prompt/exemplars; can only narrow — UNSET resolves to config `agent_profile`, 
   system (systems / flows / ADRs / glossary). Read the relevant doc first; update it in the same PR.
 - **Installing?** → `setup/SETUP-AGENT.md` (agent runbook, decision tables keyed to script JSON).
 - **Operating / diagnosing?** → `docs/OPERATOR-GUIDE.md` (task walkthroughs).
-- **What a subcommand does?** → `local-offload` with no args prints usage; `README.md` has the full
-  CLI + MCP tool tables.
+- **What a subcommand does?** → `local-offload` with no args prints usage; `docs/REFERENCE.md` has
+  the full CLI + MCP tool tables.

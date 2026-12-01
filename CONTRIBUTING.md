@@ -1,8 +1,8 @@
 # Contributing to offload-harness
 
-Thanks for your interest in improving offload-harness — a local-first harness that offloads
-short-context, low-judgment work to a free local Gemma-family cascade. Contributions of all
-sizes are welcome.
+Thanks for your interest in improving offload-harness — a local-first Go harness that delegates
+bounded agent contracts, multimodal/media work, and accelerator workloads across your own GPUs and
+tailnet fleet. Contributions of all sizes are welcome.
 
 ## Build & check
 
@@ -32,7 +32,7 @@ pinned, floors live in `go.mod` and `setup/floors.json`).
 - **Keep changes scoped.** One focused change per PR. Avoid drive-by refactors, renames, or
   reformatting unrelated code — they make review harder and bury the actual change.
 - **Match the existing style.** Run `gofmt` (or `go fmt ./...`) before committing.
-- **No new tests.** A change carries none; see "Testing rule" below.
+- **Minimal, earned testing.** Default is no new tests; see "Testing rule" below.
 - **Conventional-ish commit messages.** Prefix with the kind of change — `feat:`, `fix:`,
   `docs:`, `refactor:`, `chore:` — followed by a short imperative summary.
 - **No cloud calls in the cascade.** The cascade never calls a cloud model and holds no cloud
@@ -46,21 +46,21 @@ pinned, floors live in `go.mod` and `setup/floors.json`).
 
 ## Testing rule
 
-Canonical text: [`AGENTS.md`](AGENTS.md#testing-rule). It replaces the earlier red-first, mutation-check, seam-test and
-review-round practice (superseded 2026-10-18). In short:
+Canonical text: [`AGENTS.md`](AGENTS.md#testing-rule) (minimal, earned testing — replacing the earlier
+red-first, mutation-check, seam-test and review-round practice, superseded 2026-10-18). In short:
 
-- **A change carries no new tests** (unit, regression, golden, fixture, lint, self-test, mutant or test plan). The one
-  exception is a change that cannot be seen working any other way: it gets the single smallest check that shows it works.
+- **Default: no new tests.** Do not add speculative unit, regression, golden, fixture, lint, mutant, or
+  coverage-padding tests. **Earned tests** are permitted ONLY for a real reproduced incident or a
+  money/data/security contract boundary — through the public interface, at most one per incident.
 - **CI as it stands is the gate.** Do not run mutation checks, red-first proofs, coverage hunts, repeat-until-clean
   cycles, or full-suite, multi-host or remote-gate runs beyond what CI already runs.
-- **The check is one real run of the change** (the real command, the deployed binary, the live seat, the rendered file),
+- **The primary check is one real run of the change** (the real command, the deployed binary, the live seat, the rendered file),
   run once and read back. Say in the pull request what you ran and what you saw.
 - **Review is at most one pass, and only for credentials/security or data loss.** Fix only what a real input reaches;
   drop low-severity findings and findings that need an input no real system produces.
 - **A test your change turns red** is fixed in the code if real behaviour broke; otherwise edit or delete the test.
-  Never replace it with a new one.
-- Existing tests, scripts (`scripts/mutation-check.sh` and its self-test, `scripts/test-temp-tripwire.sh`) and CI config
-  are left as they are until the maintainer prunes them in a separate change.
+  Never replace it with a speculative test.
+- Security guards (leak gate, identity scrub, credential scans, deletion guard) are guards, not tests, and stay.
 
 Two lints in the root package run in CI and still bind any test that is edited; nothing here asks for a new test.
 `tempdir_lint_test.go` fails on a test that reaches for the OS temp dir (`os.MkdirTemp` or `os.CreateTemp` with an empty
