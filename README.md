@@ -85,7 +85,7 @@ The older single-shot text verbs (`summarize`, `classify`, `extract`, `triage`) 
 | Edit images | `offload_edit_image` (crop, grade, LUT, text, composite), `offload_inpaint_image` (masked), `offload_edit_image_generative` (from an instruction), `offload_upscale_image` (ESRGAN) | PIL on the CPU for the first, ComfyUI for the rest (with fleet overflow for generative edits) |
 | Generate video | `offload_generate_video` (a still into a clip), `offload_animate_character` (a driver video's motion onto a character) | LTX-2.5 or Wan 2.2, Hunyuan as an opt-in, and WAN-Animate-2 |
 | Generate voice and music | `offload_generate_audio` | Chatterbox Multilingual, with voice cloning, and ACE-Step |
-| Compose motion graphics | `offload_compose_video` | HyperFrames: HTML and CSS into MP4, GIF, PNG frames, or WebM and MOV with alpha. CPU only, no GPU lock |
+| Compose motion graphics | `offload_compose_video` | HyperFrames: HTML and CSS or a vetted template (`callout-label`, `captions-bar`, `checklist-card`, `lower-third`, `section-title`, `stat-card`, `title-card`) into MP4, GIF, PNG frames, or WebM and MOV with alpha. CPU only, no GPU lock |
 | Cut media, draw charts | `offload_media` (trim, concat, frames, convert, mux, probe), `offload_generate_svg` | ffmpeg, and plain SVG with no model |
 | Forecast a time series | `offload_forecast` | Timestral-209M, forwarded to a fleet node if this box has no model |
 | Run on an accelerator | `offload_object_detect`, `offload_image_embed`, `offload_classify_image`, `offload_semantic_segment`, `offload_depth_estimate`, `offload_pose_estimate`, and more per device | Hailo-8L, Coral Edge TPU, Rockchip RK3588 NPU, or Axera AX650, [beside the GPU](docs/systems/accelerators.md) |
