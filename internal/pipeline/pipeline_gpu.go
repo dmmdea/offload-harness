@@ -405,7 +405,9 @@ func (p *Pipeline) acquireWholeNodeWith(ctx context.Context, reason string, ttl,
 	// resume is a place-keeping token (gpulease/tokens.go): only a host that leases cards ever
 	// leaves one, so on any other host it names nothing and the call is what it always was.
 	lease, err := m.Acquire(gpulease.ClassMedia, gpulease.Options{
-		Reason: reason, Origin: "pipeline", TTL: ttl, Wait: remaining, ResumeToken: resume, HostRAMGiB: d.gate(), HostRAMWaitGiB: d.later(),
+		Reason: reason, Origin: "pipeline", TTL: ttl, Wait: remaining, ResumeToken: resume,
+		Clearing:         p.clearingNames(ctx, d.unload),
+		HostRAMGiB:       d.gate(), HostRAMWaitGiB: d.later(),
 		HostRAMCommitGiB: d.gateCommit(), HostRAMWaitCommitGiB: d.laterCommit(),
 	})
 	if err != nil {

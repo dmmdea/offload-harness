@@ -81,7 +81,114 @@ exec > >(tee -a "$LOG") 2>&1
 # this protection.
 LAUNCH_MARK="${SEAT_LAUNCH_MARK:-$WORK/seat-launching-$PORT}"
 proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+# Launch mutex (Wave 3): serialize concurrent starts on the same port across the 40-150 s pre-exec setup.
+# Opened AFTER the tee redirect above so tee never inherits fd 9; closed in the MP unit and watcher subshell
+# below so only this launcher -> vllm serve holds the lock and the kernel releases it the instant vllm exits.
+LAUNCH_LOCK="${SEAT_LAUNCH_LOCK:-$WORK/seat-launch-$PORT.lock}"
+if [ "${SEAT_USE_FLOCK:-1}" = "1" ] && command -v flock >/dev/null 2>&1; then
+  if exec 9>"$LAUNCH_LOCK" 2>/dev/null; then
+    if ! flock -n 9; then
+      echo "seat_fg: deferring start — another launch or live engine already holds $LAUNCH_LOCK for :$PORT"
+      exit 1
+    fi
+  fi
+fi
 printf '%s %s\n' "$$" "$(proc_start $$)" > "$LAUNCH_MARK" 2>/dev/null || echo "seat_fg: WARN could not write the launch marker $LAUNCH_MARK — a stop that arrives before the engine starts will not end this launch"
+# Launch-time GPU lease check (Wave 3): refuse to boot vLLM onto cards currently held by a live media or
+# exclusive text GPU lease (checked both before starting the MP server and right before exec vllm serve).
+check_gpu_lease() {
+  [ "${SEAT_LEASE_CHECK:-1}" = "1" ] || return 0
+  local ldir="${SEAT_LEASE_DIR:-}"
+  if [ -z "$ldir" ]; then
+    if grep -qi microsoft /proc/version 2>/dev/null && [ -d /mnt/c/ProgramData/local-offload/gpu ]; then
+      ldir="/mnt/c/ProgramData/local-offload/gpu"
+    elif [ -d /var/lib/local-offload/gpu ]; then
+      ldir="/var/lib/local-offload/gpu"
+    fi
+  fi
+  [ -n "$ldir" ] && [ -d "$ldir" ] || return 0
+  local py=""
+  if [ -x "$VENV/bin/python" ]; then py="$VENV/bin/python"; else py="$(command -v python3 2>/dev/null)"; fi
+  [ -n "$py" ] || return 0
+  local nvsmi=""
+  nvsmi="$(command -v nvidia-smi 2>/dev/null)"; [ -z "$nvsmi" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && nvsmi=/usr/lib/wsl/lib/nvidia-smi
+  local seat_uuids=""
+  if [ -n "$nvsmi" ] && [ -n "${SEAT_DEVICES:-}" ]; then
+    local d u all_ok=1
+    for d in ${SEAT_DEVICES//,/ }; do
+      u="$(CUDA_DEVICE_ORDER=PCI_BUS_ID "$nvsmi" --query-gpu=uuid --format=csv,noheader -i "$d" 2>/dev/null | head -1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+      if [ -n "$u" ]; then seat_uuids="${seat_uuids:+$seat_uuids,}$u"; else all_ok=0; fi
+    done
+    [ "$all_ok" -eq 1 ] || seat_uuids=""
+  fi
+  local msg=""
+  msg="$(timeout -s KILL 5 "$py" - "$ldir" "$seat_uuids" "${GPU_LEASE_EPOCH:-}" <<'LEASE_PYEOF'
+import glob, json, os, sys, time
+ldir, seat_csv, inherit = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+seat_set = {x.strip().lower() for x in seat_csv.split(",") if x.strip()}
+now_s = time.time()
+now_ms = int(now_s * 1000)
+paths = []
+whole = os.path.join(ldir, "lease", "meta.json")
+if os.path.isfile(whole):
+    paths.append(whole)
+paths.extend(sorted(glob.glob(os.path.join(ldir, "e", "*", "meta.json"))))
+for p in paths:
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            m = json.load(f)
+    except Exception:
+        continue
+    if m.get("state") == "granting":
+        continue
+    ep = str(m.get("epoch") or "")
+    if inherit and ep == inherit:
+        continue
+    cls = str(m.get("class") or "")
+    excl = bool(m.get("exclusive"))
+    drain = bool(m.get("draining"))
+    if drain and not excl:
+        continue
+    if not (cls == "media" or (cls == "text" and excl)):
+        continue
+    exp_ms = int(m.get("expires_at_ms") or 0)
+    fresh = (exp_ms > 0 and now_ms < exp_ms)
+    if not fresh and ep:
+        hb = os.path.join(ldir, "hb", ep)
+        try:
+            if now_s - os.path.getmtime(hb) < 150:
+                fresh = True
+        except OSError:
+            pass
+    if not fresh:
+        try:
+            if now_s - os.path.getmtime(p) < 150:
+                fresh = True
+        except OSError:
+            pass
+    if not fresh:
+        continue
+    devs = [str(x).strip().lower() for x in (m.get("devices") or []) if str(x).strip()]
+    if devs and seat_set and not (set(devs) & seat_set):
+        continue
+    holder = m.get("holder") or {}
+    print(f"epoch={ep} class={cls} pid={holder.get('pid', 0)} reason={m.get('reason', '')!r} devices={devs or ['whole-node']}")
+    sys.exit(2)
+sys.exit(0)
+LEASE_PYEOF
+)"
+  local rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "seat_fg: blocked by active GPU lease on devices ${SEAT_DEVICES:-0,1}: $msg"
+    if [ "${1:-}" = "stop_mp" ]; then
+      local unit_to_stop="$MP_UNIT"
+      systemctl stop "$unit_to_stop" 2>/dev/null || true
+      systemctl reset-failed "$unit_to_stop" 2>/dev/null || true
+    fi
+    exit 1
+  fi
+}
+check_gpu_lease
 case "$KV_POLICY" in
   ""|recompute|fail) ;;
   *) echo "seat_fg: REFUSING to start — SEAT_KV_LOAD_FAILURE_POLICY=$KV_POLICY (want recompute, fail, or empty)"; exit 1 ;;
@@ -671,7 +778,7 @@ L2ARG=(); [ -n "$L2" ] && L2ARG=(--l2-adapter "$L2")
 # venv (0.113.13). Empty = the installed package, unchanged. Both the server and the engine must load the SAME LMCache, so
 # the value is injected in both places. `-E PYTHONPATH=""` would put the CWD on the path, so the flag is added only when set.
 PP_ENV=(); [ -n "${SEAT_LMCACHE_PYTHONPATH:-}" ] && PP_ENV=(-E PYTHONPATH="$SEAT_LMCACHE_PYTHONPATH")
-if ! systemd-run --unit="$MP_UNIT" --collect --working-directory="$WORK" -p TimeoutStopSec=20 \
+if ! 9>&- systemd-run --unit="$MP_UNIT" --collect --working-directory="$WORK" -p TimeoutStopSec=20 \
     -p StandardOutput=append:"$WORK/lmcache-mp.log" -p StandardError=append:"$WORK/lmcache-mp.log" \
     -E CUDA_DEVICE_ORDER=PCI_BUS_ID -E HOME=/root -E LMCACHE_DISABLE_BANNER=1 -E LMCACHE_LOG_LEVEL=INFO \
     -E PATH="$VENV/bin:/usr/local/bin:/usr/bin:/bin" "${PP_ENV[@]}" \
@@ -856,8 +963,10 @@ fi
 # file cache (Cached less Shmem): shared memory and tmpfs count as Cached and no drop frees them. What a drop leaves behind
 # (pages still mapped) is remembered, so a cache no drop can free is not dropped every step.
 SEAT_PID=$$
+check_gpu_lease stop_mp
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ -w /proc/sys/vm/drop_caches ]; then
-  ( cap_kib=$(( ${SEAT_CACHE_CAP_GIB:-4} * 1048576 )); load_cap_kib=$(( ${SEAT_LOAD_CACHE_CAP_MIB:-1024} * 1024 ))
+  ( exec 9>&-
+    cap_kib=$(( ${SEAT_CACHE_CAP_GIB:-4} * 1048576 )); load_cap_kib=$(( ${SEAT_LOAD_CACHE_CAP_MIB:-1024} * 1024 ))
     ready=0; n=0; left=0; drops=0; peak=0
     file_cache_kib() { awk '/^Cached:/{c=$2} /^Shmem:/{s=$2} END{print c-s}' /proc/meminfo; }
     while kill -0 "$SEAT_PID" 2>/dev/null; do
@@ -886,6 +995,19 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ -w /proc/sys/v
         fi
       fi
     done ) &
+fi
+# Cgroup containment (Wave 3): when running as root under systemd, place vllm serve and all VLLM::* worker
+# descendants inside a per-port transient scope so seat_stop.sh can reap the entire tree atomically.
+if [ "${SEAT_USE_SCOPE:-1}" = "1" ] && [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+  systemctl stop "vllm-seat-$PORT.scope" 2>/dev/null || true
+  systemctl reset-failed "vllm-seat-$PORT.scope" 2>/dev/null || true
+  exec systemd-run --scope --unit="vllm-seat-$PORT" --quiet -- "$VENV/bin/vllm" serve "$MODEL" \
+    --host 127.0.0.1 --port "$PORT" --served-model-name "$NAME" "${SEAT_ALIAS:-agent-pool}" \
+    --max-model-len "$MAXLEN" "${PAR[@]}" --gpu-memory-utilization "${SEAT_UTIL:-0.88}" \
+    --max-num-seqs "${SEAT_SEQS:-32}" \
+    --mamba-cache-mode align --enable-prefix-caching --max-num-batched-tokens "${SEAT_BATCHED:-1567}" "${KVPIN[@]}" \
+    --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\",\"kv_role\":\"kv_both\"$KV_POLICY_JSON,\"kv_connector_extra_config\":{\"lmcache.mp.server_urls\":\"127.0.0.1:$MP_PORT\"}}" \
+    "${EXTRA[@]}"
 fi
 exec "$VENV/bin/vllm" serve "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --served-model-name "$NAME" "${SEAT_ALIAS:-agent-pool}" \

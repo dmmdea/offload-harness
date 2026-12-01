@@ -151,6 +151,60 @@ func upstreamURL(endpoint, model, path string) (string, error) {
 	return b + "/upstream/" + url.PathEscape(model) + path, nil
 }
 
+// ParseUpstreamPath extracts the target model from a llama-swap per-model
+// passthrough path ("/upstream/<model>" or "/upstream/<model>/..."). Kept in
+// upstream.go alongside upstreamURL so the "/upstream/" route spelling stays
+// single-sourced behind the fence lint.
+func ParseUpstreamPath(path string) (string, bool) {
+	const prefix = "/upstream/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rest := path[len(prefix):]
+	if rest == "" {
+		return "", false
+	}
+	seg := rest
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		seg = rest[:i]
+	}
+	if seg == "" {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(seg)
+	if err != nil {
+		return seg, true
+	}
+	return decoded, true
+}
+
+// AllBlockingLeasesMatchEpoch reports whether every active lease blocking loads
+// on model's cards carries the given fencing epoch. Used by the seat reverse
+// proxy to honor X-Offload-Lease-Epoch from a caller running inside a lease
+// without allowing a stale or foreign epoch to bypass another live lease.
+func AllBlockingLeasesMatchEpoch(model string, epoch uint64) bool {
+	if epoch == 0 {
+		return false
+	}
+	dir := gpuLeaseDir()
+	if dir == "" {
+		return true
+	}
+	info := ScopeToModel(InspectLease(dir), model)
+	for _, l := range info.Each() {
+		if !l.Held || (l.Draining && !l.Exclusive) {
+			continue
+		}
+		if l.Class != gpulease.ClassMedia && !(l.Class == gpulease.ClassText && l.Exclusive) {
+			continue
+		}
+		if l.Epoch != epoch {
+			return false
+		}
+	}
+	return true
+}
+
 // WouldBlockUpstream reports, without waiting and without sending anything to a model route,
 // whether a request for model through AwaitUpstream (or AwaitModelRoute) would be held at the
 // fence right now: a lease that fences the card over model is held, this process does not
@@ -172,6 +226,19 @@ func WouldBlockUpstream(ctx context.Context, endpoint, model string) bool {
 		return true // resident or not: a lease that fences this card is taking the model off it
 	}
 	return !upstreamResident(ctx, endpoint, model)
+}
+
+// isClearing reports whether any active blocking lease on model's cards has
+// stamped model in Meta.Clearing. Used by gate.tryJoin so new requests cannot
+// pile onto an in-flight batch of a resident model that a media or exclusive
+// lease is actively draining and unloading.
+func isClearing(model string) bool {
+	dir := gpuLeaseDir()
+	if dir == "" {
+		return false
+	}
+	info := ScopeToModel(InspectLease(dir), model)
+	return clearing(info, model)
 }
 
 // clearing reports whether a lease that fences loads has named model among the ones it unloads
