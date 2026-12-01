@@ -144,22 +144,30 @@ func (l *laneFaultLog) due(key string, now time.Time) bool {
 // the card table, a plan the table cannot make): there the lane is in question and the box could not look at it, which the
 // router must not take for a free lane (core.LaneVerdict.Unjudged). The others say the lane is not in question at all.
 func (p *Pipeline) resolveLane(ctx context.Context, req core.Request) (ln laneOf, why string, unread bool) {
-	if req.Task != core.TaskGenerateImage && req.Task != core.TaskEditImageGenerative {
-		return ln, "only image generation and generative edits are probed", false
+	isMusic := req.Task == core.TaskGenerateAudio && strings.EqualFold(strings.TrimSpace(paramStr(req.Params, "kind")), "music")
+	if req.Task != core.TaskGenerateImage && req.Task != core.TaskEditImageGenerative && !isMusic {
+		return ln, "only image generation, generative edits, and music generation are probed", false
 	}
 	if strings.TrimSpace(req.Input) == "" {
 		return ln, "the request has no prompt", false
 	}
 	kind := "image"
 	ln.token = paramStr(req.Params, "waiter_token")
-	if req.Task == core.TaskEditImageGenerative {
+	switch {
+	case isMusic:
+		kind = "music"
+		if p.cfg.MusicGenScript == "" {
+			return ln, "musicgen_script is unset", false
+		}
+		ln.need = musicNeed(p.cfg, ln.token)
+	case req.Task == core.TaskEditImageGenerative:
 		kind = "edit"
 		need, nwhy := p.editLaneNeed(req, ln.token)
 		if nwhy != "" {
 			return ln, nwhy, false
 		}
 		ln.need = need
-	} else {
+	default:
 		// The binding the call would render with, resolved the way runGenerateImage resolves it.
 		cfg, _, ferr := p.cfg.ResolveImageFamily(paramStr(req.Params, "family"))
 		if ferr == nil {

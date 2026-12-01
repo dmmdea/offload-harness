@@ -571,9 +571,10 @@ func ffprobeRoute(ffmpegPath string) Route {
 		Detail: "ffprobe not found next to ffmpeg_path=" + ffmpegPath + " or on PATH — offload_media probes and the music QA gate need it"}
 }
 
-// comfyDirRoute checks the ComfyUI install every comfy-backed route drives. instance and api
-// are comfy_instance and its endpoint ("" when unset): the row names them, so an operator
-// sees which ComfyUI the harness talks to.
+// comfyDirRoute checks the ComfyUI install every comfy-backed route drives,
+// including its Python venv (COMFY_PY or <comfy_dir>/.venv|venv) and torch
+// package when a venv or ComfyUI entrypoint exists, so a broken junction or
+// deleted venv is surfaced as BOUND-BUT-MISSING rather than silently green.
 func comfyDirRoute(dir, instance, api string) Route {
 	r := Route{Name: "comfyui", Engine: "runtime", Prereq: true}
 	switch fi, err := os.Stat(dir); {
@@ -581,6 +582,12 @@ func comfyDirRoute(dir, instance, api string) Route {
 		r.State, r.Detail = NotConfigured, "comfy_dir is unset — every ComfyUI-backed route above will fail"
 	case err == nil && fi.IsDir():
 		r.State, r.Detail = Configured, "comfy_dir="+dir
+		if pyWarn, pyOK := checkComfyPython(dir); pyWarn != "" {
+			if !pyOK {
+				r.State = BoundButMissing
+			}
+			r.Detail += "; " + pyWarn
+		}
 	default:
 		r.State, r.Detail = BoundButMissing, "comfy_dir="+dir+" is not a directory on this machine"
 	}
@@ -588,6 +595,68 @@ func comfyDirRoute(dir, instance, api string) Route {
 		r.Detail += "; instance " + instance + " on " + api
 	}
 	return r
+}
+
+// checkComfyPython verifies the ComfyUI Python runtime (COMFY_PY, or .venv/venv
+// inside dir, or python_embeded beside a real main.py) and its torch package.
+// A bare temp directory without main.py, .venv/venv, or COMFY_PY returns ("", true)
+// so synthetic unit-test fixtures without a Python tree stay green.
+func checkComfyPython(dir string) (note string, ok bool) {
+	verifyTorch := func(py, src string) (string, bool) {
+		sites := sitePackages(py)
+		if len(sites) == 0 {
+			return "python=" + py + " (" + src + ")", true
+		}
+		if !anyHas(sites, filepath.Join("torch", "__init__.py")) {
+			return fmt.Sprintf("ComfyUI python %s (%s) has no torch package in %s", py, src, strings.Join(sites, ", ")), false
+		}
+		return "python=" + py + " (" + src + ", torch ok)", true
+	}
+	if v := strings.TrimSpace(os.Getenv("COMFY_PY")); v != "" {
+		py, found := binaryPresent(v)
+		if !found {
+			return "COMFY_PY=" + v + " not found", false
+		}
+		return verifyTorch(py, "COMFY_PY")
+	}
+	for _, name := range []string{".venv", "venv"} {
+		venvDir := filepath.Join(dir, name)
+		if _, lerr := os.Lstat(venvDir); lerr != nil {
+			continue
+		}
+		fi, serr := os.Stat(venvDir)
+		if serr != nil || !fi.IsDir() {
+			return fmt.Sprintf("%s is a broken link/junction (%v)", venvDir, serr), false
+		}
+		for _, cand := range []string{
+			filepath.Join(venvDir, "Scripts", "python.exe"),
+			filepath.Join(venvDir, "bin", "python"),
+			filepath.Join(venvDir, "bin", "python3"),
+		} {
+			if fileExists(cand) {
+				return verifyTorch(cand, name)
+			}
+		}
+		return fmt.Sprintf("%s has no python executable (Scripts/python.exe or bin/python)", venvDir), false
+	}
+	if fileExists(filepath.Join(dir, "main.py")) {
+		for _, cand := range []string{
+			filepath.Join(filepath.Dir(dir), "python_embeded", "python.exe"),
+			filepath.Join(dir, "python_embeded", "python.exe"),
+		} {
+			if fileExists(cand) {
+				return verifyTorch(cand, "python_embeded")
+			}
+		}
+		if py, found := binaryPresent("python"); found {
+			return verifyTorch(py, "PATH")
+		}
+		if py, found := binaryPresent("python3"); found {
+			return verifyTorch(py, "PATH")
+		}
+		return "no .venv/venv in " + dir + " and no python on PATH", false
+	}
+	return "", true
 }
 
 // binaryPresent resolves an executable binding the way the runners spawn it: an

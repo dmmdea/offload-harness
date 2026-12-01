@@ -50,6 +50,11 @@ var layerSetTiers = map[string]map[string][]string{
 		// and the three-card seat (0.132.6's triple, 2026-09-21..10-04) is opencode's model,
 		// hand-wired on the reference box and placed by no harness layer.
 	},
+	"blackwell-4x16": {
+		"single":  {"agent", "ocr", "router", "stt"},
+		"pair":    {"agent", "long", "vision"},
+		"display": {"router"},
+	},
 }
 
 // declaredLayers reads tier -> layer -> sorted seat roles straight from the JSON, not

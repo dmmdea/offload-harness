@@ -76,20 +76,81 @@ func BuildCards(devs []Device, comfyOrder string) (cards []Card, warn string) {
 		keys = append(keys, strings.TrimSpace(k))
 	}
 	ordered, err := ResolveCards(cards, keys)
+	if err == nil && len(ordered) == len(cards) {
+		pos := map[int]int{}
+		for i, c := range ordered {
+			pos[c.NvidiaIndex] = i
+		}
+		for i := range cards {
+			cards[i].ComfyOrder = pos[cards[i].NvidiaIndex]
+		}
+		return cards, ""
+	}
+	// If the declared order names MORE cards than are currently present (e.g. an
+	// optional OCuLink/eGPU dock card is detached) and every PRESENT card is
+	// uniquely matched while unmatched entries are well-formed UUID prefixes,
+	// preserve the relative ComfyUI order of the present cards instead of
+	// discarding the whole declaration.
+	if len(keys) > len(cards) {
+		if present, detached, ok := resolvePresentOrder(cards, keys); ok {
+			pos := map[int]int{}
+			for i, c := range present {
+				pos[c.NvidiaIndex] = i
+			}
+			for i := range cards {
+				cards[i].ComfyOrder = pos[cards[i].NvidiaIndex]
+			}
+			return cards, fmt.Sprintf("gpu_comfy_order %q: %d declared card(s) absent (%s); keeping relative order for %d present cards",
+				spec, len(detached), strings.Join(detached, ", "), len(present))
+		}
+	}
 	if err != nil {
 		return cards, fmt.Sprintf("gpu_comfy_order %q ignored: %v", spec, err)
 	}
-	if len(ordered) != len(cards) {
-		return cards, fmt.Sprintf("gpu_comfy_order %q ignored: it names %d of the %d cards (it must name every card once, fastest first)", spec, len(ordered), len(cards))
+	return cards, fmt.Sprintf("gpu_comfy_order %q ignored: it names %d of the %d cards (it must name every card once, fastest first)", spec, len(ordered), len(cards))
+}
+
+// resolvePresentOrder resolves a gpu_comfy_order key list when optional UUID-identified
+// cards (such as an external dock GPU) are detached. It succeeds ONLY if:
+//   - no key is blank, duplicate, or ambiguous,
+//   - every unmatched key is a valid UUID prefix (never a missing numeric index), and
+//   - every present card is matched exactly once.
+func resolvePresentOrder(cards []Card, keys []string) (present []Card, detached []string, ok bool) {
+	seen := map[int]bool{}
+	seenDetached := map[string]bool{}
+	for _, raw := range keys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			return nil, nil, false
+		}
+		c, err := resolveOne(cards, key)
+		if err == nil {
+			if seen[c.NvidiaIndex] {
+				return nil, nil, false
+			}
+			seen[c.NvidiaIndex] = true
+			present = append(present, c)
+			continue
+		}
+		// Only a well-formed, unambiguous UUID prefix may be treated as a detached card.
+		if _, nerr := strconv.Atoi(key); nerr == nil {
+			return nil, nil, false
+		}
+		if strings.Contains(err.Error(), "ambiguous") {
+			return nil, nil, false
+		}
+		lk := strings.ToLower(key)
+		bare := strings.TrimPrefix(lk, "gpu-")
+		if len(bare) < 4 || seenDetached[bare] {
+			return nil, nil, false
+		}
+		seenDetached[bare] = true
+		detached = append(detached, key)
 	}
-	pos := map[int]int{}
-	for i, c := range ordered {
-		pos[c.NvidiaIndex] = i
+	if len(present) != len(cards) || len(detached) == 0 {
+		return nil, nil, false
 	}
-	for i := range cards {
-		cards[i].ComfyOrder = pos[cards[i].NvidiaIndex]
-	}
-	return cards, ""
+	return present, detached, true
 }
 
 // ReadCards runs the nvidia-smi per-device query and builds the card table.

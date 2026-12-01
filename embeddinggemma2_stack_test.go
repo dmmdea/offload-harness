@@ -23,7 +23,7 @@ import (
 // that names this file, and eg2CardBudget below refuses the decision when the footprints on record
 // cannot fit the card.
 
-var eg2Tiers = []string{"ampere-6", "ampere-8", "blackwell-3x16"}
+var eg2Tiers = []string{"ampere-6", "ampere-8", "blackwell-3x16", "blackwell-4x16"}
 
 // eg2ProjectorTiers carry the entry with its projector: the authority, the card it was measured on.
 var eg2ProjectorTiers = []string{"ampere-6"}
@@ -34,7 +34,7 @@ var eg2ProjectorTiers = []string{"ampere-6"}
 // lost. They are a named state with a way out: turning the projector on means measuring the
 // co-residency, recording the figures in the tier's notes and in eg2CardBudget, then moving the tier
 // into eg2ProjectorTiers.
-var eg2TextOnlyTiers = []string{"ampere-8", "blackwell-3x16"}
+var eg2TextOnlyTiers = []string{"ampere-8", "blackwell-3x16", "blackwell-4x16"}
 
 // The entry's footprint on the reference 6 GB node, the only place it was measured: 1,196 MiB loaded,
 // 1,466 after image embeds and 1,536 after a short video WITH the projector; 460 loaded and 482 at
@@ -97,6 +97,12 @@ var eg2CardBudget = []eg2BudgetRow{
 	// under the card; the reason is the measured cold-start record.
 	{"blackwell-3x16", "RTX 5060 Ti 16 GB, card 2, 16,311 MiB (docs/FLEET-NODE.md)", 16311, []eg2Part{
 		{"vl-8b OCR seat measured alone on card 2 (win-triple-blackwell.yaml)", 11751},
+		{"whisper-stt, 2.2 GiB as declared in the tier's layers", 2252},
+		{"embeddinggemma 300M (ampere16_coresidency_test.go)", 458},
+		{"bge-reranker-v2-m3, up to (ampere16_coresidency_test.go)", 378},
+	}},
+	{"blackwell-4x16", "RTX 5060 Ti 16 GB utility card, 16,311 MiB (4-card Blackwell workstation)", 16311, []eg2Part{
+		{"vl-8b OCR seat measured alone on utility card (win-triple-blackwell.yaml)", 11751},
 		{"whisper-stt, 2.2 GiB as declared in the tier's layers", 2252},
 		{"embeddinggemma 300M (ampere16_coresidency_test.go)", 458},
 		{"bge-reranker-v2-m3, up to (ampere16_coresidency_test.go)", 378},

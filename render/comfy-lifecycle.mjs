@@ -1451,7 +1451,10 @@ export async function ensureComfy(opts = {}) {
   // "pass --cuda-device all --disable-pinned-memory" — pinned memory with multiple
   // visible devices risks CUDA host-transfer failures on Windows (#15737). We restore
   // visibility via env, so we also carry the second half of that guidance.
-  if (spawnEnv !== process.env && String(spawnEnv.CUDA_VISIBLE_DEVICES || "").includes(",")
+  // Card-only multicard launches (`launch` present) run --gpu-only with read-only mmap
+  // rather than dynamic VRAM host streaming, so forcing --disable-pinned-memory there
+  // throttles GGUF/DisTorch2 multi-card transfers unnecessarily.
+  if (!launch && spawnEnv !== process.env && String(spawnEnv.CUDA_VISIBLE_DEVICES || "").includes(",")
       && !flags.includes("--disable-pinned-memory")) {
     flags.push("--disable-pinned-memory");
   }

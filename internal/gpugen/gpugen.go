@@ -306,16 +306,37 @@ func Generate(ctx context.Context, spec Spec) (string, error) {
 	return spec.Out, nil
 }
 
+// headlineLine matches a runner's primary failure line before any ComfyUI console tail
+// (which can easily exceed 400 bytes and push the actual cause out of tailDetail).
+var headlineLine = regexp.MustCompile(`(?m)^(?:[A-Z][A-Z0-9 ]* FAILED|IMAGE-PLACEMENT(?:-[A-Z0-9-]+)?|WAN-PLACEMENT|COMFY-(?:PORT-WEDGED|PORT-TAKEN|PROFILE-MISMATCH)|OFFLOAD-[A-Z0-9-]+): .*$`)
+
+// runnerHeadline extracts the last runner failure headline from captured output (capped to 500 bytes).
+func runnerHeadline(out []byte) string {
+	all := headlineLine.FindAllIndex(out, -1)
+	if len(all) == 0 {
+		return ""
+	}
+	last := all[len(all)-1]
+	h := strings.TrimSpace(string(out[last[0]:last[1]]))
+	if len(h) > 500 {
+		h = h[:500] + "..."
+	}
+	return h
+}
+
 // tailDetail formats a tailWriter's captured output for embedding in a gpugen
-// error message: the last 400 bytes of whatever it retained (matching the
-// pre-existing tail() truncation every error message already used — under
-// the cap this is BYTE-IDENTICAL to the old cmd.CombinedOutput()/bytes.Buffer
-// behavior), prefixed with a total-bytes marker on the rare path where the
-// writer itself had to drop earlier data (total written > its capacity).
+// error message: the last 400 bytes of whatever it retained, prefixed with the
+// runner's headline failure line whenever ComfyUI's console tail pushed it out
+// of the last 400 bytes, and with a total-bytes marker when the writer itself
+// had to drop earlier data.
 func tailDetail(tw *tailWriter) string {
-	d := tail(tw.Contents(), 400)
+	out := tw.Contents()
+	d := tail(out, 400)
 	if tw.Truncated() {
-		return fmt.Sprintf("truncated: total %d bytes; tail: %s", tw.Total(), d)
+		d = fmt.Sprintf("truncated: total %d bytes; tail: %s", tw.Total(), d)
+	}
+	if h := runnerHeadline(out); h != "" && !strings.Contains(d, h) {
+		return h + " | " + d
 	}
 	return d
 }

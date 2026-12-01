@@ -179,7 +179,7 @@ func TestPoolMayBeScopedOnlyWhenEveryPairOverlaps(t *testing.T) {
 	}{
 		{2, 3, true}, {3, 3, true}, {2, 2, true},
 		{1, 3, false}, {0, 3, false}, // one card cannot be guaranteed to overlap another's
-		{2, 4, false}, {3, 4, false}, {2, 8, false},
+		{2, 4, false}, {3, 4, true}, {2, 8, false},
 	} {
 		if got := poolMayBeScoped(tc.set, tc.total); got != tc.want {
 			t.Errorf("poolMayBeScoped(%d, %d) = %v, want %v", tc.set, tc.total, got, tc.want)

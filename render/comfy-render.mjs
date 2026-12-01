@@ -91,7 +91,7 @@ export const BOOL_FLAGS = Object.freeze(["no-lock", "keep-comfy", "no-lifecycle"
  * Every --family this runner builds a graph for. "sdxl" (and an absent flag) is the
  * generic CheckpointLoaderSimple graph.
  */
-export const KNOWN_FAMILIES = Object.freeze(["sdxl", "hidream-o1", "hidream-o1-dev", "krea2", "qwen-image", "qwen-image-2.1", "flux3-klein"]);
+export const KNOWN_FAMILIES = Object.freeze(["sdxl", "hidream-o1", "hidream-o1-dev", "krea2", "qwen-image", "qwen-image-fast", "qwen-image-2.1", "flux3-klein"]);
 
 /** Boolean flag values this runner accepts (every --flag carries a value in this parser). */
 export function parseBoolFlag(name, v) {
@@ -222,13 +222,15 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
       width, height, seed,
       ...(placement === "multicard" ? { placement, residentGb } : {}),
     });
-  } else if (flags.family === "qwen-image") {
+  } else if (flags.family === "qwen-image" || flags.family === "qwen-image-fast") {
     // Model-family-correct graph: Qwen-Image 2512 is an SD3-latent DiT whose text
     // encoder and VAE ship as separate files — there is no all-in-one checkpoint, so
     // the generic CheckpointLoaderSimple graph cannot even load it. --ckpt carries
     // the UNET filename (the per-machine imagegen_ckpt binding, e.g.
     // qwen-image-2512-Q5_1.gguf); text encoder + VAE default to the family's
     // standard split files, overridable via --clip / --vae.
+    // qwen-image defaults to `full` (50 steps, cfg 4.0, INV-5 quality-first);
+    // qwen-image-fast is the explicit opt-in Lightning 4-step family (cfg 1.0).
     const positive = pos[1] || flags.prompt || "";
     if (!positive) throw new UsageError("error: a prompt is required (positional or --prompt), unless you pass --graph");
     if (!flags.ckpt && !env.COMFY_CKPT) throw new UsageError("error: --family qwen-image requires --ckpt (the qwen-image UNET filename, .gguf or .safetensors)");
@@ -240,7 +242,7 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
     if ((flags.steps != null) !== (flags.cfg != null)) {
       throw new UsageError("error: --family qwen-image takes --steps and --cfg together or not at all — a half-override of the preset pairing renders noise or mush; pick a --preset (" + Object.keys(QWEN_IMAGE_PRESETS).join("|") + ") for a sanctioned pairing instead");
     }
-    const presetName = flags.preset || "full";
+    const presetName = flags.family === "qwen-image-fast" ? (flags.preset || "lightning4") : (flags.preset || "full");
     // hasOwn, not truthy-lookup: '--preset __proto__' must hit the helpful error,
     // not resolve up the prototype chain into a confusing builder throw.
     if (!Object.hasOwn(QWEN_IMAGE_PRESETS, presetName)) throw new UsageError(`error: unknown --preset '${presetName}' (known: ${Object.keys(QWEN_IMAGE_PRESETS).join(", ")})`);

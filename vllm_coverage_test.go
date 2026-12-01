@@ -34,6 +34,7 @@ var (
 		"blackwell-16":   "Qwen3.8-27B 3-bit GSQ, unit vllm-agent-seat, fp8 (e4m3) KV — measured on the RTX 5060 Ti 2026-09-17 (ADR 0048 amendment): fp8_e5m2 is NaN on this card under vLLM 0.29",
 		"blackwell-2x16": "Qwen3.8-27B INT4 across the pair, unit vllm-agent-seat-27b",
 		"blackwell-3x16": "Qwen3.8-27B INT4, unit vllm-agent-seat-27b",
+		"blackwell-4x16": "Qwen3.8-27B INT4 across the two full-width compute cards, unit vllm-agent-seat-27b",
 	}
 
 	// vllmSeatDebt: tiers that CANNOT yet seat a model under vLLM. Every entry is a

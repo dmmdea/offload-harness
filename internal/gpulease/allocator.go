@@ -83,6 +83,10 @@ type AllocInput struct {
 	ForeignBusy map[string]string
 	// Resident maps a lease id to the seats loaded on that card.
 	Resident map[string]ResidentInfo
+	// PreferLast, when non-nil, deprioritizes matching non-display card lease ids
+	// (e.g. compute-pair cards for a 1-card job when a dedicated utility card is
+	// also free), still ahead of the display card.
+	PreferLast map[string]bool
 	// DisplayCapPct is how much of a display card's total VRAM jobs may fill, the desktop's own
 	// use included (config gpu_display_cap_pct, default 60, A-RAM-15): the card is allocatable only
 	// while the VRAM in use now plus the job's declared footprint is at most this share of it,
@@ -226,6 +230,12 @@ func Allocate(in AllocInput) (Allocation, error) {
 		// resident test, so an empty display card no longer sorts before a compute card with a seat to evict.
 		if a.card.Display != b.card.Display {
 			return !a.card.Display
+		}
+		if len(in.PreferLast) > 0 {
+			ap, bp := in.PreferLast[a.id], in.PreferLast[b.id]
+			if ap != bp {
+				return !ap
+			}
 		}
 		ar, br := len(a.res.Seats) > 0, len(b.res.Seats) > 0
 		if ar != br {

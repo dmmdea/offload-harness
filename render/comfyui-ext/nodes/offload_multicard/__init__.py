@@ -631,6 +631,12 @@ class OffloadCLIPLoaderDisTorch2:
     FUNCTION = "load"
     CATEGORY = "offload"
 
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        # OffloadFreeAfterEncode frees the encoder's weights in place after each prompt,
+        # so ComfyUI must never hand a later prompt in a warm session a cached spent CLIP.
+        return float("nan")
+
     def load(self, clip_name, type, device="cuda:0", expert_mode_allocations="", eject_models=False):
         import torch
         import comfy.model_management as mm
@@ -763,6 +769,21 @@ def _free_card_weights(model):
     return freed
 
 
+def _evict_cached_clip(clip, model):
+    """Best-effort removal of spent CLIP outputs from ComfyUI's execution cache when running
+    without --cache-none (e.g., warm --batch or hand-started server), preventing a subsequent
+    prompt from reusing a CLIP whose parameters were replaced with empty CPU tensors."""
+    try:
+        import server
+        ps = getattr(server, "PromptServer", None)
+        inst = getattr(ps, "instance", None) if ps is not None else None
+        pq = getattr(inst, "prompt_queue", None) if inst is not None else None
+        if pq is not None and hasattr(pq, "set_flag"):
+            pq.set_flag("free_memory", True)
+    except Exception:
+        pass
+
+
 class OffloadFreeAfterEncode:
     """Pass-through CONDITIONING pair. Takes the text encoder (`clip`) off every card; wire the prompt's conditioning through it so it runs before the sampler."""
 
@@ -797,6 +818,7 @@ class OffloadFreeAfterEncode:
         if isinstance(backup, dict):
             backup.clear()
         freed = _free_card_weights(model)
+        _evict_cached_clip(clip, model)
         seconds = _release_cards() if _cards() else 0.0
         after = [_card_line(i) for i in _cards()]
         _say(f"text encoder released: {_gib_line(held)} on the cards, {_gib_line(freed)} freed, {dropped} loaded-model entr{'y' if dropped == 1 else 'ies'} dropped ({seconds:.1f} s)")
@@ -1119,7 +1141,8 @@ class _CardRouter:
     def replace(self, index):
         def run(args, extra):
             import torch
-            here = args["img"][0].device
+            img = args["img"]
+            here = img.device if isinstance(img, torch.Tensor) else img[0].device
             if index == 0:
                 # the placement is read at every pass: the cards are assigned when the first sampler loads the model, after this node ran
                 self.homes = {}
@@ -1175,10 +1198,12 @@ class OffloadComputeOnCards:
     def route(self, model, skip_devices=""):
         inner = getattr(getattr(model, "model", None), "diffusion_model", None)
         blocks = getattr(inner, "transformer_blocks", None)
-        if blocks is None or len(blocks) == 0 or not type(inner).__module__.startswith("comfy.ldm.lightricks"):
+        mod = type(inner).__module__
+        supported = mod.startswith("comfy.ldm.lightricks") or mod.startswith("comfy.ldm.qwen_image")
+        if blocks is None or len(blocks) == 0 or not supported:
             raise ValueError(
-                f"OFFLOAD-COMPUTE-UNSUPPORTED: this node routes the transformer blocks of an LTX DiT (comfy.ldm.lightricks, the ('dit', 'double_block') hook); "
-                f"the model here is {type(inner).__module__}.{type(inner).__name__}, which it was never run with")
+                f"OFFLOAD-COMPUTE-UNSUPPORTED: this node routes the transformer blocks of an LTX or Qwen-Image DiT (the ('dit', 'double_block') hook); "
+                f"the model here is {mod}.{type(inner).__name__}, which it was never run with")
         patched = model.clone()
         skip = [name.strip() for name in str(skip_devices or "").split(",") if name.strip()]
         router = _CardRouter(blocks, skip)
