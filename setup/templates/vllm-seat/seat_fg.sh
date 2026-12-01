@@ -122,7 +122,7 @@ check_gpu_lease() {
     [ "$all_ok" -eq 1 ] || seat_uuids=""
   fi
   local msg=""
-  msg="$(timeout -s KILL 5 "$py" - "$ldir" "$seat_uuids" "${GPU_LEASE_EPOCH:-}" <<'PYEOF'
+  msg="$(timeout -s KILL 5 "$py" - "$ldir" "$seat_uuids" "${GPU_LEASE_EPOCH:-}" <<'LEASE_PYEOF'
 import glob, json, os, sys, time
 ldir, seat_csv, inherit = sys.argv[1], sys.argv[2], sys.argv[3].strip()
 seat_set = {x.strip().lower() for x in seat_csv.split(",") if x.strip()}
@@ -175,7 +175,7 @@ for p in paths:
     print(f"epoch={ep} class={cls} pid={holder.get('pid', 0)} reason={m.get('reason', '')!r} devices={devs or ['whole-node']}")
     sys.exit(2)
 sys.exit(0)
-PYEOF
+LEASE_PYEOF
 )"
   local rc=$?
   if [ "$rc" -eq 2 ]; then
@@ -996,9 +996,9 @@ if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ -w /proc/sys/v
       fi
     done ) &
 fi
-# Cgroup containment (Wave 3): when systemd is PID 1, place vllm serve and all VLLM::* worker descendants
-# inside a per-port transient scope so seat_stop.sh can reap the entire tree atomically.
-if [ "${SEAT_USE_SCOPE:-1}" = "1" ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+# Cgroup containment (Wave 3): when running as root under systemd, place vllm serve and all VLLM::* worker
+# descendants inside a per-port transient scope so seat_stop.sh can reap the entire tree atomically.
+if [ "${SEAT_USE_SCOPE:-1}" = "1" ] && [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
   systemctl stop "vllm-seat-$PORT.scope" 2>/dev/null || true
   systemctl reset-failed "vllm-seat-$PORT.scope" 2>/dev/null || true
   exec systemd-run --scope --unit="vllm-seat-$PORT" --quiet -- "$VENV/bin/vllm" serve "$MODEL" \
