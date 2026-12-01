@@ -1,9 +1,0 @@
-### Fixed - end-to-end GPU lease enforcement across admission, external callers, and vLLM seat launch
-
-- **Atomic clearing stamp and in-flight join fence.** Added `gpulease.Options.Clearing` so media leases stamp `Meta.Clearing` atomically at record creation (closing the post-acquire `Restamp` race window). Updated `modelaffinity.gate.tryJoin` to refuse joining an in-flight batch of a resident model currently named in a blocking lease's `Clearing` list so callers queue behind the lease instead of stalling model drain.
-- **vLLM seat launcher hardening.** Hardened `setup/templates/vllm-seat/seat_fg.sh` and `seat_stop.sh` with a per-port `flock` launch mutex, a launch-time GPU lease check (before starting `lmcache-mp` and again before `exec vllm serve`, respecting `GPU_LEASE_EPOCH` and card-scoped lease UUIDs), and transient `systemd-run --scope` cgroup containment (`vllm-seat-$PORT.scope`) so `seat_stop.sh` reaps the engine and worker tree atomically.
-
-### Added - lease-enforcing reverse proxy fronting llama-swap (`local-offload seat-proxy`)
-
-- **External caller protection.** Added `internal/seatproxy` and the `local-offload seat-proxy` CLI subcommand to front `llama-swap` (`:11436` to upstream). Read-only endpoints (`/running`, `/health`, `/v1/models`, `/metrics`, `/ui`, `/logs`) and models pinned to unleased cards pass through with zero delay, while model-loading routes queue behind blocking GPU leases (honoring `X-Offload-Lease-Epoch`) and return HTTP 503 with `Retry-After` and an OpenAI-formatted JSON error if the wait expires.
-- **Check.** Verified locally across `internal/gpulease`, `internal/modelaffinity`, `internal/seatproxy`, `internal/vllmseat`, `internal/pipeline`, `TestUpstreamURLsAreBuiltOnlyBehindTheFence`, `TestModelDispatchedRoutesAreBuiltOnlyBehindAGate`, and the keyed leak gate.
