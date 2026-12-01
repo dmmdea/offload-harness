@@ -115,6 +115,8 @@ func main() {
 		err = runResearch(args)
 	case "fleet-serve":
 		err = runFleetServe(args)
+	case "seat-proxy":
+		err = runSeatProxy(args)
 	case "forecast-serve":
 		err = runForecastServe(args)
 	case "fleet-measure":

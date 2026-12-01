@@ -74,6 +74,12 @@ if [ -z "${SEAT_STOP_ATTACHED:-}" ] && [ -r "$LAUNCH_MARK" ]; then
   fi
   rm -f "$LAUNCH_MARK"
 fi
+# Atomic cgroup teardown (Wave 3): if seat_fg.sh placed vllm serve inside vllm-seat-$PORT.scope,
+# stopping the scope reaps the API server and every VLLM::* worker descendant together.
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl stop "vllm-seat-$PORT.scope" 2>/dev/null || true
+  systemctl reset-failed "vllm-seat-$PORT.scope" 2>/dev/null || true
+fi
 TREE=""
 for api in $(pgrep -f "$PAT" 2>/dev/null); do TREE="$TREE $(descendants "$api" | tr '\n' ' ')"; done
 pkill -f "$PAT" 2>/dev/null

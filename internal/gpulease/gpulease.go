@@ -610,6 +610,10 @@ type Options struct {
 	// was dropped on a media lease, so the media class fenced those runs from
 	// acquire and the drain waited on work it was itself blocking.
 	Draining bool
+	// Clearing stamps Meta.Clearing atomically when the lease record is created,
+	// closing the post-acquire Restamp race where a resident model could accept
+	// new work between grant and drain. Additive and optional.
+	Clearing []string
 	// Command is recorded as Meta.Command (clipped to commandClip runes).
 	Command string
 	// HostRAMGiB is the host RAM the holder declares it will touch: its working set (stamped as Meta.HostRAMGiB). The
@@ -2017,6 +2021,7 @@ func (m *Manager) draftRecord(class Class, opts Options) *recordDraft {
 		Reason:     opts.Reason,
 		Exclusive:  opts.Exclusive && class == ClassText,
 		Draining:   opts.Draining,
+		Clearing:   cleanClearingNames(opts.Clearing),
 		Command:    clipCommand(opts.Command),
 		HostRAMGiB: max(opts.HostRAMGiB, 0),
 
@@ -2033,6 +2038,32 @@ func (m *Manager) draftRecord(class Class, opts Options) *recordDraft {
 		meta.Format = RecordFormat
 	}
 	return &recordDraft{meta: meta, ttl: ttl}
+}
+
+// cleanClearingNames normalizes a list of model names stamped in Meta.Clearing
+// (trimmed, non-empty, case-insensitively deduplicated while keeping order).
+func cleanClearingNames(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	out := make([]string, 0, len(names))
+	for _, raw := range names {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		k := strings.ToLower(s)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // finishRecord puts the epoch and the instant of the grant on a draft and encodes it. RenewedAtMs is written here and nowhere else:

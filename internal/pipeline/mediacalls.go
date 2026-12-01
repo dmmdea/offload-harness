@@ -26,6 +26,20 @@ import (
 // runner's own drain allows the engines that have a gauge.
 const mediaCallsFloor = 60 * time.Second
 
+// clearingNames resolves the id and alias names of resident models that this
+// lease's unload env will evict, so Options.Clearing can be stamped atomically
+// on the lease record at Acquire time (closing the post-acquire Restamp gap).
+func (p *Pipeline) clearingNames(ctx context.Context, unload string) []string {
+	if unload == unloadEnvNone || strings.TrimSpace(p.cfg.Endpoint) == "" {
+		return nil
+	}
+	victims, known := p.residentUnloadSet(ctx, unload)
+	if !known || len(victims) == 0 {
+		return nil
+	}
+	return seatdrain.Names(ctx, nil, p.cfg.Endpoint, victims)
+}
+
 // awaitCallsOn names the resident models this lease unloads on the lease itself, so a new call to one of them queues at
 // the fence, and waits until no transcription or forecast is running on any of them: until the call's own window ends
 // (gpu_wait_ms from start), and mediaCallsFloor at least. A call that is still running then is not cut: the error is the

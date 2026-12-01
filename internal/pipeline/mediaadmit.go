@@ -1225,7 +1225,12 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 		// The host RAM this call declares on THESE cards: whether its weights fit decides it. A call that defers declares
 		// nothing in the grant; the figure travels as HostRAMWaitGiB and is admitted after the clear.
 		d := deferralFor(ids)
+		unload := d.unload
+		if !d.defers {
+			unload = p.unloadEnv(ctx, ids, cards)
+		}
 		return gpulease.Options{Reason: reason, Origin: "pipeline", TTL: ttl, Devices: ids, ResumeToken: tokenID,
+			Clearing:   p.clearingNames(ctx, unload),
 			HostRAMGiB: d.gate(), HostRAMWaitGiB: d.later(), HostRAMCommitGiB: d.gateCommit(), HostRAMWaitCommitGiB: d.laterCommit()}
 	}
 	// tokenOptsFor is optsFor for an answer that leaves a place in line: the place keeps the DECLARED figure, so it still reads

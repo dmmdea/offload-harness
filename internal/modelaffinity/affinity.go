@@ -240,7 +240,7 @@ func admit(ctx context.Context, base, model string, budget time.Duration, waitCa
 	// waits for the card first (gpuwait.go). The wait is taken BEFORE g.mu and
 	// never under it: it is seconds-to-minutes and holding mu across it would wedge
 	// the base for everyone, including the batch whose drain would end the wait.
-	if tk, ok := g.tryJoin(model); ok {
+	if tk, ok := g.tryJoin(model, waitCard); ok {
 		return tk, nil
 	}
 	// ONE deadline for every lease wait this admission makes. The pre-park wait below
@@ -346,7 +346,28 @@ func admit(ctx context.Context, base, model string, budget time.Duration, waitCa
 // waiter is waiting to avoid. Every other window here is an unavoidable
 // check-then-act race against a lease taken a microsecond later; this one is not,
 // because the gate KNOWS the card is held while pending > 0.
-func (g *gate) tryJoin(model string) (Ticket, bool) {
+func (g *gate) tryJoin(model string, waitCard bool) (Ticket, bool) {
+	g.mu.Lock()
+	joinable := g.inflight > 0 && g.pending == 0 && g.current == model && len(g.queue) == 0
+	if !joinable {
+		g.mu.Unlock()
+		return Ticket{}, false
+	}
+	if !waitCard {
+		g.inflight++
+		g.mu.Unlock()
+		return Ticket{g: g}, true
+	}
+	g.mu.Unlock()
+
+	// Check Meta.Clearing outside g.mu so filesystem/card-table reads never block
+	// releases on this base. If an active media/exclusive lease is actively
+	// clearing this model off its cards, refuse the join so the caller queues at
+	// awaitCard instead of keeping the in-flight batch alive indefinitely.
+	if isClearing(model) {
+		return Ticket{}, false
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.inflight > 0 && g.pending == 0 && g.current == model && len(g.queue) == 0 {
