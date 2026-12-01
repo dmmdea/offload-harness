@@ -23,9 +23,29 @@ type Router interface {
 	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
 }
 
+// MountOption customizes optional hooks on Mount without changing existing callers.
+type MountOption func(*mountCfg)
+
+type mountCfg struct {
+	submitGuard func(http.ResponseWriter, *http.Request) bool
+}
+
+// WithSubmitGuard installs an additional admission check (such as caller-scope
+// enforcement) on POST /fleet/queue/submit after authOK succeeds. If fn returns
+// false it has already written the HTTP error response.
+func WithSubmitGuard(fn func(http.ResponseWriter, *http.Request) bool) MountOption {
+	return func(c *mountCfg) { c.submitGuard = fn }
+}
+
 // Mount registers the queue routes on mux. authOK decides bearer acceptance
 // (the fleet node passes its existing check so the two surfaces cannot drift).
-func Mount(mux Router, q *Queue, authOK func(*http.Request) bool) {
+func Mount(mux Router, q *Queue, authOK func(*http.Request) bool, opts ...MountOption) {
+	var cfg mountCfg
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	guard := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !authOK(r) {
@@ -35,7 +55,17 @@ func Mount(mux Router, q *Queue, authOK func(*http.Request) bool) {
 			h(w, r)
 		}
 	}
-	mux.HandleFunc("POST /fleet/queue/submit", guard(handleSubmit(q)))
+	submitHandler := handleSubmit(q)
+	if cfg.submitGuard != nil {
+		inner := submitHandler
+		submitHandler = func(w http.ResponseWriter, r *http.Request) {
+			if !cfg.submitGuard(w, r) {
+				return
+			}
+			inner(w, r)
+		}
+	}
+	mux.HandleFunc("POST /fleet/queue/submit", guard(submitHandler))
 	mux.HandleFunc("POST /fleet/queue/claim", guard(handleClaim(q)))
 	mux.HandleFunc("POST /fleet/queue/ack", guard(handleAck(q)))
 	mux.HandleFunc("POST /fleet/queue/nack", guard(handleNack(q)))

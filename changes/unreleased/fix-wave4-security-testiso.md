@@ -1,0 +1,6 @@
+### Security - enforce caller scope on all fleet work doors and check bearer auth before feature toggles
+
+- **Caller-scope containment.** Wired `Server.admitsScope` (`fleet_admit_scopes`) across all five previously bypassed fleet work/data endpoints: `POST /fleet/compose-project`, `POST /fleet/media-job`, `POST /fleet/kvslot/save`, `POST /fleet/kvslot/restore`, and `POST /fleet/queue/submit` (via optional `fleetqueue.WithSubmitGuard`). Every remote client already sends `X-Offload-Scope` via `pairworkloads.WireHeadersFor`, so admitted callers are unaffected while disallowed or missing scopes on scoped nodes receive 403 `scope_not_admitted`.
+- **Auth before feature-toggle ordering.** `handleComposeProject` and `handleMediaJob` now verify the bearer token before checking opt-in door flags when `fleet_auth_token` is configured, answering 401 instead of 403 to unauthenticated callers so closed doors do not leak configuration state.
+- **Test isolation.** Added fail-closed `TestMain` state, data-home, and config isolation to `internal/fleetnode` (`stateisolation_test.go`), matching `internal/mcpserver` and `internal/delegate` so fleet node tests never read or write the live host's state directory.
+- **Check.** Verified locally across `internal/fleetnode`, `internal/fleetqueue`, `internal/mcpserver`, `route_table_test.go`, and the keyed leak gate.
