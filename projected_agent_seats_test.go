@@ -32,6 +32,7 @@ var measuredAgentTiers = map[string]string{
 	"blackwell-16":   "ADR 0048 Amendment 1: the GSQ seat on one 5060 Ti, digest-8 8/8",
 	"blackwell-2x16": "the pair seat, digest-8 gate",
 	"blackwell-3x16": "the pair seat, digest-8 gate, and the three-card seat",
+	"blackwell-4x16": "the same TP2 pair seat measured on blackwell-3x16, isolated from the dedicated utility card",
 	"blackwell-8":    "8GB agent-seat bake, 2026-09-24",
 }
 

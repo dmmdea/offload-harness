@@ -57,6 +57,7 @@ func TestShippedTiersDeclareTheVisionLaneTheirPagesSupport(t *testing.T) {
 		"blackwell-2x16": unrestricted,
 		"blackwell-32":   unrestricted,
 		"blackwell-3x16": unrestricted,
+		"blackwell-4x16": unrestricted,
 		"blackwell-48":   unrestricted,
 		"blackwell-72":   unrestricted,
 		"ampere-16":      unrestricted,
