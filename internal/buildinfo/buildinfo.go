@@ -29,7 +29,7 @@ import (
 // `version` const aliases it (keeping the VERSION-file agreement test in
 // main_test.go binding), and fleet/pipeline stampers read it directly so no
 // plumbing carries it through config.
-const Version = "0.242.0"
+const Version = "0.243.0"
 
 var (
 	buildOnce sync.Once

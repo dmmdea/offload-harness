@@ -7,6 +7,31 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.243.0] - 2026-12-01 - Hard GPU lease enforcement, fleet scope hardening, and documentation reset
+
+### Docs - Full documentation reset and ADR status alignment (Wave 4B)
+
+- Replace the legacy README landing page with a concise front door centered on the **agent seat**, multimodal/media generation, and hardware accelerators (including `axera-ax650` and `blackwell-4x16`), moving the full CLI/MCP/config/serving reference into `docs/REFERENCE.md` and adding `SECURITY.md` (superseding PR #747 while preserving all post-Nov-4 updates in `docs/README.md` and `docs/systems/mcp-server.md`).
+- Update `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `docs/REFERENCE.md`, and `docs/systems/composite-tier.md` to reflect that the Gemma-4 text cascade is retired as the primary offload lane in favor of the agent seat, document `blackwell-4x16` and `local-offload seat-proxy`, refresh verified tier profile counts (20 profiles; `q8_0` KV on 13 of 20), and align the testing rule with minimal earned testing.
+- Promote 11 shipped ADRs (`0059`, `0080`, `0082`, `0083`, `0085`, `0087`, `0088`, `0090`, `0098`, `0100`, `0101`) from `Proposed` to `Accepted` in frontmatter and `docs/architecture/decisions/README.md` (leaving un-adopted `0089` Strata `Proposed`).
+
+### Fixed - end-to-end GPU lease enforcement across admission, external callers, and vLLM seat launch
+
+- **Atomic clearing stamp and in-flight join fence.** Added `gpulease.Options.Clearing` so media leases stamp `Meta.Clearing` atomically at record creation (closing the post-acquire `Restamp` race window). Updated `modelaffinity.gate.tryJoin` to refuse joining an in-flight batch of a resident model currently named in a blocking lease's `Clearing` list so callers queue behind the lease instead of stalling model drain.
+- **vLLM seat launcher hardening.** Hardened `setup/templates/vllm-seat/seat_fg.sh` and `seat_stop.sh` with a per-port `flock` launch mutex, a launch-time GPU lease check (before starting `lmcache-mp` and again before `exec vllm serve`, respecting `GPU_LEASE_EPOCH` and card-scoped lease UUIDs), and transient `systemd-run --scope` cgroup containment (`vllm-seat-$PORT.scope`) so `seat_stop.sh` reaps the engine and worker tree atomically.
+
+### Added - lease-enforcing reverse proxy fronting llama-swap (`local-offload seat-proxy`)
+
+- **External caller protection.** Added `internal/seatproxy` and the `local-offload seat-proxy` CLI subcommand to front `llama-swap` (`:11436` to upstream). Read-only endpoints (`/running`, `/health`, `/v1/models`, `/metrics`, `/ui`, `/logs`) and models pinned to unleased cards pass through with zero delay, while model-loading routes queue behind blocking GPU leases (honoring `X-Offload-Lease-Epoch`) and return HTTP 503 with `Retry-After` and an OpenAI-formatted JSON error if the wait expires.
+- **Check.** Verified locally across `internal/gpulease`, `internal/modelaffinity`, `internal/seatproxy`, `internal/vllmseat`, `internal/pipeline`, `TestUpstreamURLsAreBuiltOnlyBehindTheFence`, `TestModelDispatchedRoutesAreBuiltOnlyBehindAGate`, and the keyed leak gate.
+
+### Security - enforce caller scope on all fleet work doors and check bearer auth before feature toggles
+
+- **Caller-scope containment.** Wired `Server.admitsScope` (`fleet_admit_scopes`) across all five previously bypassed fleet work/data endpoints: `POST /fleet/compose-project`, `POST /fleet/media-job`, `POST /fleet/kvslot/save`, `POST /fleet/kvslot/restore`, and `POST /fleet/queue/submit` (via optional `fleetqueue.WithSubmitGuard`). Every remote client already sends `X-Offload-Scope` via `pairworkloads.WireHeadersFor`, so admitted callers are unaffected while disallowed or missing scopes on scoped nodes receive 403 `scope_not_admitted`.
+- **Auth before feature-toggle ordering.** `handleComposeProject` and `handleMediaJob` now verify the bearer token before checking opt-in door flags when `fleet_auth_token` is configured, answering 401 instead of 403 to unauthenticated callers so closed doors do not leak configuration state.
+- **Test isolation.** Added fail-closed `TestMain` state, data-home, and config isolation to `internal/fleetnode` (`stateisolation_test.go`), matching `internal/mcpserver` and `internal/delegate` so fleet node tests never read or write the live host's state directory.
+- **Check.** Verified locally across `internal/fleetnode`, `internal/fleetqueue`, `internal/mcpserver`, `route_table_test.go`, and the keyed leak gate.
+
 ## [0.242.0] - 2026-12-01 - blackwell-4x16 tier, core delegation and scope fixes, multi-GPU media reliability, and served-window discovery
 
 ### Added - The two-card Ampere tier seeds its media bindings, and a video family entry keeps the machine's upscaler
