@@ -1181,7 +1181,9 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 		// trust only (the queue is pointless on a loopback-only fleet, but
 		// failing open beyond loopback without a token would be the RCE-class
 		// surface the agent lane refuses).
-		fleetqueue.Mount(mux, s.queue, s.queueAuthOK)
+		fleetqueue.Mount(mux, s.queue, s.queueAuthOK, fleetqueue.WithSubmitGuard(func(w http.ResponseWriter, r *http.Request) bool {
+			return s.admitsScope(w, r, queueRefusalLabel)
+		}))
 	}
 }
 

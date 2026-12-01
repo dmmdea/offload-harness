@@ -83,12 +83,15 @@ func (e nodeSideError) Unwrap() error { return e.err }
 // handleComposeProject checks the door and the bearer BEFORE reading the body, then decodes the
 // typed payload and joins the shared admission path.
 func (s *Server) handleComposeProject(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Cfg.FleetAuthToken != "" && !bearerOK(r, s.opts.Cfg.FleetAuthToken) {
+		s.refuseBearer(w, r, ComposeProjectTask)
+		return
+	}
 	if !s.opts.Cfg.ComposeProjectsAdmissible() {
 		writeError(w, http.StatusForbidden, composeProjectClosed)
 		return
 	}
-	if !bearerOK(r, s.opts.Cfg.FleetAuthToken) {
-		s.refuseBearer(w, r, ComposeProjectTask)
+	if !s.admitsScope(w, r, ComposeProjectTask) {
 		return
 	}
 	// Only a token holder gets the longer window; everyone else met the blanket timeouts above.

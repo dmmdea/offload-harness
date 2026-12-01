@@ -122,12 +122,15 @@ var mediaJobSlotWait = 30 * time.Second
 // slots (held until the job is admitted or refused), then decodes the typed payload and joins the shared
 // admission path.
 func (s *Server) handleMediaJob(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Cfg.FleetAuthToken != "" && !bearerOK(r, s.opts.Cfg.FleetAuthToken) {
+		s.refuseBearer(w, r, MediaJobTask)
+		return
+	}
 	if !s.opts.Cfg.MediaInputsAdmissible() {
 		writeError(w, http.StatusForbidden, mediaJobClosed)
 		return
 	}
-	if !bearerOK(r, s.opts.Cfg.FleetAuthToken) {
-		s.refuseBearer(w, r, MediaJobTask)
+	if !s.admitsScope(w, r, MediaJobTask) {
 		return
 	}
 	// A body whose declared length is over the cap is refused here, before the slot and without reading it

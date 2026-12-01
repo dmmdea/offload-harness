@@ -84,6 +84,9 @@ func (s *Server) handleKVSlot(w http.ResponseWriter, r *http.Request, action str
 	if !s.authorizeLane(w, r, kvslotRefusalLabel, "kvslot lane requires fleet_auth_token on a non-loopback listener") {
 		return
 	}
+	if !s.admitsScope(w, r, kvslotRefusalLabel) {
+		return
+	}
 	if !s.kvSlotEnabled() {
 		writeError(w, http.StatusNotImplemented, "kvslot lane is not enabled on this node (no slot directory, or no llama-swap endpoint, or a listener this lane will not serve unauthenticated — the caller falls through)")
 		return
