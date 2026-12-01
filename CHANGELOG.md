@@ -7,6 +7,65 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.242.0] - 2026-12-01 - blackwell-4x16 tier, core delegation and scope fixes, multi-GPU media reliability, and served-window discovery
+
+### Added - The two-card Ampere tier seeds its media bindings, and a video family entry keeps the machine's upscaler
+
+- **What it does.** `ampere-2x16` now seeds the image, edit, inpaint, upscale, animate, video and music bindings its reference box runs,
+  every GPU route on the card-only placement (`multicard`, with `gpu_card_scoped_leases` on and ComfyUI started `--gpu-only` with dynamic
+  VRAM off): krea2 as the image default beside five Qwen-Image and FLUX.3 klein families, Qwen-Image-Edit 2511 as the edit default beside
+  the 2.1-turbo edit family, LTX-2.5 as the video default beside a Wan 2.2 family, and one ESRGAN upscaler for stills and for video. The
+  tier page (`docs/tiers/ampere-2x16.md`) lists every key. Separately, a `videogen_families` entry that names no `upscale_model` now keeps
+  the box's `videogen_upscale_model`, `videogen_upscale_width` and `videogen_upscale_height`; an entry that names its own model keeps its
+  own model and size.
+- **Why.** A fresh install of the tier had no image or video key, so its media routes read `NOT CONFIGURED` until an operator copied the
+  bindings in by hand. And on a box seated to LTX-2.5 with a `wan22` entry, a Wan render with `upscale: true` was written at its native
+  size and reported as a success, because the entry replaced the whole binding, the machine's upscaler included (1920x1080 asked,
+  768x432 written).
+- **Check.** On the reference box (two 16 GB Ampere cards), one `generate-video --model wan --upscale` request through the video door, with
+  the renderer replaced by a stub that records its arguments, a `wan22` entry without upscale keys and the three flat keys set: 0.241.1
+  passed no upscale argument, this build passed `--upscale-model 4x-UltraSharp.pth --upscale-width 1920 --upscale-height 1080`. With those
+  arguments reaching the renderer the same request wrote 1920x1080 (17 frames, 1,526 s, 13,230 MiB peak on one card and 3,756 MiB on the
+  other). `install seed --profile ampere-2x16` prints the seeded config. Not seeded: the full Qwen-Image 2.1 bf16 edit family, which
+  placement refuses on this pair (its recipe needs 14.5 GiB on the compute card, and 14.0 GiB is usable after the 1 GiB reserve).
+- **Details.** `docs/systems/media-generation.md` ("The post-decode upscaler is the machine's, not the family's"), `docs/tiers/ampere-2x16.md`.
+
+### Fixed - An LTX-2.5 render whose cards hold memory the placement did not plan for says so
+
+- **What it does.** Under `--model ltx25 --wan-placement multicard`, the runner reads each card's `memory.used` again once ComfyUI is up,
+  inside the lease and after the slot has cleared the cards. On each card where memory in use beside this job's ComfyUI is more than the
+  plan leaves free at the clip's peak, it prints `LTX-ROOM-NOTE` with the card, the role, the amount and what the plan leaves there. The
+  video door repeats the line on its stderr (`gpugen: LTX-ROOM-NOTE: ...`) and adds it to a failure's reason. Nothing else changes: the render
+  goes on.
+- **Why.** The planner sizes cards by their whole memory, from a table read before the lease clears them, so it cannot see memory that a
+  process outside the harness holds. A 20 s 1080p door call ran while a video editor, set to use every card, held 2.7 GiB on the compute
+  card. The clip leaves that card 0.6 GiB at its peak. PyTorch recovered from 35 allocation failures, and 96 MiB went to shared GPU memory
+  for 13 s. The clip came out right, but nothing reported the shortfall: it showed up only because the run was being sampled.
+- **Check.** On three 16 GiB cards with the editor holding 2.4 to 2.7 GiB on each, the planner and the check were run on the live card table.
+  1280x704x121 gave no note. 1920x1088x481 named the compute card (2.3 GiB in use, 0.6 GiB left) and one storage card (2.1 GiB in use, 1.0 GiB left).
+  Then one 10 s 1080p clip (1920x1088x241) was rendered by this build's runner under a media-class lease:
+  - The note named the compute card (2.9 GiB in use, 0.8 GiB left) and that storage card (2.2 GiB in use, 2.0 GiB left).
+  - ComfyUI's shared GPU memory rose on exactly those two cards, to 190 and 156 MiB from 72 to 84 MiB, and stayed at 94 MiB on the third.
+  - The clip came out right in 319.8 s of ComfyUI time (241 frames, AAC audio).
+- **Details.** `docs/systems/media-generation.md` ("Memory the plan did not count").
+
+### Fixed - core delegation reliability, caller scope inheritance, and media error visibility
+
+- **What changed (core delegation and scope).** Fixed thundering-herd 503 storms when a seat reloads under concurrent requests by holding a single warm-up wait per seat instead of stampeding retries. Replaced wall-clock `tok_per_s` division with a bucketed decode-rate estimator (with a first-delta fallback for single-delta responses), eliminated false 240 s re-pack stalls, and tightened the final re-ask turn so smaller agent seats do not echo tool-call tags into final answers. Caller scope resolution now reads `CLAUDE_CONFIG_DIR`, tracks process-level scope via `SetProcess`, routes unscoped remotes consistently, and honors MCP `roots/list`.
+- **What changed (media pipeline and multi-GPU).** Fixed `--batch` multi-card ComfyUI CLIP residency (`warm: !placement`, `IS_CHANGED`, and `_evict_cached_clip` eviction). Preserved runner headline errors ahead of the 400-byte diagnostic tail in `gpugen`. Added `.venv`/`venv` (including broken-junction) and `torch` verification in `mediacap` `comfyDirRoute`. Added busy-lane fleet overflow for ACE-Step music generation (`kind=music`) matching nodes that advertise `audio-gen` and `generate_audio:music == CONFIGURED`.
+
+### Added - blackwell-4x16 tier, resilient 4-GPU ordering, and opt-in Qwen-Image fast preset
+
+- **Four-card Blackwell tier (`blackwell-4x16`).** Added the `blackwell-4x16` hardware tier across `internal/hwdetect`, `setup/detect.ps1`, `setup/templates/profiles.json`, tier coverage gates, and generated `docs/tiers/blackwell-4x16.md`. Made `gpu_comfy_order` resilient when an optional detached GPU UUID is absent, added a PCIe link-width tie-breaker for equal-VRAM equal-power 2-card pairs (running only when a tie exists), added pigeonhole card-scope detection (`poolMayBeScoped`) with `PreferLast` card allocation, and kept the default Qwen-Image 2512 render at full 50-step quality while extending `OffloadComputeOnCards` to `comfy.ldm.qwen_image`, dropping forced `--disable-pinned-memory` on GPU-only multi-card launches, and adding explicit opt-in `qwen-image-fast` (`lightning4`).
+- **Check.** Verified locally and in CI across Go build/vet/test, Windows installer self-tests (`detect.ps1`, `render.tests.ps1`, `install-config-seed.test.ps1`), Node render runner tests (352 passing assertions), OpenCode plugin tests, printed CLI modules, and `govulncheck`.
+
+### Fixed - a seat's context window comes from its engine first, then the serving config, and the hand-written key last
+
+- **What happened.** Two things on 2026-11-25 showed the harness trusting the hand-written `agent_ctx_tokens` key where it could have asked. A node whose serving config said `--ctx-size 49152 --parallel 1` still advertised 131072 (an operator edit left the key behind), so the delegator dealt it contracts its engine would reject, and nothing compared the two. On the reference box a seat's key said 163840 while its engine served 113600 (vLLM sizes itself at load): a run that found the seat cold spent its whole admission budget on the load, its window probe had no time left, and the run budgeted against 163840.
+- **What changed.** `servedwindow.Known` decides what is believed about a seat's window without calling the engine: the window the engine last reported on this box (remembered per seat in `seat-rates.json` against a fingerprint of the serving-config entry, and used as it stands until the seat loads again, after which it can only lower the answer), else the window the serving config states for a llama.cpp seat (`--ctx-size` divided by `--parallel`, whole under `--kv-unified`), else the key. `/fleet/health` advertises it as `agent_ctx_tokens` (with additive `agent_ctx_source` and `agent_ctx_configured`), a composite node's layer rows get the same per seat, both run doors fall back on it when the probe cannot answer and remember every successful probe, `offload_status` reports it for a cold local seat, and `doctor` prints a `window:` row (informational) naming a key that disagrees with what the seat serves. A key of 0 is still never turned into an advertisement, and a node that knows nothing but the key advertises it exactly as before.
+- **Cold runs.** A seat the warm-up confirmed ready now gets one short (3 s) read for its window probe even when the load spent the admission budget. A run whose probe still failed re-reads the window once, loaded-only, after its first answered call, replaces its budget with it and says so in `ctx_window_note`; a run whose probe answered is unchanged. The fleet node reads the window once, loaded-only and off the health path, when its agent seat goes from not ready to ready.
+- **Check.** One run: a serving config entry with `--ctx-size 49152 --parallel 1` and a key of 131072 resolves to 49152 (`serving_config`), then to what the engine reported once one is remembered. Details: [ADR 0106](docs/architecture/decisions/0106-a-seats-window-is-the-one-its-engine-serves.md).
+
 ## [0.241.2] - 2026-11-29 - A render re-checks its leased cards while it runs, so a model that llama-swap starts there mid-render leaves
 
 ### Fixed - A render re-checks its leased cards while it runs, so a model that llama-swap starts there mid-render leaves
