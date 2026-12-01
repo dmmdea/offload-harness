@@ -1,0 +1,5 @@
+### Docs - Full documentation reset and ADR status alignment (Wave 4B)
+
+- Replace the legacy README landing page with a concise front door centered on the **agent seat**, multimodal/media generation, and hardware accelerators (including `axera-ax650` and `blackwell-4x16`), moving the full CLI/MCP/config/serving reference into `docs/REFERENCE.md` and adding `SECURITY.md` (superseding PR #747 while preserving all post-Nov-4 updates in `docs/README.md` and `docs/systems/mcp-server.md`).
+- Update `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `docs/REFERENCE.md`, and `docs/systems/composite-tier.md` to reflect that the Gemma-4 text cascade is retired as the primary offload lane in favor of the agent seat, document `blackwell-4x16` and `local-offload seat-proxy`, refresh verified tier profile counts (20 profiles; `q8_0` KV on 13 of 20), and align the testing rule with minimal earned testing.
+- Promote 11 shipped ADRs (`0059`, `0080`, `0082`, `0083`, `0085`, `0087`, `0088`, `0090`, `0098`, `0100`, `0101`) from `Proposed` to `Accepted` in frontmatter and `docs/architecture/decisions/README.md` (leaving un-adopted `0089` Strata `Proposed`).

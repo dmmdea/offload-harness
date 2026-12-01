@@ -5,17 +5,22 @@ auto-loads `CLAUDE.md`, which carries the same orientation in more detail.)
 
 ## What this repo is
 
-`offload-harness` — a local-first Go harness that delegates short-context, low-judgment work
-(summarize / classify / extract / triage, plus vision / OCR / transcription / media generation) to a
-free **Gemma-4 cascade** served by llama.cpp. It ships as a CLI, an **MCP server** (`local-offload`),
-and an optional local **coding agent** (`local-agent`). It never calls a cloud model; on low
-confidence it returns a structured **defer** so the calling agent does that task itself.
+`offload-harness` — a local-first Go harness that delegates bounded agent contracts, code review,
+web research, multimodal/media generation, and NPU/accelerator workloads across your local GPUs and
+tailnet fleet. Its primary lane is the **agent seat** (vLLM or llama.cpp sized per hardware tier to
+use the cards and accelerators each machine provides); legacy single-shot text cascade verbs
+(`summarize` / `classify` / `extract` / `triage`) remain supported for backward compatibility, though
+the old Gemma-4 cascade is retired as the primary lane. It ships as a CLI, an **MCP server**
+(`local-offload`), and a standalone **coding agent** (`local-agent`). Local lanes never call a cloud
+model; when a seat cannot satisfy a contract it returns a structured **defer** so the calling agent
+handles it.
 
 ## Documentation map
 
 Detailed documentation lives in `docs/`. This file only routes you there.
 
 - [`docs/README.md`](docs/README.md) — the index. Start here.
+- [`docs/REFERENCE.md`](docs/REFERENCE.md) — CLI verbs, MCP tool table, `local-agent` flags, config keys, serving flags, and security posture.
 - `docs/systems/` — how each part of the harness works (offload pipeline, coding agent, MCP server,
   media generation, fleet node, installer, accelerators).
 - `docs/tiers/` — one page per hardware tier (GENERATED from `setup/templates/profiles.json` by
@@ -104,24 +109,24 @@ them; `cd` into the module.
 
 ## Testing rule
 
-The maintainer's rule for every change, by a person or an agent. It replaces the earlier red-first,
-mutation-check, seam-test and review-round practice (superseded 2026-10-18).
+The maintainer's rule for every change, by a person or an agent (minimal, earned testing — replacing
+earlier red-first, mutation-check, seam-test and review-round practice, superseded 2026-10-18):
 
-- **New changes carry no new tests.** Do not write, add or extend a test of any kind (unit, regression,
-  golden, fixture, lint, self-test, dry-run assertion harness, mutant, test plan), directly or through a
-  subagent or workflow. The one exception: a change that cannot be seen working any other way gets the
-  single smallest check that shows it works.
+- **Default: no new tests.** Do not add speculative unit, fixture, lint, mutant, or coverage-padding
+  tests. **Earned tests** are permitted ONLY for a real reproduced incident (bugs that actually hit
+  production) or a money/data/security contract boundary — written through the public interface, at
+  most one focused check per incident.
 - **CI as it stands is the gate.** Do not run mutation checks, red-first proofs, coverage hunts,
-  repeat-until-clean cycles, refute or skeptic panels, fresh-context reviews of a fix, or full-suite,
-  multi-host or remote-gate runs beyond what CI already runs.
-- **The check is one real run of the change** (the real command, the deployed binary, the live seat, the
-  rendered file), run once and read back. Say in the pull request what you ran and what you saw.
+  repeat-until-clean cycles, refute or skeptic panels, or full-suite/remote-gate runs beyond what CI
+  already runs.
+- **The primary check is one real run of the change** (the real command, the deployed binary, the
+  live seat, the rendered file), run once and read back. Say in the pull request what you ran and
+  what you saw.
 - **Review is at most one pass, and only for credentials/security or data loss.** Fix only what a real
   input reaches; drop low-severity findings and findings that need an input no real system produces.
 - **A test a change turns red** is fixed in the code if real behaviour broke; otherwise the test is edited or
-  deleted. It is never replaced with a new one.
+  deleted. It is never replaced with a speculative test.
 - Model evals, benchmarks, smokes and soaks run only when the maintainer orders that measurement, and then
   at the bare minimum.
-- Existing tests, scripts and CI config stay as they are until the maintainer prunes them in a separate
-  change. The security guards (the leak gate, the identity scrub, credential scans) are guards, not tests,
-  and stay.
+- Security guards (the leak gate, the identity scrub, credential scans, deletion guard) are guards, not
+  tests, and stay.
