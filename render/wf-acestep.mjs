@@ -10,7 +10,7 @@
 // CARD-ONLY PLACEMENT (placement "multicard", render/multicard-recipes.json row acestep/xl-turbo-bf16): the DiT, the two text encoders and the VAE do not fit one
 // 16 GB card together, so the DiT loads whole on the compute card (UNETLoaderMultiGPU), both text encoders whole on the storage card (DualCLIPLoaderMultiGPU,
 // type "ace") and the VAE on the storage card (VAELoaderMultiGPU): every weight in VRAM, none in host RAM. Only nodes 1 to 3 differ; the sampling graph is the same.
-import { findRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 export function buildAceStep({
   prompt, lyrics = "", seconds = 30, steps = 8, cfg = 1.0, shift = 3.0,
@@ -27,8 +27,8 @@ export function buildAceStep({
   if (!PLACEMENTS.includes(placement)) throw new Error(`buildAceStep: placement must be ${PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   if (steps === undefined) steps = 8;
   // clip_name1 is the 0.6b encoder and clip_name2 the 4b one, the order the single graph has; the recipe is picked by the 4b file (its defaultClip)
-  const loaders = placement === "multicard"
-    ? multicardLoaders(findRecipe({ route: "music", family: "acestep", unet, clip: clip2 }), { unet, clip: clip1, clip2, vae })
+  const loaders = placement === "multicard" || placement === "auto"
+    ? multicardLoaders((placement === "auto" ? dynamicRecipe : findRecipe)({ route: "music", family: "acestep", unet, clip: clip2 }), { unet, clip: clip1, clip2, vae })
     : null;
   return {
     "1": loaders ? loaders["1"] : { class_type: "UNETLoader", inputs: { unet_name: unet, weight_dtype: "default" } },

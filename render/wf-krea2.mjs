@@ -65,7 +65,7 @@
 // is the house placement on a box whose cards are smaller than the model; the pool flags above stay for a launch
 // that is not card-only, and a call may not ask for both.
 
-import { findRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 /** The turbo-distilled recipe the checkpoint was shipped with (template widgets). */
 export const KREA2_RECIPE = { steps: 8, cfg: 1.0 };
@@ -84,7 +84,7 @@ export function buildKrea2({
   filenamePrefix = "render",
   // placement: "single" (default: the plain or pooled graph above) | "multicard" (the card-only recipe). residentGb overrides
   // the recipe's share of the DiT on the compute card; the single placement ignores it.
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (!prompt) throw new Error("buildKrea2: prompt is required");
   if (!unet) throw new Error("buildKrea2: unet is required");
@@ -100,7 +100,8 @@ export function buildKrea2({
   if (!PLACEMENTS.includes(placement)) {
     throw new Error(`buildKrea2: placement must be ${PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   }
-  if (placement === "multicard" && poolVvramGb > 0) {
+  const isPlaced = placement === "multicard" || placement === "auto";
+  if (isPlaced && poolVvramGb > 0) {
     throw new Error("buildKrea2: the card-only placement splits the DiT by its own allocation; poolVvramGb is the other placement, so name one of them");
   }
   // Shared qwen_image_vae (8x) + DiT patch size 2 → pixel dims must be /16,
@@ -108,8 +109,8 @@ export function buildKrea2({
   width = Math.max(64, Math.floor(width / 16) * 16);
   height = Math.max(64, Math.floor(height / 16) * 16);
 
-  const recipe = placement === "multicard" ? findRecipe({ route: "image", family: "krea2", unet, clip }) : null;
-  const g = recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb }) : {
+  const recipe = isPlaced ? (placement === "auto" ? dynamicRecipe : findRecipe)({ route: "image", family: "krea2", unet, clip }) : null;
+  const g = recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb, ditAllocation, vaeDevice }) : {
     "1": poolVvramGb > 0
       ? {
           class_type: "UNETLoaderDisTorch2MultiGPU",

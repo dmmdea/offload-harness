@@ -42,7 +42,7 @@ const planWith = (flags = {}, over = {}) => M.planMulticard({
 // ---- the builder ------------------------------------------------------------------------------------------
 
 test("single is the default placement and builds exactly the graph that was built before placements existed", () => {
-  assert.deepEqual(WAN_PLACEMENTS, ["single", "multicard"]);
+  assert.deepEqual(WAN_PLACEMENTS, ["single", "multicard", "auto"]);
   assert.equal(WAN_PLACEMENT_DEFAULT, "single");
   for (const extra of [{}, { decode: "plain" }, { decode: "tiled" }, { loader: "gguf-distorch" }, { fast: true }, { upscaleModel: "u.pth", upscaleWidth: 1920, upscaleHeight: 1080 }]) {
     const base = buildWan22I2V({ ...ARGS, ...extra });

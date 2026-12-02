@@ -56,8 +56,9 @@ export function rowDevices(row) {
   return { order: CARD_ORDER_STORAGE_FIRST, compute: MULTICARD_COMPUTE, storage: MULTICARD_STORAGE, encoder: MULTICARD_STORAGE, encoderDonor: MULTICARD_COMPUTE };
 }
 
-/** The placements of the image, edit and music builders: single is today's graph (the default), multicard is the card-only one. */
-export const PLACEMENTS = Object.freeze(["single", "multicard"]);
+/** The placements of the image, edit and music builders: single is 1-card, multicard is strict card-only, auto is dynamic 1..N card VRAM-driven placement. */
+export const PLACEMENT_AUTO = "auto";
+export const PLACEMENTS = Object.freeze(["single", "multicard", PLACEMENT_AUTO]);
 export const PLACEMENT_DEFAULT = "single";
 
 function deepFreeze(o) {
@@ -135,6 +136,45 @@ export function findRecipe({ route, family, unet, clip } = {}) {
 }
 
 /**
+ * dynamicRecipe: resolves a card-only recipe for `--placement auto`. Reuses the calibrated row from
+ * multicard-recipes.json when one matches, and otherwise synthesizes a dynamic DisTorch2 recipe for
+ * any safetensors or GGUF model (e.g. qwen-image 2512 bf16 on 3-4 cards, or new families) without
+ * refusing on a static allowlist.
+ */
+export function dynamicRecipe({ route, family, unet, clip } = {}) {
+  try {
+    return findRecipe({ route, family, unet, clip });
+  } catch (e) {
+    if (!(e instanceof RecipeRefusal)) throw e;
+    const unetName = String(unet || "").trim();
+    if (!unetName) throw e;
+    const clipName = String(clip || "").trim();
+    if (clipName && BANNED_TEXT_ENCODER.test(clipName)) throw e;
+    const fam = String(family || "").trim() || (route === "edit" ? "qwen-image-edit-2511" : "sdxl");
+    const isGguf = /\.gguf$/i.test(unetName);
+    const is21 = fam === "qwen-image-2.1";
+    const isBf16 = /bf16|fp16/i.test(unetName);
+    const estDitGiB = isBf16 ? (fam === "qwen-image" ? 38.1 : fam === "krea2" ? 24.5 : 16.0) : 14.5;
+    const clipType = fam === "krea2" ? "krea2" : fam === "acestep" ? "ace" : "qwen_image";
+    return {
+      id: `${fam}/dynamic`,
+      route: route || "image",
+      family: fam,
+      quant: isGguf ? "gguf" : isBf16 ? "bf16" : "dynamic",
+      ...(is21 ? { cardOrder: CARD_ORDER_COMPUTE_FIRST } : {}),
+      unet: { loader: isGguf ? "gguf-distorch2" : "distorch2", residentGb: 6 },
+      clip: { loader: clipName && /bf16/i.test(clipName) ? "distorch2-host" : "plain", residentGb: 6, ...(fam === "acestep" ? { dual: true } : {}) },
+      clipType,
+      basis: "dynamic",
+      estDitGiB,
+      peakGiB: { compute: 10.5, storage: Math.max(8.0, estDitGiB - 6 + 2.0) },
+      activationsGiB: 2.5,
+      packs: isGguf ? ["multigpu", "gguf"] : ["multigpu"],
+    };
+  }
+}
+
+/**
  * canvasRefusal: why a row refuses a canvas of width x height pixels, or "" when it takes it. Only a row with a `maxPixels` cap refuses, and only a pair of positive
  * numbers is judged (a size not given is judged where the runner knows the default: comfy-render.mjs buildRenderGraph). The cap of the qwen-image/gguf-q5_1 row is
  * chosen, not measured; its `maxPixelsNote` says so, and the sentence repeats it. The 2511 edit rows have none (the edit runner holds a pinned canvas to their
@@ -194,19 +234,22 @@ export function recipeResident(row, override) {
  * recipe. unet/clip/vae are the file names the call binds; residentGb overrides the recipe's share of the DiT on the compute card. A row whose clip is `dual`
  * (the ACE-Step music row: two text encoders, one DualCLIPLoader of the row's clipType) takes the second encoder as `clip2` (clip_name2; `clip` is clip_name1).
  */
-export function multicardLoaders(row, { unet, clip, clip2, vae, residentGb } = {}) {
-  const share = recipeResident(row, residentGb);
+export function multicardLoaders(row, { unet, clip, clip2, vae, residentGb, ditAllocation, teAllocation, vaeDevice } = {}) {
+  const share = ditAllocation ? null : recipeResident(row, residentGb);
   const d = rowDevices(row);
+  const ditAlloc = ditAllocation || (share !== null ? allocationString(share, d.compute, d.storage) : "");
+  const teAlloc = teAllocation || (row.clip.residentGb !== undefined ? allocationString(row.clip.residentGb, d.encoderDonor, d.encoder) : "");
+  const vaeDev = vaeDevice || d.storage;
   let unetNode;
   switch (row.unet.loader) {
     case "plain":
       unetNode = { class_type: "UNETLoaderMultiGPU", inputs: { unet_name: unet, weight_dtype: "default", device: d.compute } };
       break;
     case "distorch2":
-      unetNode = { class_type: "UNETLoaderDisTorch2MultiGPU", inputs: { unet_name: unet, weight_dtype: "default", compute_device: d.compute, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: allocationString(share, d.compute, d.storage), eject_models: false } };
+      unetNode = { class_type: "UNETLoaderDisTorch2MultiGPU", inputs: { unet_name: unet, weight_dtype: "default", compute_device: d.compute, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: ditAlloc, eject_models: false } };
       break;
     case "gguf-distorch2":
-      unetNode = { class_type: "UnetLoaderGGUFDisTorch2MultiGPU", inputs: { unet_name: unet, compute_device: d.compute, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: allocationString(share, d.compute, d.storage), eject_models: false } };
+      unetNode = { class_type: "UnetLoaderGGUFDisTorch2MultiGPU", inputs: { unet_name: unet, compute_device: d.compute, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: ditAlloc, eject_models: false } };
       break;
     default:
       throw new Error(`multicardLoaders: recipe ${row.id} names the DiT loader ${JSON.stringify(row.unet.loader)}, which is none of plain|distorch2|gguf-distorch2`);
@@ -221,13 +264,13 @@ export function multicardLoaders(row, { unet, clip, clip2, vae, residentGb } = {
       break;
     case "distorch2":
       if (row.clip.dual) throw new Error(`multicardLoaders: recipe ${row.id} asks for a dual text encoder through a split loader, which only the plain loader builds`);
-      clipNode = { class_type: "CLIPLoaderDisTorch2MultiGPU", inputs: { clip_name: clip, type: row.clipType || "qwen_image", device: d.encoder, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: allocationString(row.clip.residentGb, d.encoderDonor, d.encoder), eject_models: false } };
+      clipNode = { class_type: "CLIPLoaderDisTorch2MultiGPU", inputs: { clip_name: clip, type: row.clipType || "qwen_image", device: d.encoder, virtual_vram_gb: 0, donor_device: "cpu", expert_mode_allocations: teAlloc, eject_models: false } };
       break;
     case "distorch2-host":
       if (row.clip.dual) throw new Error(`multicardLoaders: recipe ${row.id} asks for a dual text encoder through a split loader, which only the plain loader builds`);
       // the harness's own loader: the encoder is built off the cards and placed by the allocation (it computes on `device`, cuda:0; the `residentGb` of it is
       // parked on the other card, cuda:1, and streamed across at encode time), so it never has to fit one card while it is built
-      clipNode = { class_type: "OffloadCLIPLoaderDisTorch2", inputs: { clip_name: clip, type: row.clipType || "qwen_image", device: d.encoder, expert_mode_allocations: allocationString(row.clip.residentGb, d.encoderDonor, d.encoder), eject_models: false } };
+      clipNode = { class_type: "OffloadCLIPLoaderDisTorch2", inputs: { clip_name: clip, type: row.clipType || "qwen_image", device: d.encoder, expert_mode_allocations: teAlloc, eject_models: false } };
       break;
     default:
       throw new Error(`multicardLoaders: recipe ${row.id} names the text-encoder loader ${JSON.stringify(row.clip.loader)}, which is none of plain|distorch2|distorch2-host`);
@@ -235,6 +278,6 @@ export function multicardLoaders(row, { unet, clip, clip2, vae, residentGb } = {
   return {
     "1": unetNode,
     "2": clipNode,
-    "3": { class_type: "VAELoaderMultiGPU", inputs: { vae_name: vae, device: d.storage } },
+    "3": { class_type: "VAELoaderMultiGPU", inputs: { vae_name: vae, device: vaeDev } },
   };
 }

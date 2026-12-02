@@ -559,12 +559,12 @@ export function chooseCompute(cards, links = new Map()) {
  * The order is a function of the set and the compute card alone (not of the link widths, which only choose the compute card and size the shares), so one set
  * has one launch order, one instance key and one port.
  */
-export function resolveLtxCards({ tokens, source, cards, compute: computeToken = "", displayGb = 0, links = new Map() }) {
+export function resolveLtxCards({ tokens, source, cards, compute: computeToken = "", displayGb = 0, links = new Map(), maxCards = LTX_MAX_CARDS }) {
   const found = namedCards({ tokens, source, cards });
   if (found.length === 2 && !(displayGb > 0)) return resolveWanCards({ tokens, source, cards, compute: computeToken, links });
   const listed = found.map((c) => `idx ${c.index}`).join(", ");
-  if (found.length < 2 || found.length > LTX_MAX_CARDS) {
-    throw placementError(`the LTX-2.5 multicard placement runs on two to ${LTX_MAX_CARDS} cards, and ${source} names ${found.length} (${listed}): lease two to ${LTX_MAX_CARDS} cards`);
+  if (found.length < 2 || (Number.isFinite(maxCards) && found.length > maxCards)) {
+    throw placementError(`the LTX-2.5 multicard placement runs on two to ${maxCards} cards, and ${source} names ${found.length} (${listed}): lease two to ${maxCards} cards`);
   }
   const unsure = found.filter((c) => c.displayUnknown);
   if (unsure.length) {
@@ -596,6 +596,44 @@ export function resolveLtxCards({ tokens, source, cards, compute: computeToken =
   const stores = work.filter((c) => c !== compute).sort((a, b) => (a.uuid.toLowerCase() < b.uuid.toLowerCase() ? -1 : 1));
   const display = screens[0] || null;
   return { compute, storage: stores[0], rest: [...stores.slice(1), ...(display ? [display] : [])], display, displayGb: display ? displayGb : 0, source, why, note };
+}
+
+/**
+ * resolveDynamicCards: N-card resolver for `--placement auto` / `--wan-placement auto`.
+ * Accepts any 2..N cards (no 2-card or 4-card ceiling), picks the best non-display card to compute,
+ * places all other non-display cards as storage (sorted widest PCIe link / UUID), and optionally
+ * appends one idle display card LAST strictly when `displayGb > 0` (capped <= 60% by the planner).
+ */
+export function resolveDynamicCards({ tokens, source, cards, cardsFlag = "cards", compute: computeToken = "", displayGb = 0, links = new Map() }) {
+  const found = namedCards({ tokens, source, cards, cardsFlag });
+  if (found.length < 2) return null;
+  const unsure = found.filter((c) => c.displayUnknown);
+  if (unsure.length) {
+    throw placementError(`cannot tell whether idx ${unsure[0].index} (${unsure[0].name}) drives a display; lease cards whose display state the driver reports`);
+  }
+  const screens = found.filter((c) => c.display);
+  if (screens.length > 1) {
+    throw placementError(`idx ${screens.map((c) => c.index).join(" and ")} both drive a display, and dynamic placement takes at most one display card as bounded storage`);
+  }
+  if (screens.length === 1 && !(displayGb > 0)) {
+    throw placementError(`card idx ${screens[0].index} (${screens[0].name}) drives a display: pass --display-gb / --wan-display-gb <GiB> (within 60% idle cap) or leave it out`);
+  }
+  const work = found.filter((c) => !c.display);
+  if (work.length < 1) {
+    throw placementError(`dynamic placement needs at least one non-display compute card`);
+  }
+  const token = String(computeToken || "").trim();
+  let chosen = null, note = "";
+  if (token) {
+    const named = matchCards(token, cards);
+    if (named.length === 1 && work.includes(named[0])) chosen = { compute: named[0], why: "named by WAN_COMPUTE_UUID" };
+    else note = `WAN_COMPUTE_UUID ignored (${JSON.stringify(token)})`;
+  }
+  const { compute, why } = chosen || (work.length === 1 ? { compute: work[0], why: "sole non-display compute card" } : chooseCompute(work, links));
+  const stores = work.filter((c) => c !== compute).sort((a, b) => linkWidth(b, links) - linkWidth(a, links) || (a.uuid.toLowerCase() < b.uuid.toLowerCase() ? -1 : 1));
+  const display = screens[0] || null;
+  const allStores = [...stores, ...(display ? [display] : [])];
+  return { compute, storage: allStores[0], rest: allStores.slice(1), display, displayGb: display ? displayGb : 0, source, why, note };
 }
 
 /** pairCards: every card of a placement in the order its launch lists them: the two of a pair, then the further storage cards of a larger LTX-2.5 set (resolveLtxCards). */
@@ -914,10 +952,17 @@ function checkResident(residentGb, pair, flags, attention = "default") {
  * 7.26 on the storage card) is gone from the cards before the DiT lands, so it is not a stage of either card.
  */
 export const LTX_DIT_GIB = 20.1;
+export const LTX_DIT_BF16_GIB = 39.1;
 export const LTX_TE_GIB = 14.3;
 export const LTX_STORAGE_VAES_GIB = 1.8;
 export const LTX_UPSCALER_GIB = 1.0;
 export const LTX_STORAGE_OVERHEAD_GIB = WAN_STORAGE_OVERHEAD_GIB;
+
+/** ltxDitGib: actual DiT size in GiB for dynamic auto placement (39.1 GiB for bf16, else 20.1 GiB int8). */
+export function ltxDitGib(flags) {
+  const name = typeof flags?.transformer === "string" ? flags.transformer.trim() : "";
+  return /bf16|fp16/i.test(name) ? LTX_DIT_BF16_GIB : LTX_DIT_GIB;
+}
 
 /** LTX-2.5 under multicard: a .safetensors DiT the DisTorch2 loader reads, and one that fits the pair at all (a bf16 DiT is about 39 GiB, the two cards hold 31.8). */
 function refuseUnmeasuredLtx(flags) {
@@ -1194,7 +1239,7 @@ export const LTX_DISPLAY_CAP_FRACTION = 0.6;
  * gets no share, and a pair is placed here too.
  * Returns { ditAllocation, teAllocation, vaeDevice, shares } with shares = [{ card, device, ditGib, vaes, display }] for the summary line.
  */
-export function ltxPlacement(pair, residentGb, flags, links = new Map(), { stored = false } = {}) {
+export function ltxPlacement(pair, residentGb, flags, links = new Map(), { stored = false, ditGib = LTX_DIT_GIB } = {}) {
   const reserveRaw = Number(flags["reserve-vram"]);
   const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
   const work = stored ? ltxStoredWorkGib(ltxGeometry(flags).tokens) + (pair.display ? LTX_DONOR_BLOCK_GIB : 0) : 0;
@@ -1203,8 +1248,8 @@ export function ltxPlacement(pair, residentGb, flags, links = new Map(), { store
   const gib = (c) => c.totalMiB / 1024;
   const most = ltxMostResidentGib(gib(pair.compute), flags);
   if (residentGb > most) throw placementError(ltxShareTooLarge(residentGb, pair, flags, most));
-  let left = Math.max(0, LTX_DIT_GIB - residentGb);
-  const shares = [{ card: pair.compute, device: device(pair.compute), ditGib: Math.min(residentGb, LTX_DIT_GIB), vaes: false, display: false }];
+  let left = Math.max(0, ditGib - residentGb);
+  const shares = [{ card: pair.compute, device: device(pair.compute), ditGib: Math.min(residentGb, ditGib), vaes: false, display: false }];
   if (pair.display) {
     const total = gib(pair.display), used = Math.max(0, (pair.display.totalMiB - pair.display.freeMiB) / 1024);
     const room = LTX_DISPLAY_CAP_FRACTION * total - used - LTX_STORAGE_OVERHEAD_GIB;
@@ -1232,7 +1277,7 @@ export function ltxPlacement(pair, residentGb, flags, links = new Map(), { store
     const way = least <= most
       ? `a --wan-resident-gb of at least ${least.toFixed(1)} (and at most ${most.toFixed(1)}) keeps enough of the DiT on the compute card`
       : "no resident share fits this set: lease another card";
-    throw placementError(`the ${LTX_DIT_GIB} GiB DiT does not fit the storage cards with --wan-resident-gb ${residentGb}: they hold ${holds} GiB of it (each card less ${reserve} GiB of --reserve-vram and ${LTX_STORAGE_OVERHEAD_GIB} GiB of context, the last less ${LTX_STORAGE_VAES_GIB} GiB for the two VAEs${stored ? `, each less ${work.toFixed(1)} GiB to run its own blocks` : ""})${pair.display ? ` and the display card ${pair.displayGb}` : ""}, which leaves ${end.ditGib.toFixed(1)} GiB for the last one: ${way}`);
+    throw placementError(`the ${ditGib} GiB DiT does not fit the storage cards with --wan-resident-gb ${residentGb}: they hold ${holds} GiB of it (each card less ${reserve} GiB of --reserve-vram and ${LTX_STORAGE_OVERHEAD_GIB} GiB of context, the last less ${LTX_STORAGE_VAES_GIB} GiB for the two VAEs${stored ? `, each less ${work.toFixed(1)} GiB to run its own blocks` : ""})${pair.display ? ` and the display card ${pair.displayGb}` : ""}, which leaves ${end.ditGib.toFixed(1)} GiB for the last one: ${way}`);
   }
   const quota = (s) => `${s.device},${s.wild ? "*" : `${Number(s.ditGib.toFixed(2))}gb`}`;
   // the compute card's share is always spelled (0gb too, as on a pair); a storage card with no share is left out, and the wildcard comes last
@@ -1302,7 +1347,7 @@ export function ltxKeepResidentPlan(pair, residentGb, placed, flags, decode, { s
  * keep, until the storage cards hold the rest with their working room: on a pair the storage card also holds both VAEs, so the compute card keeps a little
  * more than the default. `moved` says the share is not the default.
  */
-export function ltxStoredShare(pair, flags, links = new Map()) {
+export function ltxStoredShare(pair, flags, links = new Map(), { ditGib = LTX_DIT_GIB } = {}) {
   const most = ltxMostResidentGib(pair.compute.totalMiB / 1024, flags);
   const top = Math.max(0, Math.floor(most * 2) / 2);
   const named = "wan-resident-gb" in flags;
@@ -1312,7 +1357,7 @@ export function ltxStoredShare(pair, flags, links = new Map()) {
   let why = "";
   for (const residentGb of tries) {
     try {
-      return { ok: true, residentGb, placed: ltxPlacement(pair, residentGb, flags, links, { stored: true }), moved: !named && residentGb !== LTX25_RESIDENT_GB_DEFAULT };
+      return { ok: true, residentGb, placed: ltxPlacement(pair, residentGb, flags, links, { stored: true, ditGib }), moved: !named && residentGb !== LTX25_RESIDENT_GB_DEFAULT };
     } catch (err) {
       if (!String(err && err.message).startsWith("WAN-PLACEMENT: ")) throw err;
       why = why || String(err.message).slice("WAN-PLACEMENT: ".length);
@@ -1481,26 +1526,40 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
   if (isAnimateGraph) return planAnimateMulticard({ flags, env, comfyDir, cards, links, launchFn, leaseDevicesFn, say });
   refuseEqualsSpelling(flags);
   const mode = wanPlacementMode(flags);
-  if (mode !== "multicard") return null;
+  if (mode !== "multicard" && mode !== "auto") return null;
+  const auto = mode === "auto";
   const ltx = !isWanGraph && isLtxGraph;
   if (!isWanGraph && !ltx) {
+    if (auto) return null; // auto falls back gracefully to single-card for non-Wan/LTX graphs
     throw new Error(`--wan-placement multicard places the Wan 2.2 graph and the LTX-2.5 one (--model ltx25); this invocation builds ${flags.graph ? "a --graph file" : `--model ${flags.model}`}, which it does not touch`);
   }
-  if (ltx) refuseUnmeasuredLtx(flags); else refuseUnmeasuredWan(flags);
+  if (!auto) {
+    if (ltx) refuseUnmeasuredLtx(flags); else refuseUnmeasuredWan(flags);
+  } else if (ltx) {
+    const name = typeof flags.transformer === "string" ? flags.transformer.trim() : "";
+    if (name && !/\.safetensors$/i.test(name)) {
+      throw new Error(`--wan-placement auto places the LTX-2.5 DiT as a .safetensors file through the DisTorch2 loader; --transformer ${JSON.stringify(name)} is not one`);
+    }
+    if ("pool-vvram-gb" in flags) {
+      throw new Error("--wan-placement auto and --pool-vvram-gb are two placements of the same DiT: pass one of them");
+    }
+  }
   // A malformed --wan-resident-gb is refused here, before the card table is read; the LTX-2.5 share is then settled per clip below (ltxResidentGb).
   let residentGb = ltx ? wanResidentGb(flags, LTX25_RESIDENT_GB_DEFAULT) : wanResidentGb(flags);
   const displayGb = wanDisplayGb(flags);
-  if (!ltx && displayGb > 0) {
+  if (!ltx && !auto && displayGb > 0) {
     throw new Error("--wan-display-gb names the share of the LTX-2.5 DiT a display card may store (--model ltx25); the Wan placement never uses a display card: drop the flag");
   }
   const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn });
+  if (auto && tokens.length < 2) return null; // dynamic auto gracefully runs single-card when <2 cards are leased
   const table = cards();
   if (ltx) {
-    // The LTX-2.5 launch lists the compute card first (cuda:0 computes: ComfyUI-MultiGPU #220), loads the MultiGPU pack and the harness's own and nothing else (the graph
-    // writes its mp4 with core nodes), and is sized by LTX's own stages: the planner says what was and was not measured, once. Two cards are the pair it always
-    // was; three or four (or a display card's share) are one compute card and storage cards, whose link widths are then read (resolveLtxCards, ltxPlacement).
+    const ditGib = auto ? ltxDitGib(flags) : LTX_DIT_GIB;
     const widths = tokens.length > 2 || displayGb > 0 || pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
-    const pair = resolveLtxCards({ tokens, source, cards: table, compute: computeOverride(env), displayGb, links: widths });
+    const pair = auto
+      ? resolveDynamicCards({ tokens, source, cards: table, cardsFlag: "wan-cards", compute: computeOverride(env), displayGb, links: widths })
+      : resolveLtxCards({ tokens, source, cards: table, compute: computeOverride(env), displayGb, links: widths });
+    if (!pair) return null;
     if (source === "--wan-cards") confirmWithLease(pair, leaseDevicesFn(env));
     // The share is the caller's when named; unnamed it is the default, lowered to what this clip leaves the compute card (ltxResidentGb), which is said once.
     refuseLtxClip(pair, flags);
@@ -1513,7 +1572,7 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     // 1080p one takes the whole compute card for the sampler) runs on one compute card, as the placement always did, and that is said once; named, it is refused.
     let compute = ltxCompute(flags);
     let computeNote = "";
-    const stored = compute === LTX_COMPUTE_STORED ? ltxStoredShare(pair, flags, widths) : null;
+    const stored = compute === LTX_COMPUTE_STORED ? ltxStoredShare(pair, flags, widths, { ditGib }) : null;
     if (stored && !stored.ok) {
       const room = `at ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) a card needs about ${ltxStoredWorkGib(clip.tokens).toFixed(1)} GiB beside its share of the DiT to run its own blocks`;
       if ("ltx-compute" in flags) throw placementError(`--ltx-compute ${LTX_COMPUTE_STORED} runs every block of the DiT on the card that stores it, and ${room}, which these cards do not have: ${stored.why}. Leave the flag out (one card then computes and the others store) or lease more cards`);
@@ -1521,7 +1580,7 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
       // said once the one-card placement below stands: a refusal both placements share (a display share the card has no room for) is then not preceded by this
       computeNote = `LTX-COMPUTE-NOTE: ${room}, which these cards do not have, so one card computes and the others store (--ltx-compute ${LTX_COMPUTE_ONE}): every stored block's weights cross to the compute card at every sampler step`;
     }
-    const set = (pair.rest || []).length > 0;
+    const set = (pair.rest || []).length > 0 || ditGib !== LTX_DIT_GIB;
     let placed = null;
     if (stored && stored.ok) {
       residentGb = stored.residentGb;
@@ -1530,12 +1589,30 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     } else {
       const share = ltxResidentGb(flags, pair.compute.totalMiB / 1024);
       residentGb = share.residentGb;
-      if (share.lowered) say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) leaves the compute card room for ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: the sampler's activations, the latent upsampler and the context take about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB there; the storage cards hold the rest`);
+      if (auto && !("wan-resident-gb" in flags)) {
+        // Under auto placement, if the model (e.g. 39.1 GiB bf16) needs more than the int8 default share on the compute card to fit the storage cards,
+        // automatically raise residentGb up to the compute card's safe ceiling instead of refusing on the int8 default.
+        const most = ltxMostResidentGib(pair.compute.totalMiB / 1024, flags);
+        const ordered = pairCards(pair, CARD_ORDER_COMPUTE_FIRST);
+        const stores = ordered.slice(1).filter((c) => c !== pair.display);
+        const reserveRaw = Number(flags["reserve-vram"]);
+        const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+        const storageCap = stores.reduce((sum, c, idx) => sum + Math.max(0, c.totalMiB / 1024 - reserve - LTX_STORAGE_OVERHEAD_GIB - (idx === stores.length - 1 ? LTX_STORAGE_VAES_GIB : 0)), 0) + (pair.display ? pair.displayGb : 0);
+        const needed = Math.ceil(Math.max(0, ditGib - storageCap) * 10) / 10;
+        if (needed > residentGb && needed <= most) {
+          residentGb = needed;
+          say(`LTX-RESIDENT-NOTE: auto placement raised the compute card share to ${residentGb} GiB (from default ${LTX25_RESIDENT_GB_DEFAULT} GiB) so the ${ditGib} GiB DiT fits across ${ordered.length} cards`);
+        } else if (share.lowered) {
+          say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) leaves the compute card room for ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: the sampler's activations, the latent upsampler and the context take about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB there; the storage cards hold the rest`);
+        }
+      } else if (share.lowered) {
+        say(`LTX-RESIDENT-NOTE: no --wan-resident-gb was named and ${clip.w}x${clip.h}x${clip.f} (${clip.tokens} tokens) leaves the compute card room for ${residentGb} GiB of the DiT, not the default ${LTX25_RESIDENT_GB_DEFAULT}: the sampler's activations, the latent upsampler and the context take about ${ltxBeyondShareGib(clip.tokens).toFixed(1)} GiB there; the storage cards hold the rest`);
+      }
     }
     const unsized = ltxGeometryNote(flags);
     if (unsized) say(unsized);
     if (!placed) {
-      placed = set ? ltxPlacement(pair, residentGb, flags, widths) : null;
+      placed = set ? ltxPlacement(pair, residentGb, flags, widths, { ditGib }) : null;
       if (!set) checkLtxResident(residentGb, pair, flags);
     }
     if (computeNote) say(computeNote);
@@ -1578,8 +1655,11 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     say(`ltx25-placement: multicard on ${source}: ${line("compute", LTX25_COMPUTE_DEVICE, pair.compute)}; ${line("storage", LTX25_STORAGE_DEVICE, pair.storage)}; ${residentGb} GiB of the DiT resident on the compute card; text encoder split ${LTX25_TE_ALLOCATION_DEFAULT}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
     return plan;
   }
-  const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
-  const pair = resolveWanCards({ tokens, source, cards: table, compute: computeOverride(env), links: widths });
+  const widths = tokens.length > 2 || displayGb > 0 || pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+  const pair = auto
+    ? resolveDynamicCards({ tokens, source, cards: table, cardsFlag: "wan-cards", compute: computeOverride(env), displayGb, links: widths })
+    : resolveWanCards({ tokens, source, cards: table, compute: computeOverride(env), links: widths });
+  if (!pair) return null;
   if (source === "--wan-cards") confirmWithLease(pair, leaseDevicesFn(env));
   const attention = wanAttentionMode(env);
   const unsized = geometryNote(flags, attention);
@@ -1605,15 +1685,22 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
  */
 function planAnimateMulticard({ flags, env, comfyDir, cards, links = () => new Map(), launchFn, leaseDevicesFn, say }) {
   refuseEqualsSpelling(flags, ANIMATE_OWN_FLAGS);
-  if (animatePlacementMode(flags) !== "multicard") return null;
-  refuseUnmeasuredAnimate(flags);
+  const mode = animatePlacementMode(flags);
+  if (mode !== "multicard" && mode !== "auto") return null;
+  const auto = mode === "auto";
+  if (!auto) refuseUnmeasuredAnimate(flags);
   const residentGb = animateResidentGb(flags);
   const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn, cardsFlag: "cards" });
+  if (auto && tokens.length < 2) return null;
   const table = cards();
-  const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
-  const pair = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
+  const displayGb = Number(flags["display-gb"]) || 0;
+  const widths = tokens.length > 2 || displayGb > 0 || pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+  const pair = auto
+    ? resolveDynamicCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), displayGb, links: widths })
+    : resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
+  if (!pair) return null;
   if (source === "--cards") confirmWithLease(pair, leaseDevicesFn(env), "cards");
-  checkAnimateResident(residentGb, pair, flags);
+  if (!auto) checkAnimateResident(residentGb, pair, flags);
   say("ANIMATE-PLACEMENT-NOTE: no WAN-Animate-2 run was ever made on two cards: the stage sizes are chosen from the Wan 2.2 benchmark and the file sizes (wan-multicard.mjs, ANIMATE_*), so a larger share or clip can run out of memory in the first sampler step (lower --resident-gb if it does)");
   const launch = launchFn(pair, { comfyDir, packDirsFn: (d) => packDirs(d, undefined, [PACK_MULTIGPU]), order: CARD_ORDER_COMPUTE_FIRST });
   const plan = { pair, launch, residentGb, family: "animate", env: multicardEnv(env, launch, table) };

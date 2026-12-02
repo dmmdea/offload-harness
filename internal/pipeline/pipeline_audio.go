@@ -552,14 +552,20 @@ func (p *Pipeline) runGenerateAudio(ctx context.Context, req core.Request, meta 
 		return p.deferForLease(lerr, req.Task, meta, len(req.Input), start)
 	}
 	defer grant.Release()
+	if kind == "music" && grant.Placement == config.PlacementAuto {
+		args = append(args, "--placement", config.PlacementAuto)
+		if grant.DisplayStorageGiB > 0 {
+			args = append(args, "--display-gb", strconv.FormatFloat(grant.DisplayStorageGiB, 'f', 1, 64))
+		}
+	}
 	// voice never starts ComfyUI → skip the post-run ComfyUI /free (still tree-kills
 	// the python worker on timeout). music drives ComfyUI → keep the /free, and take the
 	// launch profile (a single-card route: the device pin applies, or the instance bound to the card).
 	audioGenEnv := p.genEnv()
 	if kind == "music" {
 		audioGenEnv = p.comfyGenEnvFor(grant, true)
-		if p.cfg.MusicMulticard() {
-			// two cards: no pin, no dynamic VRAM (the pair has an instance of its own, keyed by the two cards)
+		if p.cfg.MusicMulticard() || grant.Placement == config.PlacementAuto {
+			// multi-card: no pin, no dynamic VRAM (the card set has an instance of its own)
 			audioGenEnv = append(p.genEnv(), grant.launch(multicardLaunch(p.cfg)).Env()...)
 		}
 	} else if voiceOnCard {

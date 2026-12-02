@@ -54,7 +54,7 @@
 // "off" and "gpu" stay out of the host-RAM prefetch path of ComfyUI #16443). Under the card-only placement
 // the cache device is gpu (the default there) or off: auto and cpu can pin the cache in host RAM.
 
-import { findRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 /** The official sampling recipe (QwenLM README: 40 steps, guidance 1; diffusers true_cfg_scale=1.0). */
 export const QWEN_IMAGE_21_RECIPE = Object.freeze({ steps: 40, cfg: 1.0, sampler: "euler", scheduler: "simple" });
@@ -222,7 +222,7 @@ function requireResolution(r) {
   }
 }
 
-function loaders({ unet, clip, vae, placement = PLACEMENT_DEFAULT, residentGb, route = "image" }) {
+function loaders({ unet, clip, vae, placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice, route = "image" }) {
   requireName(unet, "unet (the 2.1 diffusion model, e.g. qwen_image_2.1_bf16.safetensors)");
   requireName(clip, "clip (the Qwen3-VL-8B text encoder, e.g. qwen3vl_8b_bf16.safetensors)");
   requireName(vae, "vae (the 2.1 RGBA VAE, e.g. qwen_image_2.1_vae_bf16.safetensors)");
@@ -234,9 +234,12 @@ function loaders({ unet, clip, vae, placement = PLACEMENT_DEFAULT, residentGb, r
   if (!PLACEMENTS.includes(placement)) {
     throw new Error(`buildQwenImage21: placement must be ${PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   }
-  if (placement === "multicard") {
+  if (placement === "multicard" || placement === "auto") {
     // The card-only placement (render/multicard-recipes.mjs): the loaders of the recipe for this DiT file, nothing else of the graph changes.
-    return multicardLoaders(findRecipe({ route, family: "qwen-image-2.1", unet, clip }), { unet, clip, vae, residentGb });
+    const recipe = placement === "auto"
+      ? dynamicRecipe({ route, family: "qwen-image-2.1", unet, clip })
+      : findRecipe({ route, family: "qwen-image-2.1", unet, clip });
+    return multicardLoaders(recipe, { unet, clip, vae, residentGb, ditAllocation, vaeDevice });
   }
   return {
     "1": { class_type: "UNETLoader", inputs: { unet_name: unet, weight_dtype: "default" } },
@@ -277,7 +280,7 @@ export function buildQwenImage21({
   filenamePrefix = "render",
   // placement: "single" (default, the graph that always was) | "multicard" (the card-only recipe for the DiT file, two cards, no host RAM;
   // render/multicard-recipes.mjs). residentGb overrides the recipe's share of a split DiT on the compute card; the single placement ignores it.
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (typeof prompt !== "string" || !prompt.trim()) throw new Error("buildQwenImage21: prompt is required");
   if (!QWEN_IMAGE_21_SCHEDULES.includes(schedule)) {
@@ -289,7 +292,7 @@ export function buildQwenImage21({
   const W = snapDim(width);
   const H = snapDim(height);
 
-  const g = loaders({ unet, clip, vae, placement, residentGb });
+  const g = loaders({ unet, clip, vae, placement, residentGb, ditAllocation, vaeDevice });
   g["4"] = {
     class_type: "TextEncodeQwenImage21",
     inputs: {
@@ -303,7 +306,7 @@ export function buildQwenImage21({
   // multicard: the 16.33 GiB encoder and the DiT's share do not fit the cards together, so the harness's OffloadFreeAfterEncode (render/comfyui-ext) takes
   // the encoder off both cards once the prompt is encoded; the sampler reads the conditioning through it, so the release lands before the DiT does
   let cond = "4";
-  if (placement === "multicard") {
+  if (placement === "multicard" || placement === "auto") {
     g["14"] = { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["4", 0], negative: ["4", 1], clip: ["2", 0] } };
     cond = "14";
   }
@@ -363,7 +366,7 @@ export function buildQwenImage21Edit({
   filenamePrefix = "edit",
   // placement: "single" (default, the graph that always was) | "multicard" (the card-only recipe for the DiT file, two cards, no host RAM;
   // render/multicard-recipes.mjs). residentGb overrides the recipe's share of a split DiT on the compute card; the single placement ignores it.
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (!Array.isArray(images) || images.length === 0) {
     throw new Error("buildQwenImage21Edit: images is required (images[0] is the edit target)");
@@ -375,11 +378,12 @@ export function buildQwenImage21Edit({
     if (typeof im !== "string" || !im.trim()) throw new Error(`buildQwenImage21Edit: images[${i}] must be a staged input filename`);
   });
   if (typeof prompt !== "string" || !prompt.trim()) throw new Error("buildQwenImage21Edit: prompt is required");
-  const cache = cacheDevice ?? (placement === "multicard" ? "gpu" : "auto");
+  const isPlaced = placement === "multicard" || placement === "auto";
+  const cache = cacheDevice ?? (isPlaced ? "gpu" : "auto");
   if (!QWEN_IMAGE_21_CACHE_DEVICES.includes(cache)) {
     throw new Error(`buildQwenImage21Edit: cacheDevice must be one of ${QWEN_IMAGE_21_CACHE_DEVICES.join("|")}, got ${cache}`);
   }
-  if (placement === "multicard" && (cache === "auto" || cache === "cpu")) {
+  if (isPlaced && (cache === "auto" || cache === "cpu")) {
     throw new Error(`buildQwenImage21Edit: --cache-device ${cache} can pin the prefix cache in host RAM, which the card-only placement does not use: gpu or off`);
   }
   if (!QWEN_IMAGE_21_CACHE_DTYPES.includes(cacheDtype)) {
@@ -394,7 +398,7 @@ export function buildQwenImage21Edit({
   requireResolution(resolution);
   if (!Number.isInteger(seed) || seed < 0) throw new Error(`buildQwenImage21Edit: seed must be a non-negative integer, got ${seed}`);
 
-  const g = loaders({ unet, clip, vae, placement, residentGb, route: "edit" });
+  const g = loaders({ unet, clip, vae, placement, residentGb, ditAllocation, vaeDevice, route: "edit" });
   g["4"] = { class_type: "QwenImage21Cache", inputs: { model: ["1", 0], device: cache, dtype: cacheDtype } };
 
   const enc = {
@@ -419,7 +423,7 @@ export function buildQwenImage21Edit({
   // multicard: as in buildQwenImage21, the encoder (its vision tower and the reference VAE encode run inside node 5) is taken off both cards before the DiT lands;
   // the sampler reads the conditioning through node 14, the latent from node 5 (node 14 has no latent input)
   let cond = "5";
-  if (placement === "multicard") {
+  if (placement === "multicard" || placement === "auto") {
     g["14"] = { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["5", 0], negative: ["5", 1], clip: ["2", 0] } };
     cond = "14";
   }

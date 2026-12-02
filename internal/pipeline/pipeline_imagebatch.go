@@ -367,6 +367,13 @@ func (p *Pipeline) RunImageBatchPlaced(ctx context.Context, family, placement st
 		return nil, lerr
 	}
 	defer grant.Release()
+	if grant.Placement != "" {
+		model.Placement = grant.Placement
+		model.DisplayStorageGiB = grant.DisplayStorageGiB
+		if grant.Placement == config.PlacementAuto {
+			model.Launch = multicardLaunch(cfg)
+		}
+	}
 	model.Launch = grant.launch(model.Launch)
 	gerr := imagegen.GenerateBatch(ctx, imagegen.BatchRequest{
 		Node: cfg.NodePath, Script: script, ComfyDir: cfg.ComfyDir, JobsPath: jobsPath, ResultsPath: resultsPath,

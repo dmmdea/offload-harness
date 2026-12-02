@@ -190,6 +190,11 @@ func (b VideoFamilyBinding) WanMulticard() bool {
 	return strings.TrimSpace(b.Placement) == PlacementMulticard
 }
 
+// WanAuto reports a binding that asks for dynamic VRAM-driven card placement (videogen_placement / placement: auto).
+func (b VideoFamilyBinding) WanAuto() bool {
+	return strings.TrimSpace(b.Placement) == PlacementAuto
+}
+
 // UsesSdcpp reports a video binding whose engine is stable-diffusion.cpp.
 func (b VideoFamilyBinding) UsesSdcpp() bool { return b.Engine == EngineSdcpp }
 
@@ -484,9 +489,9 @@ var cudaDeviceRe = regexp.MustCompile(`^\d+(,\d+)*$`)
 func validateMediaEnums(c Config, where string) error {
 	for _, kv := range [][2]string{{"imagegen_placement", c.ImageGenPlacement}, {"gen_edit_placement", c.GenEditPlacement}, {"musicgen_placement", c.MusicGenPlacement}, {"videogen_placement", c.VideoGenPlacement}, {"animategen_placement", c.AnimateGenPlacement}} {
 		switch strings.TrimSpace(kv[1]) {
-		case "", PlacementSingle, PlacementMulticard:
+		case "", PlacementSingle, PlacementMulticard, PlacementAuto:
 		default:
-			return fmt.Errorf("%s%s: unknown placement %q (valid: \"\", %q, %q)", where, kv[0], kv[1], PlacementSingle, PlacementMulticard)
+			return fmt.Errorf("%s%s: unknown placement %q (valid: \"\", %q, %q, %q)", where, kv[0], kv[1], PlacementSingle, PlacementMulticard, PlacementAuto)
 		}
 	}
 	switch strings.TrimSpace(c.ImageGenSchedule) {
@@ -593,9 +598,9 @@ func validateVideoFamilies(c Config) error {
 			return fmt.Errorf("videogen_families[%q].wan_decode: %q is not \"\", %s", name, b.WanDecode, quotedList(WanDecodeModes))
 		}
 		switch strings.TrimSpace(b.Placement) {
-		case "", PlacementSingle, PlacementMulticard:
+		case "", PlacementSingle, PlacementMulticard, PlacementAuto:
 		default:
-			return fmt.Errorf("videogen_families[%q].placement: unknown placement %q (valid: \"\", %q, %q)", name, b.Placement, PlacementSingle, PlacementMulticard)
+			return fmt.Errorf("videogen_families[%q].placement: unknown placement %q (valid: \"\", %q, %q, %q)", name, b.Placement, PlacementSingle, PlacementMulticard, PlacementAuto)
 		}
 		if g := b.WanResidentGB; math.IsNaN(g) || g < 0 || g > 64 {
 			return fmt.Errorf("videogen_families[%q].wan_resident_gb: %g must be 0 (the runner's default) or a number of GiB up to 64", name, g)
