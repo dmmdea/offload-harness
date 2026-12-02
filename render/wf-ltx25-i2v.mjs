@@ -198,8 +198,11 @@ export function buildLtx25I2V({
       }
     : { class_type: "UNETLoader", inputs: { unet_name: transformer, weight_dtype: "default" } };
 
-  // where the guiders read the conditioning: node 11, or under multicard node 35 (OffloadFreeAfterEncode, which hands it on unchanged)
-  const cond = multicard ? "35" : "11";
+  // keepResident: when a 3+ card set has enough combined VRAM to keep the DiT, text encoder and VAEs co-resident across consecutive clips
+  // (e.g. 720p on 3x 16 GiB cards, ~36.1 / 47.8 GiB), skip OffloadFreeAfterEncode and OffloadFreeForDecode so ComfyUI's warm cache reuses both weights.
+  const keepResident = !!(multicard && multicard.keepResident);
+  // where the guiders read the conditioning: node 11, or under multicard (when freeing after encode) node 35 (OffloadFreeAfterEncode, which hands it on unchanged)
+  const cond = multicard && !keepResident ? "35" : "11";
   // where the guiders read the model: the loader, or the last of the two switch nodes after it
   // sparse runs ComfyUI's block-sparse attention where a sequence is long enough and the int8 kernel everywhere else, so it sits on top of the kitchen backend
   const sparse = attention === LTX25_ATTENTION_SPARSE;
@@ -236,8 +239,8 @@ export function buildLtx25I2V({
     "9": { class_type: "CLIPTextEncode", inputs: { text: prompt, clip: ["4", 0] } },
     "10": { class_type: "CLIPTextEncode", inputs: { text: negative, clip: ["4", 0] } },
     "11": { class_type: "LTXVConditioning", inputs: { frame_rate: frameRate, positive: ["9", 0], negative: ["10", 0] } },
-    // multicard: takes the encoder off the cards once both prompts are encoded; the guiders read the conditioning through it, so it runs before the first sampler
-    ...(multicard ? { "35": { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["11", 0], negative: ["11", 1], clip: ["4", 0] } } } : {}),
+    // multicard: takes the encoder off the cards once both prompts are encoded (skipped under keepResident when 3+ cards hold both models)
+    ...(multicard && !keepResident ? { "35": { class_type: "OffloadFreeAfterEncode", inputs: { positive: ["11", 0], negative: ["11", 1], clip: ["4", 0] } } } : {}),
     // ---- stage 1: base pass at half resolution, joint AV ----
     "12": { class_type: "EmptyLTXVLatentVideo", inputs: { width: width / 2, height: height / 2, length, batch_size: 1 } },
     "13": { class_type: "LTXVImgToVideoInplace", inputs: { strength: i2vStrengthBase, bypass: false, vae: ["6", 0], image: ["3", 0], latent: ["12", 0] } },
@@ -258,9 +261,9 @@ export function buildLtx25I2V({
     "27": { class_type: "RandomNoise", inputs: { noise_seed: seed + 1 } },
     "28": { class_type: "ManualSigmas", inputs: { sigmas: LTX25_REFINE_SIGMAS } },
     "29": { class_type: "SamplerCustomAdvanced", inputs: { noise: ["27", 0], guider: ["25", 0], sampler: ["26", 0], sigmas: ["28", 0], latent_image: ["24", 0] } },
-    // multicard: frees the cards of the DiT before the decodes (the 11 GiB of its blocks share the storage card with both VAEs) and reports them
-    ...(multicard ? { "36": { class_type: "OffloadFreeForDecode", inputs: { samples: ["29", 0], vae: ["6", 0], check: false } } } : {}),
-    "30": { class_type: "LTXVSeparateAVLatent", inputs: { av_latent: [multicard ? "36" : "29", 0] } },
+    // multicard: frees the cards of the DiT before the decodes unless keepResident keeps weights warm across consecutive clips
+    ...(multicard && !keepResident ? { "36": { class_type: "OffloadFreeForDecode", inputs: { samples: ["29", 0], vae: ["6", 0], check: false } } } : {}),
+    "30": { class_type: "LTXVSeparateAVLatent", inputs: { av_latent: [multicard && !keepResident ? "36" : "29", 0] } },
     // ---- decode + mux (template tile params) ----
     "31": framesDevice
       ? { class_type: "OffloadVAEDecodeTiledOnCards", inputs: { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 16, frames_device: framesDevice, ...(decodeDevices ? { decode_devices: decodeDevices } : {}), samples: ["30", 0], vae: ["6", 0] } }

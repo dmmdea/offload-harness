@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/gpulease"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 	"github.com/dmmdea/offload-harness/internal/winexec"
-	"gopkg.in/yaml.v3"
 )
 
 // The side-port smoke gate (design 5.3 steps 5-7, Ruling R6): the staged llama-server loads one of the node's own
@@ -400,10 +400,11 @@ func PickSeat(yamlPath, live string) (*Seat, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s not readable", filepath.Base(yamlPath))
 	}
-	var cfg swapYAML
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	cfg, err := servingcfg.ParseSwapYAML(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%s does not parse as yaml", filepath.Base(yamlPath))
 	}
+	macros := servingcfg.MacroTable(cfg.Macros)
 	names := make([]string, 0, len(cfg.Models))
 	for n := range cfg.Models {
 		names = append(names, n)
@@ -414,7 +415,7 @@ func PickSeat(yamlPath, live string) (*Seat, error) {
 	bestRes := false
 	for _, n := range names {
 		m := cfg.Models[n]
-		cmd := expandMacros(m.Cmd, cfg.Macros)
+		cmd := servingcfg.ExpandMacros(m.Cmd, macros)
 		if !strings.Contains(normPath(cmd), "llama-server") || !strings.Contains(normPath(cmd), liveNorm+"/") {
 			continue
 		}

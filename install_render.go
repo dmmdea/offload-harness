@@ -23,11 +23,11 @@ import (
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/hwdetect"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 	"github.com/dmmdea/offload-harness/internal/servingtmpl"
 	"github.com/dmmdea/offload-harness/internal/tierseed"
 	"github.com/dmmdea/offload-harness/internal/update"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
-	"gopkg.in/yaml.v3"
 )
 
 // The serving templates are EMBEDDED so a fetched binary can render a config on a
@@ -1008,10 +1008,8 @@ func refuseLlamaCppNineBAgentSeat(res renderResult) error {
 	if !ok {
 		return nil
 	}
-	var doc struct {
-		Models map[string]yaml.Node `yaml:"models"`
-	}
-	if err := yaml.Unmarshal([]byte(res.Config), &doc); err != nil {
+	doc, err := servingcfg.ParseSwapYAML([]byte(res.Config))
+	if err != nil {
 		return nil // an unparsable config is servingtmpl.Audit's finding, already reported by the caller
 	}
 	var found []string
@@ -1462,10 +1460,7 @@ func runAuditYAML(args []string) error {
 			}
 			return vs[i].Where < vs[j].Where
 		})
-		var doc struct {
-			Models map[string]any `yaml:"models"`
-		}
-		_ = yaml.Unmarshal(b, &doc)
+		doc, _ := servingcfg.ParseSwapYAML(b)
 		if len(vs) == 0 {
 			if strings.HasPrefix(pinsSkipped, "no card table: pin rules not applied") {
 				// The device pins were never compared with a card: say so on the verdict line (the exit status stays 0).
