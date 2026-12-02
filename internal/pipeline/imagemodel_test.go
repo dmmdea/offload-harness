@@ -56,10 +56,14 @@ func TestImageModelFromConfig(t *testing.T) {
 	// here until it is both mapped and given a value above.
 	v := reflect.ValueOf(m)
 	for i := 0; i < v.NumField(); i++ {
+		name := v.Type().Field(i).Name
+		if name == "DisplayStorageGiB" {
+			continue // runtime per-grant field set from live display-idle admission, not static config.Config
+		}
 		if v.Field(i).IsZero() {
 			t.Fatalf("imagegen.Model field %q is zero — added to the struct but not "+
 				"mapped in imageModelFromConfig (and/or not set in this test's cfg)",
-				v.Type().Field(i).Name)
+				name)
 		}
 	}
 }
