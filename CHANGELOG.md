@@ -7,6 +7,12 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.245.0] - 2026-12-02 - release: 0.245.0 — dynamic VRAM-driven 1..N GPU media placement (auto)
+
+### Added
+- Dynamic VRAM-driven media placement (`placement: "auto"`) across all media lanes (`image`, `edit`, `video`, `music`, `animate`) in both the Go lease planner (`internal/pipeline/mediadynamic.go`) and JS ComfyUI runners (`render/multicard-image.mjs`, `render/wan-multicard.mjs`, `render/multicard-recipes.mjs`).
+- Automatically sizes card count (`1..N`, removing fixed 2-card and 4-card ceilings) from actual on-disk model weights and requested resolution/frames/references, prioritizes free non-display GPUs to avoid evicting active seats, optionally includes an idle display card strictly capped at `<= gpu_display_cap_pct` when away, unlocks `bf16` LTX-2.5 and uncatalogued models on multi-card rigs, dynamically scales image/edit activations instead of refusing on static pixel caps, and falls back smoothly to single-card execution on 1-GPU hosts.
+
 ## [0.244.0] - 2026-12-02 - release: v0.244.0
 
 ### Changed
