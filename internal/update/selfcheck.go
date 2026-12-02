@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 	"github.com/dmmdea/offload-harness/internal/winexec"
-	"gopkg.in/yaml.v3"
 )
 
 // binaryIn finds the component's program under dir ("" when absent).
@@ -118,15 +118,6 @@ func SelfCheck(ctx context.Context, def *compDef, dir, yamlPath, live string) ([
 var longFlag = regexp.MustCompile(`--[A-Za-z0-9][A-Za-z0-9-]*`)
 var optNo = regexp.MustCompile(`--\[no-\]([A-Za-z0-9-]+)`)
 
-type swapYAML struct {
-	Macros map[string]any `yaml:"macros"`
-	Models map[string]struct {
-		Cmd string   `yaml:"cmd"`
-		Env []string `yaml:"env"`
-		TTL *int     `yaml:"ttl"`
-	} `yaml:"models"`
-}
-
 // CheckFlags compares the long flags of every cmd line that runs the live llama-server with the staged help text.
 func CheckFlags(ctx context.Context, stagedServer, yamlPath, live string) (string, error) {
 	if yamlPath == "" {
@@ -136,15 +127,16 @@ func CheckFlags(ctx context.Context, stagedServer, yamlPath, live string) (strin
 	if err != nil {
 		return "flags: " + filepath.Base(yamlPath) + " not readable; not checked", nil
 	}
-	var cfg swapYAML
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	cfg, err := servingcfg.ParseSwapYAML(raw)
+	if err != nil {
 		return "", fmt.Errorf("self-check: %s does not parse as yaml: %w", filepath.Base(yamlPath), err)
 	}
+	macros := servingcfg.MacroTable(cfg.Macros)
 	liveNorm := normPath(live)
 	flagModels := map[string][]string{}
 	checked := 0
 	for name, m := range cfg.Models {
-		cmd := expandMacros(m.Cmd, cfg.Macros)
+		cmd := servingcfg.ExpandMacros(m.Cmd, macros)
 		low := normPath(cmd)
 		if !strings.Contains(low, "llama-server") || !strings.Contains(low, liveNorm+"/") {
 			continue
@@ -197,25 +189,6 @@ func appendOnce(l []string, v string) []string {
 		}
 	}
 	return append(l, v)
-}
-
-var macroRef = regexp.MustCompile(`\$\{([A-Za-z0-9_.-]+)\}`)
-
-func expandMacros(s string, macros map[string]any) string {
-	for i := 0; i < 6; i++ {
-		next := macroRef.ReplaceAllStringFunc(s, func(m string) string {
-			name := m[2 : len(m)-1]
-			if v, ok := macros[name]; ok {
-				return fmt.Sprint(v)
-			}
-			return m
-		})
-		if next == s {
-			break
-		}
-		s = next
-	}
-	return s
 }
 
 func normPath(p string) string {

@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 )
 
 // SeatEntry is one `models:` entry of a serving config as llama-swap would run it.
@@ -58,14 +58,11 @@ func (e SeatEntry) Answers(name string) bool {
 // that is not YAML is an error, never an empty list: "the file lists no seats" and "the file could
 // not be read" are different facts.
 func SeatEntries(text string) ([]SeatEntry, error) {
-	var doc struct {
-		Models map[string]map[string]any `yaml:"models"`
-		Macros any                       `yaml:"macros"`
-	}
-	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+	doc, err := servingcfg.ParseSwapYAML([]byte(text))
+	if err != nil {
 		return nil, fmt.Errorf("the serving config is not parseable YAML")
 	}
-	macros := macroTable(doc.Macros)
+	macros := servingcfg.MacroTable(doc.Macros)
 	ids := make([]string, 0, len(doc.Models))
 	for id := range doc.Models {
 		ids = append(ids, id)
@@ -75,21 +72,19 @@ func SeatEntries(text string) ([]SeatEntry, error) {
 	for _, id := range ids {
 		m := doc.Models[id]
 		e := SeatEntry{ID: id}
-		if list, ok := m["aliases"].([]any); ok {
-			for _, a := range list {
-				if s, ok := a.(string); ok && strings.TrimSpace(s) != "" {
-					e.Aliases = append(e.Aliases, strings.TrimSpace(s))
-				}
+		for _, a := range m.Aliases {
+			if s := strings.TrimSpace(a); s != "" {
+				e.Aliases = append(e.Aliases, s)
 			}
 		}
-		if cmd, ok := m["cmd"].(string); ok {
-			e.Cmd = strings.TrimSpace(expandMacros(cmd, macros))
+		if m.Cmd != "" {
+			e.Cmd = strings.TrimSpace(servingcfg.ExpandMacros(m.Cmd, macros))
 		}
-		if p, ok := m["proxy"].(string); ok {
-			e.Proxy = strings.TrimSpace(expandMacros(p, macros))
+		if m.Proxy != "" {
+			e.Proxy = strings.TrimSpace(servingcfg.ExpandMacros(m.Proxy, macros))
 		}
-		if c, ok := m["checkEndpoint"].(string); ok {
-			e.CheckEndpoint = strings.TrimSpace(c)
+		if m.CheckEndpoint != "" {
+			e.CheckEndpoint = strings.TrimSpace(m.CheckEndpoint)
 		}
 		out = append(out, e)
 	}

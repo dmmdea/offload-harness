@@ -914,6 +914,7 @@ function checkResident(residentGb, pair, flags, attention = "default") {
  * 7.26 on the storage card) is gone from the cards before the DiT lands, so it is not a stage of either card.
  */
 export const LTX_DIT_GIB = 20.1;
+export const LTX_TE_GIB = 14.3;
 export const LTX_STORAGE_VAES_GIB = 1.8;
 export const LTX_UPSCALER_GIB = 1.0;
 export const LTX_STORAGE_OVERHEAD_GIB = WAN_STORAGE_OVERHEAD_GIB;
@@ -1240,6 +1241,61 @@ export function ltxPlacement(pair, residentGb, flags, links = new Map(), { store
 }
 
 /**
+ * ltxKeepResidentPlan: checks whether the non-display cards of a 3+ card LTX-2.5 placement can keep the
+ * 14.3 GiB Gemma text encoder co-resident beside the 20.1 GiB DiT, VAEs, sampling headroom and decode
+ * buffer (so consecutive clips reuse both weights with zero OffloadFreeAfterEncode / OffloadFreeForDecode
+ * churn, bounded by COMFY_IDLE_FREE_SEC=300). Returns { ok: true, teAllocation } or { ok: false, why }.
+ */
+export function ltxKeepResidentPlan(pair, residentGb, placed, flags, decode, { stored = false } = {}) {
+  const nonDisplay = placed ? placed.shares.filter((s) => !s.display) : [];
+  if (nonDisplay.length < 3) {
+    return { ok: false, why: `keeping the ${LTX_TE_GIB} GiB text encoder co-resident beside the ${LTX_DIT_GIB} GiB DiT requires at least 3 non-display cards (have ${nonDisplay.length || 2})` };
+  }
+  const reserveRaw = Number(flags["reserve-vram"]);
+  const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+  const { tokens } = ltxGeometry(flags);
+  const beyond = ltxBeyondShareGib(tokens) + WAN_COMPUTE_CONTEXT_GIB;
+  const work = stored ? ltxStoredWorkGib(tokens) + (pair.display ? LTX_DONOR_BLOCK_GIB : 0) : 0;
+  const decodeHold = decode && decode.mode === "stock" ? Number(decode.stockGib || 0) : Number(decode && decode.framesGib || 0);
+  const rooms = nonDisplay.map((s) => {
+    const total = s.card.totalMiB / 1024;
+    let used;
+    if (s.card === pair.compute) {
+      used = residentGb + beyond + (decode && decode.mode === "cards" ? decodeHold : 0);
+    } else {
+      used = s.ditGib + reserve + LTX_STORAGE_OVERHEAD_GIB + (s.vaes ? LTX_STORAGE_VAES_GIB + (decode && decode.mode === "stock" ? decodeHold : 0) : 0) + (s.ditGib > 0 ? work : 0);
+    }
+    return { s, room: Math.max(0, total - used) };
+  });
+  const totalRoom = rooms.reduce((acc, r) => acc + r.room, 0);
+  if (totalRoom + 1e-9 < LTX_TE_GIB) {
+    const detail = rooms.map((r) => `${r.s.device} ${r.room.toFixed(1)}`).join(", ");
+    return { ok: false, why: `cards have ${totalRoom.toFixed(1)} GiB combined headroom (${detail} GiB) beside the DiT, VAEs and activations, under the ${LTX_TE_GIB} GiB text encoder` };
+  }
+  // Allocate TE across non-display cards with positive room; last card takes the wildcard '*' (never CPU).
+  const active = rooms.filter((r) => r.room >= 0.5);
+  let left = LTX_TE_GIB;
+  const parts = [];
+  for (let i = 0; i < active.length; i++) {
+    const r = active[i];
+    if (i === active.length - 1) {
+      parts.push(`${r.s.device},*`);
+      break;
+    }
+    const share = Math.min(r.room, left);
+    const rounded = Math.max(0.5, Math.floor(share * 10) / 10);
+    if (rounded < left) {
+      parts.push(`${r.s.device},${rounded.toFixed(1)}gb`);
+      left -= rounded;
+    } else {
+      parts.push(`${r.s.device},*`);
+      break;
+    }
+  }
+  return { ok: true, teAllocation: parts.join(";") };
+}
+
+/**
  * ltxStoredShare: the placement of a pass in which every card runs the blocks it stores (--ltx-compute stored), { ok: true, residentGb, placed, moved } or
  * { ok: false, why } when no share leaves every card room for its own blocks at this clip. A share the caller names is tried as named. With none named the
  * compute card's share starts at the default (or at what the clip leaves that card, when that is less) and rises in half-GiB steps to the most the card can
@@ -1484,13 +1540,24 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
     }
     if (computeNote) say(computeNote);
     const decode = ltxDecode(flags, pair, { vaeDevice: placed ? placed.vaeDevice : LTX25_STORAGE_DEVICE });
+    let keepResident = false;
+    let keepResidentTe = "";
+    if (flags["ltx-keep-resident"]) {
+      const kr = ltxKeepResidentPlan(pair, residentGb, placed, flags, decode, { stored: compute === LTX_COMPUTE_STORED });
+      if (!kr.ok) {
+        throw placementError(`--ltx-keep-resident cannot keep the text encoder and DiT co-resident for this clip: ${kr.why}. Drop --ltx-keep-resident to release between stages`);
+      }
+      keepResident = true;
+      keepResidentTe = kr.teAllocation;
+    }
     say("LTX-PLACEMENT-NOTE: two LTX-2.5 clips were measured, on three 16 GiB cards: 1280x704x121 with the default " + LTX25_RESIDENT_GB_DEFAULT + " GiB share peaked at 11.06 GiB on the compute card (14.34 GiB with a 12 GiB share), and 1920x1088x481 with no share peaked at 15.31 GiB; a size between them is interpolated and a larger one unmeasured. With this build's defaults the first took 88 to 101 s of ComfyUI time and the second 495 s, and the " + MULTICARD_WAIT_SEC + " s default wait is the Wan film's (pass --wait-sec to change it)");
     const launch = launchFn(pair, { comfyDir, packDirsFn: (d) => packDirs(d, undefined, [PACK_MULTIGPU]), order: CARD_ORDER_COMPUTE_FIRST });
     // what the graph takes beyond the pair's defaults: the shares of a larger set, and the frames' card when the clip is decoded tile by tile (ltxDecode)
     // a display card stores blocks and never computes: under stored compute the router runs its blocks on the card the pass is on
     const screen = compute === LTX_COMPUTE_STORED && placed ? placed.shares.find((s) => s.display && s.ditGib > 0) : null;
     const graphOpts = {
-      ...(placed ? { ditAllocation: placed.ditAllocation, teAllocation: placed.teAllocation, vaeDevice: placed.vaeDevice } : {}),
+      ...(placed ? { ditAllocation: placed.ditAllocation, teAllocation: keepResident ? keepResidentTe : placed.teAllocation, vaeDevice: placed.vaeDevice } : {}),
+      ...(keepResident ? { keepResident: true } : {}),
       ...(decode.mode === "cards" ? { decodeFramesDevice: decode.framesDevice, ...(decode.decodeDevices.length ? { decodeDevices: decode.decodeDevices.join(",") } : {}) } : {}),
       ...(attention !== LTX25_ATTENTION_PYTORCH ? { attention } : {}),
       ...(compute === LTX_COMPUTE_STORED ? { computeOnCards: true, ...(screen ? { computeSkip: screen.device } : {}) } : {}),
@@ -1505,7 +1572,7 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
       : "";
     if (placed) {
       const share = (s) => `${s.display ? "display card, storage" : s.card === pair.compute ? "compute" : "storage"} ${s.device} = idx ${s.card.index} ${s.card.name} (${(s.card.totalMiB / 1024).toFixed(1)} GiB, ${s.card.uuid.slice(0, 12)}${widths.get(s.card.uuid.toLowerCase()) ? `, ${widths.get(s.card.uuid.toLowerCase())} PCIe lanes` : ""}): ${s.ditGib.toFixed(1)} GiB of the DiT${s.vaes ? " and both VAEs" : ""}`;
-      say(`ltx25-placement: multicard on ${source}, ${placed.shares.length} cards: ${placed.shares.map(share).join("; ")}; DiT split ${placed.ditAllocation}; text encoder split ${placed.teAllocation}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
+      say(`ltx25-placement: multicard on ${source}, ${placed.shares.length} cards: ${placed.shares.map(share).join("; ")}; DiT split ${placed.ditAllocation}; text encoder split ${keepResident ? keepResidentTe : placed.teAllocation}, ${keepResident ? "kept resident on the cards (warm residency)" : "released from the cards after the prompt is encoded"}${decodeClause}${kernelClause}; ${computeChosen(pair)}`);
       return plan;
     }
     say(`ltx25-placement: multicard on ${source}: ${line("compute", LTX25_COMPUTE_DEVICE, pair.compute)}; ${line("storage", LTX25_STORAGE_DEVICE, pair.storage)}; ${residentGb} GiB of the DiT resident on the compute card; text encoder split ${LTX25_TE_ALLOCATION_DEFAULT}, released from the cards after the prompt is encoded${decodeClause}${kernelClause}; ${computeChosen(pair)}`);

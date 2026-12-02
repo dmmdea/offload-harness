@@ -28,7 +28,6 @@ package servingcfg
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -38,8 +37,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Pin is one model's placement as the serving config states it: its pin elements, or why it has none
@@ -100,15 +97,9 @@ var parsed atomic.Int64
 
 func parse(b []byte) (Snapshot, error) {
 	parsed.Add(1)
-	var doc struct {
-		Models map[string]struct {
-			Aliases []string `yaml:"aliases"`
-			Env     []string `yaml:"env"`
-			Proxy   string   `yaml:"proxy"`
-		} `yaml:"models"`
-	}
-	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return Snapshot{}, fmt.Errorf("not parseable YAML: %w", err)
+	doc, err := ParseSwapYAML(b)
+	if err != nil {
+		return Snapshot{}, err
 	}
 	out := map[string]Pin{}
 	ids := make([]string, 0, len(doc.Models))

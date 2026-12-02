@@ -79,7 +79,7 @@ import { planMulticard, checkComfyDevices, portNote, createOomWatch, MULTICARD_W
 // NEXT token as its value: a trailing --fast (the harness appends it after --hero) read
 // as undefined and silently rendered the native recipe, and a --fast followed by
 // --upscale-model swallowed that flag and turned its model name into a positional.
-export const BOOL_FLAGS = Object.freeze(["no-lock", "keep-comfy", "hero", "fast"]);
+export const BOOL_FLAGS = Object.freeze(["no-lock", "keep-comfy", "hero", "fast", "ltx-keep-resident"]);
 
 // parseArgs splits argv into positionals + flags; BOOL_FLAGS are true when present, every
 // other --flag takes the next token as its value.
@@ -544,8 +544,10 @@ export function planRun(argv, { env = process.env, comfyDir = COMFY_DIR, planFn 
   const api = comfyApi(flags.api, multicard ? multicard.env : env);
   // the CALLER's env: multicard.env now carries the derived COMFY_API, which would read as a port the caller gave
   const note = multicard ? portNote(flags, env, api) : "";
+  const keepResident = !!(multicard && multicard.ltx && multicard.ltx.keepResident);
   const slot = {
-    noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api, reserveVram: flags["reserve-vram"],
+    noLock: flags["no-lock"], keepComfy: flags["keep-comfy"] || keepResident, comfyManaged: true, api, reserveVram: flags["reserve-vram"],
+    ...(keepResident ? { warm: true } : {}),
     family: familySignature("video-" + (flags.model || "wan"), flags.transformer || flags["high-unet"]),
     ...(multicard ? { launch: multicard.launch, instanceEnv: multicard.env } : {}),
   };

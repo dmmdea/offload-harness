@@ -32,7 +32,7 @@ import (
 	"strings"
 	"unicode"
 
-	"gopkg.in/yaml.v3"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 )
 
 // maxCombos bounds one set's expansion. A cartesian product of alternatives
@@ -121,40 +121,10 @@ func (e Eviction) Describe(model string) string {
 	return fmt.Sprintf("model=%s set=%s evict=[%s] target=[%s] cost=%d", model, e.Set, strings.Join(e.Evicted, " "), strings.Join(e.Target, " "), e.Cost)
 }
 
-// residencyDoc is the SLICE of a llama-swap config this package reads. Every
-// other key is ignored (yaml.v3 decodes unknown keys silently), so a config
-// that grows fields every release still parses.
-type residencyDoc struct {
-	Models map[string]struct {
-		Aliases []string `yaml:"aliases"`
-	} `yaml:"models"`
-	Matrix  *matrixDoc          `yaml:"matrix"`
-	Groups  map[string]groupDoc `yaml:"groups"`
-	Routing struct {
-		Router struct {
-			Use      string `yaml:"use"`
-			Settings struct {
-				Matrix *matrixDoc          `yaml:"matrix"`
-				Groups map[string]groupDoc `yaml:"groups"`
-			} `yaml:"settings"`
-		} `yaml:"router"`
-	} `yaml:"routing"`
-}
-
-type matrixDoc struct {
-	Vars       map[string]string `yaml:"vars"`
-	EvictCosts map[string]int    `yaml:"evict_costs"`
-	Sets       map[string]string `yaml:"sets"`
-}
-
-// groupDoc's swap and exclusive are pointers because llama-swap defaults BOTH
-// to true: an absent key and an explicit false must stay distinguishable.
-type groupDoc struct {
-	Swap       *bool    `yaml:"swap"`
-	Exclusive  *bool    `yaml:"exclusive"`
-	Persistent bool     `yaml:"persistent"`
-	Members    []string `yaml:"members"`
-}
+type (
+	matrixDoc = servingcfg.MatrixConfig
+	groupDoc  = servingcfg.GroupConfig
+)
 
 func fold(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
@@ -163,9 +133,9 @@ func fold(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 // set reference, a malformed expression) — the configs llama-swap itself
 // refuses to load — and the caller must treat co-residency as unknown.
 func ParseResidency(text []byte) (Residency, error) {
-	var doc residencyDoc
-	if err := yaml.Unmarshal(text, &doc); err != nil {
-		return Residency{}, fmt.Errorf("serving config is not parseable YAML: %w", err)
+	doc, err := servingcfg.ParseSwapYAML(text)
+	if err != nil {
+		return Residency{}, fmt.Errorf("serving config is %w", err)
 	}
 	r := Residency{canon: map[string]string{}}
 	// Ids first, aliases second: an id always names its own model, even when
