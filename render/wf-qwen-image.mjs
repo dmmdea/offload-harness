@@ -39,7 +39,7 @@
 // caller picks a preset; QWEN_IMAGE_PRESETS is the source of truth for the
 // pairing (template widgets: full = 50/4, lightning4 = 4/1 + LoRA).
 
-import { findRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 /** Sampler settings that go with each base/LoRA combination (template widgets). */
 export const QWEN_IMAGE_PRESETS = {
@@ -65,7 +65,7 @@ export function buildQwenImage({
   filenamePrefix = "render",
   // placement: "single" (default, the graph that always was) | "multicard" (the card-only recipe for the Q5_1 GGUF, two cards, no host RAM;
   // render/multicard-recipes.mjs). residentGb overrides the recipe's share of the DiT on the compute card; the single placement ignores it.
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (!prompt) throw new Error("buildQwenImage: prompt is required");
   if (!unet) throw new Error("buildQwenImage: unet is required");
@@ -95,8 +95,9 @@ export function buildQwenImage({
   if (!PLACEMENTS.includes(placement)) {
     throw new Error(`buildQwenImage: placement must be ${PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   }
-  const recipe = placement === "multicard" ? findRecipe({ route: "image", family: "qwen-image", unet, clip }) : null;
-  const g = recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb }) : {
+  const isPlaced = placement === "multicard" || placement === "auto";
+  const recipe = isPlaced ? (placement === "auto" ? dynamicRecipe : findRecipe)({ route: "image", family: "qwen-image", unet, clip }) : null;
+  const g = recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb, ditAllocation, vaeDevice }) : {
     "1": isGGUF
       ? { class_type: "UnetLoaderGGUF", inputs: { unet_name: unet } }
       : { class_type: "UNETLoader", inputs: { unet_name: unet, weight_dtype: "default" } },

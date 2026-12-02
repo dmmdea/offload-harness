@@ -63,8 +63,8 @@ export const WAN_DECODE_DEFAULT = "tiled";
 // sits on the cut and was never read, so which side it lands on is not claimed: pin plain or tiled there.
 export const WAN_PLAIN_DECODE_MIN_VRAM_BYTES = 12 * 1024 ** 3;
 
-export const WAN_PLACEMENTS = Object.freeze(["single", "multicard"]);
-// single is today's graph; multicard is the card-only placement and needs the two cards of a lease (render/wan-multicard.mjs).
+export const WAN_PLACEMENTS = Object.freeze(["single", "multicard", "auto"]);
+// single is 1-card; multicard is strict card-only; auto is dynamic 1..N card VRAM-driven placement.
 export const WAN_PLACEMENT_DEFAULT = "single";
 // GiB of each expert that stays on the compute card in the multicard placement: the measured split on two 16 GB cards at the
 // film's geometry (compute card 15.18 GiB, storage card 10.86 GiB at the peak of the film-size run). More resident weight is faster and
@@ -141,7 +141,7 @@ export function buildWan22I2V({
   if (!WAN_PLACEMENTS.includes(placement)) {
     throw new Error(`buildWan22I2V: placement must be ${WAN_PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   }
-  const multicard = placement === "multicard";
+  const multicard = placement === "multicard" || placement === "auto";
   void hero; // accepted, ignored: the native path is the default
   const useLora = !!fast;
   if (multicard) {

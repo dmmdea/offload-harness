@@ -82,6 +82,7 @@ const (
 	needPooled                     // the cards a pool's keys name
 	needDeclared                   // cards the operator declared (run-graph `devices`)
 	needMulticard                  // two of the box's non-display cards (LTX-2.5 video: two to four), leased as a set (imagegen_placement / gen_edit_placement / musicgen_placement: multicard)
+	needDynamic                    // dynamic 1..N card VRAM-driven placement (*_placement: auto; free cards first, no hardcoded caps)
 )
 
 // mediaNeed is what one media call asks of the GPU.
@@ -124,6 +125,8 @@ type mediaNeed struct {
 	Refusal string
 	// Row is the card-only recipe the binding matched (needMulticard, nil = none), kept so forCanvas can hold the request's canvas to the row's cap.
 	Row *mediacap.MulticardRow
+	// DynamicModelGiB is the estimated working VRAM (weights + dynamic activations) for needDynamic.
+	DynamicModelGiB float64
 	// OffDisplay marks a whole-node call whose worker starts no ComfyUI and computes on ONE CUDA device (sd.cpp, the
 	// Chatterbox voice worker): its children are shown only the non-display cards unless the display card would take an
 	// undeclared job now (offDisplayEnv). A route that drives ComfyUI never sets it: the default instance's --cuda-device
@@ -361,8 +364,15 @@ func declaredNeed(devices []string, token string) mediaNeed {
 
 // imageNeed is the need of the image-generation route (and its batch) for the resolved binding.
 func imageNeed(cfg config.Config, token string) mediaNeed {
+	return imageNeedFor(cfg, token, nil)
+}
+
+func imageNeedFor(cfg config.Config, token string, params map[string]any) mediaNeed {
 	fam, quant := imageFootprintKey(cfg)
 	foot := footKey{fam, quant, "image-gen"}
+	if cfg.ImageAuto() {
+		return dynamicMediaNeed(hostneed.RouteImage, cfg, token, params).withFootprint(foot)
+	}
 	if cfg.ImageMulticard() {
 		// The card-only placement ignores the pool keys and the pin: the pair is the lease's (mediamulticard.go).
 		return multicardNeed(hostneed.RouteImage, cfg, token).withFootprint(foot)
@@ -375,9 +385,16 @@ func imageNeed(cfg config.Config, token string) mediaNeed {
 
 // editNeed is the need of the generative-edit route for the resolved binding.
 func editNeed(cfg config.Config, token string) mediaNeed {
+	return editNeedFor(cfg, token, nil)
+}
+
+func editNeedFor(cfg config.Config, token string, params map[string]any) mediaNeed {
 	// The key runEditImageGenerative's sampling hook records under, so calibratedRAM reads the renders of this same binding.
 	fam, quant := editFootprintKey(cfg)
 	foot := footKey{fam, quant, editFootprintTask}
+	if cfg.EditAuto() {
+		return dynamicMediaNeed(hostneed.RouteEdit, cfg, token, params).withFootprint(foot)
+	}
 	if cfg.EditMulticard() {
 		return multicardNeed(hostneed.RouteEdit, cfg, token).withFootprint(foot)
 	}
@@ -389,6 +406,9 @@ func musicNeed(cfg config.Config, token string) mediaNeed {
 	// The key the music door's sampling hook records under (runAudioGenerate), so calibratedRAM reads the renders of this same placement.
 	fam, quant := musicFootprintKey(cfg)
 	foot := footKey{fam, quant, "audio-gen"}
+	if cfg.MusicAuto() {
+		return dynamicMediaNeed(hostneed.RouteMusic, cfg, token, nil).withFootprint(foot)
+	}
 	if cfg.MusicMulticard() {
 		return multicardNeed(hostneed.RouteMusic, cfg, token).withFootprint(foot)
 	}
@@ -423,12 +443,19 @@ func voiceCardEnv(g mediaGrant) []string {
 	return []string{"CUDA_VISIBLE_DEVICES=" + g.Card.UUID, "CUDA_DEVICE_ORDER=PCI_BUS_ID"}
 }
 
-// videoNeed is the need of the video route: pooled, or a single card like image generation.
+// videoNeed is the need of the video route: dynamic auto, multicard, pooled, or single card.
 func videoNeed(cfg config.Config, token, renderFamily string, over hostneed.VideoOverrides) mediaNeed {
+	return videoNeedFor(cfg, token, renderFamily, over, nil)
+}
+
+func videoNeedFor(cfg config.Config, token, renderFamily string, over hostneed.VideoOverrides, params map[string]any) mediaNeed {
 	// The key the video route's sampling hook records under (runGenerateVideo): the family that renders and the
 	// quant of the binding it renders with.
 	fb := cfg.ResolveVideoFamilyBinding(renderFamily)
 	foot := footKey{videoFootprintFamily(renderFamily), videoFootprintQuant(fb, renderFamily), "video-gen"}
+	if fb.WanAuto() {
+		return dynamicVideoNeed(cfg, token, renderFamily, over, fb, params).withFootprint(foot)
+	}
 	if cardOnlyVideo(fb, renderFamily) {
 		// The card-only Wan and LTX-2.5 placement ignores the pool keys and the pin: the pair is the lease's (mediamulticard.go).
 		return videoMulticardNeed(cfg, token, renderFamily, over, fb).withFootprint(foot)
@@ -439,9 +466,15 @@ func videoNeed(cfg config.Config, token, renderFamily string, over hostneed.Vide
 	return singleCardNeed(cfg, token).declaresRAM(videoRAM(cfg, renderFamily, over)).withFootprint(foot)
 }
 
-// animateNeed is the need of the animate route (WAN-Animate-2 on ComfyUI): two cards under the card-only placement (animategen_placement: multicard, mediamulticard.go),
-// else one card like image generation. The placement is a node's own config and never part of the recipe row the fleet advertises (mediacap.AnimateRowName: name and files).
+// animateNeed is the need of the animate route (WAN-Animate-2 on ComfyUI).
 func animateNeed(cfg config.Config, token string) mediaNeed {
+	return animateNeedFor(cfg, token, nil)
+}
+
+func animateNeedFor(cfg config.Config, token string, params map[string]any) mediaNeed {
+	if cfg.AnimateAuto() {
+		return dynamicMediaNeed(hostneed.RouteAnimate, cfg, token, params)
+	}
 	if cfg.AnimateMulticard() {
 		// The card-only placement ignores the pin: the pair is the lease's.
 		return animateMulticardNeed(cfg, token)
@@ -456,9 +489,12 @@ type mediaGrant struct {
 	// Card and API are set when the call runs in the ComfyUI instance bound to one card.
 	Card *gpuprobe.Card
 	API  string
-	// Devices are the lease ids of the cards a card-only call (needMulticard) runs on (two, or up to four for LTX-2.5), sorted. Set only when the grant holds that set, so the answer
-	// of every other call names no cards; the image, edit and batch answers carry them as "devices", the key the queued answer already uses.
+	// Devices are the lease ids of the cards a card-only call (needMulticard/needDynamic) runs on, sorted.
 	Devices []string
+	// Placement is the dynamically resolved placement for needDynamic ("single" or "auto"); "" for non-dynamic calls.
+	Placement string
+	// DisplayStorageGiB, when > 0, is the bounded GiB share the idle display card may store (Law L6).
+	DisplayStorageGiB float64
 	// HostRAMDeclared says the call's need declares host RAM for its lease (mediaNeed.RAM or RAMPair is set), HostRAMGiB is the touched figure it
 	// declared (0 is a real value: a card-only call on Linux) and HostRAMCommitGiB the commit figure its estimate stated (0 = none stated, the
 	// lease then takes the touched figure as its commit). The answer carries them (name); a call that declares none says nothing of host RAM.
@@ -603,7 +639,9 @@ type mediaPlan struct {
 	auto     bool     // the allocator picks the card
 	ids      []string // the cards, when fixed (lease ids)
 	instance bool     // run in the per-card instance of ids[0]
-	pair     bool     // ids are the card-only placement's named non-display cards (needMulticard: two, or up to four for LTX-2.5), which the call's answer names
+	pair              bool    // ids are the card-only placement's named cards, which the call's answer names
+	dynamicPlacement  string  // resolved placement for needDynamic ("single" or "auto")
+	displayStorageGiB float64 // bounded idle display card storage share (Law L6)
 }
 
 // planMedia turns a need into a plan. cards is the card table (nil when it could not be read).
@@ -1017,7 +1055,19 @@ func (p *Pipeline) acquireCardScoped(ctx context.Context, reason string, ttl, wa
 		return mediaGrant{}, false, "", nil // the legacy path reports the open error, or runs as before
 	}
 	cards, _, terr := p.alloc.CardTable(ctx, p.cfg)
-	plan, perr := planMedia(need, cards, terr)
+	var plan mediaPlan
+	var perr error
+	if need.Kind == needDynamic {
+		if terr != nil || len(cards) == 0 {
+			plan = mediaPlan{whole: true, dynamicPlacement: config.PlacementSingle}
+		} else {
+			busy := p.busyCardSet(ctx, m, cards)
+			dispOK, dispCap := p.dynamicDisplayAllowed(cards)
+			plan = planDynamic(need, cards, busy, dispOK, dispCap)
+		}
+	} else {
+		plan, perr = planMedia(need, cards, terr)
+	}
 	if perr != nil {
 		return mediaGrant{}, true, "", perr
 	}
@@ -1583,7 +1633,7 @@ func (p *Pipeline) grantCards(ctx context.Context, m *gpulease.Manager, lease *g
 	}
 	// The card is ours from here: the call's PAIR card turns running.
 	core.MarkWorking(ctx)
-	g := mediaGrant{Env: p.mediaGrantEnv(lease, ids, unload), Release: release, HostRAMDeclared: declares, HostRAMGiB: d.declared, HostRAMCommitGiB: d.commit}
+	g := mediaGrant{Env: p.mediaGrantEnv(lease, ids, unload), Release: release, HostRAMDeclared: declares, HostRAMGiB: d.declared, HostRAMCommitGiB: d.commit, Placement: plan.dynamicPlacement, DisplayStorageGiB: plan.displayStorageGiB}
 	if plan.pair {
 		g.Devices = append([]string(nil), ids...)
 	}
@@ -1638,6 +1688,9 @@ func (p *Pipeline) acquireInherited(ctx context.Context, inherited []string, wai
 		if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
 			held = append(held, id)
 		}
+	}
+	if need.Kind == needDynamic {
+		return p.acquireInheritedDynamic(ctx, inherited, held, wait, need)
 	}
 	if need.Kind == needMulticard {
 		return p.acquireInheritedPair(ctx, inherited, held, wait, need)

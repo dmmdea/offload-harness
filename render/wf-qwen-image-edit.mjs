@@ -50,7 +50,7 @@
 // overridden" into a plausible-looking ruin — it is either the size you asked for or
 // the size the seat caps you at.
 
-import { findRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 /**
  * Ceiling on the edit canvas when the caller does not name one.
@@ -128,7 +128,7 @@ export function buildQwenImageEdit({
   filenamePrefix = "edit",
   // placement: "single" (default, the graph that always was) | "multicard" (the card-only recipe for the fp8mixed or Q5_1 GGUF DiT, two
   // cards, no host RAM; render/multicard-recipes.mjs). residentGb overrides the recipe's share of the DiT on the compute card.
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (!image) throw new Error("buildQwenImageEdit: image (staged input filename) is required");
   if (!prompt) throw new Error("buildQwenImageEdit: prompt is required");
@@ -154,9 +154,10 @@ export function buildQwenImageEdit({
   if (!PLACEMENTS.includes(placement)) {
     throw new Error(`buildQwenImageEdit: placement must be ${PLACEMENTS.join("|")}, got ${JSON.stringify(placement)}`);
   }
-  const recipe = placement === "multicard" ? findRecipe({ route: "edit", family: "qwen-image-edit-2511", unet, clip }) : null;
+  const isPlaced = placement === "multicard" || placement === "auto";
+  const recipe = isPlaced ? (placement === "auto" ? dynamicRecipe : findRecipe)({ route: "edit", family: "qwen-image-edit-2511", unet, clip }) : null;
   const g = {
-    ...(recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb }) : {
+    ...(recipe ? multicardLoaders(recipe, { unet, clip, vae, residentGb, ditAllocation, vaeDevice }) : {
       "1": isGGUF
         ? { class_type: "UnetLoaderGGUF", inputs: { unet_name: unet } }
         : { class_type: "UNETLoader", inputs: { unet_name: unet, weight_dtype: "default" } },

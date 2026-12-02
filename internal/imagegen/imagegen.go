@@ -70,9 +70,11 @@ type Model struct {
 	// Upsampler is imagegen_upsampler on the ComfyUI engine: BFL's prompt-upsampler file, which the flux3-klein graph runs in-graph before
 	// the render (--upsampler). "" emits nothing: the prompt renders verbatim. Other families never read it.
 	Upsampler string
-	// Placement is imagegen_placement: "multicard" asks the runner for the card-only recipe on the two cards of the lease (--placement multicard,
-	// render/multicard-image.mjs); "" and "single" emit nothing, so a box that binds none renders exactly what it rendered.
+	// Placement is imagegen_placement: "multicard" asks the runner for the strict card-only recipe, "auto" asks for
+	// dynamic VRAM-driven 1..N card placement (--placement auto); "" and "single" emit nothing.
 	Placement string
+	// DisplayStorageGiB, when > 0, passes --display-gb N so an idle display card may contribute bounded storage.
+	DisplayStorageGiB float64
 	// Launch is this binding's ComfyUI launch profile (env for the runner). The
 	// pipeline decides it — it knows whether the binding pools, and a pooled seat's
 	// placement belongs to its pool keys, never to a device pin.
@@ -277,15 +279,26 @@ func bindingArgs(m Model) []string {
 	if m.Upsampler != "" {
 		args = append(args, "--upsampler", m.Upsampler)
 	}
-	if multicard(m.Placement) {
-		args = append(args, "--placement", "multicard")
+	if p := placedMode(m.Placement); p != "" {
+		args = append(args, "--placement", p)
+	}
+	if m.DisplayStorageGiB > 0 {
+		args = append(args, "--display-gb", strconv.FormatFloat(m.DisplayStorageGiB, 'f', 1, 64))
 	}
 	return args
 }
 
-// multicard reports the placement word that asks the runner for the card-only recipe. The cards are the lease's (GPU_LEASE_DEVICES): the harness never
-// names them on the command line.
-func multicard(placement string) bool { return strings.TrimSpace(placement) == "multicard" }
+// placedMode returns the placement flag value ("multicard" or "auto") to pass to the runner, or "" for single/unset.
+func placedMode(placement string) string {
+	switch strings.TrimSpace(placement) {
+	case "multicard":
+		return "multicard"
+	case "auto":
+		return "auto"
+	default:
+		return ""
+	}
+}
 
 // paramTrue reads a boolean request param the way every door delivers it: a JSON
 // bool, or the strings a CLI/fleet payload may carry.
@@ -511,8 +524,10 @@ type EditModel struct {
 	// Schedule is the 2.1 edit graph's sigma schedule ("comfy" | "turbo"; "" = the
 	// builder default, comfy). The 2511 graph never reads it.
 	Schedule string
-	// Placement is gen_edit_placement: "multicard" asks the runner for the card-only recipe (--placement multicard); "" and "single" emit nothing.
+	// Placement is gen_edit_placement: "multicard" or "auto"; "" and "single" emit nothing.
 	Placement string
+	// DisplayStorageGiB, when > 0, passes --display-gb N for idle display card storage.
+	DisplayStorageGiB float64
 	Launch    ComfyLaunch
 }
 
@@ -615,8 +630,11 @@ func editArgs(out, image, prompt string, params map[string]any, m EditModel) []s
 	if paramTrue(params["transparent"]) {
 		args = append(args, "--transparent", "1")
 	}
-	if multicard(m.Placement) {
-		args = append(args, "--placement", "multicard")
+	if p := placedMode(m.Placement); p != "" {
+		args = append(args, "--placement", p)
+	}
+	if m.DisplayStorageGiB > 0 {
+		args = append(args, "--display-gb", strconv.FormatFloat(m.DisplayStorageGiB, 'f', 1, 64))
 	}
 	return args
 }

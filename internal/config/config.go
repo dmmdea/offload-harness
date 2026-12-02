@@ -3529,14 +3529,29 @@ func (c Config) ImageMulticard() bool {
 	return strings.TrimSpace(c.ImageGenPlacement) == PlacementMulticard
 }
 
+// ImageAuto reports an image binding that asks for dynamic VRAM-driven card placement (imagegen_placement: auto).
+func (c Config) ImageAuto() bool {
+	return strings.TrimSpace(c.ImageGenPlacement) == PlacementAuto
+}
+
 // EditMulticard reports an edit binding that asks for the card-only placement (gen_edit_placement: multicard).
 func (c Config) EditMulticard() bool {
 	return strings.TrimSpace(c.GenEditPlacement) == PlacementMulticard
 }
 
+// EditAuto reports an edit binding that asks for dynamic VRAM-driven card placement (gen_edit_placement: auto).
+func (c Config) EditAuto() bool {
+	return strings.TrimSpace(c.GenEditPlacement) == PlacementAuto
+}
+
 // MusicMulticard reports a music binding that asks for the card-only placement (musicgen_placement: multicard).
 func (c Config) MusicMulticard() bool {
 	return strings.TrimSpace(c.MusicGenPlacement) == PlacementMulticard
+}
+
+// MusicAuto reports a music binding that asks for dynamic VRAM-driven card placement (musicgen_placement: auto).
+func (c Config) MusicAuto() bool {
+	return strings.TrimSpace(c.MusicGenPlacement) == PlacementAuto
 }
 
 // AnimateMulticard reports an animate binding that asks for the card-only placement (animategen_placement: multicard). The sd.cpp engine is another
@@ -3545,10 +3560,17 @@ func (c Config) AnimateMulticard() bool {
 	return strings.TrimSpace(c.AnimateGenPlacement) == PlacementMulticard && c.AnimateGenEngine != EngineSdcpp
 }
 
-// The values of imagegen_placement, gen_edit_placement, musicgen_placement, videogen_placement and animategen_placement: "" and "single" are the one-card lease every box has always taken.
+// AnimateAuto reports an animate binding that asks for dynamic VRAM-driven card placement (animategen_placement: auto).
+func (c Config) AnimateAuto() bool {
+	return strings.TrimSpace(c.AnimateGenPlacement) == PlacementAuto && c.AnimateGenEngine != EngineSdcpp
+}
+
+// The values of imagegen_placement, gen_edit_placement, musicgen_placement, videogen_placement and animategen_placement:
+// "" and "single" are one-card; "multicard" is strict card-only placement; "auto" dynamically sizes 1..N cards (preferring free cards and adapting to any job size).
 const (
 	PlacementSingle    = "single"
 	PlacementMulticard = "multicard"
+	PlacementAuto      = "auto"
 )
 
 // warnAnimateBindingTo carries the animate seat's traps: the card-only placement is a ComfyUI placement of the int8 WAN-Animate-2 DiT, and it needs the lease to

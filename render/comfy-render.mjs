@@ -61,7 +61,7 @@ import { familySignature } from "./comfy-family.mjs";
 import { COMFY_DIR, comfyApi, comfyLogCursor } from "./comfy-lifecycle.mjs";
 import { assertNodeClasses } from "./comfy-nodes.mjs";
 import { planImageMulticard, lifecycleOptions, verifyImagePlacement, imagePlacementMode, beginPlacedWatch, settlePlacedRun } from "./multicard-image.mjs";
-import { findRecipe, canvasRefusal, RecipeRefusal } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, canvasRefusal, RecipeRefusal } from "./multicard-recipes.mjs";
 import { buildHiDreamO1 } from "./wf-hidream-o1.mjs";
 import { buildKrea2 } from "./wf-krea2.mjs";
 import { buildQwenImage, QWEN_IMAGE_PRESETS } from "./wf-qwen-image.mjs";
@@ -137,11 +137,17 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
   try { placement = imagePlacementMode(flags); } catch (e) { throw new UsageError("error: " + e.message); }
   let residentGb;
   let recipe;
-  if (placement === "multicard") {
+  if (placement === "auto" && !multicard) {
+    // Dynamic auto fell back to single-card (e.g. 1 GPU or small job).
+    placement = "single";
+  }
+  if (placement === "multicard" || placement === "auto") {
     if (flags.graph) throw new UsageError("error: --placement multicard places the graphs this runner builds; --graph posts your own workflow, which it does not touch");
     if (!multicard) throw new UsageError("error: --placement multicard needs the plan the runner makes before it builds a graph (the two cards and their launch); a direct call of buildRenderGraph has none");
     try {
-      recipe = findRecipe({ route: "image", family: flags.family, unet: flags.ckpt || env.COMFY_CKPT, clip: flags.clip });
+      recipe = placement === "auto"
+        ? (multicard.recipe || dynamicRecipe({ route: "image", family: flags.family, unet: flags.ckpt || env.COMFY_CKPT, clip: flags.clip }))
+        : findRecipe({ route: "image", family: flags.family, unet: flags.ckpt || env.COMFY_CKPT, clip: flags.clip });
     } catch (e) {
       if (e instanceof RecipeRefusal) throw new UsageError("error: " + e.message);
       throw e;
@@ -220,7 +226,7 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
       poolCompute: flags["pool-compute"] || undefined,
       poolDonor: flags["pool-donor"] || undefined,
       width, height, seed,
-      ...(placement === "multicard" ? { placement, residentGb } : {}),
+      ...(placement === "multicard" || placement === "auto" ? { placement, residentGb, ditAllocation: multicard?.ditAllocation, vaeDevice: multicard?.vaeDevice } : {}),
     });
   } else if (flags.family === "qwen-image" || flags.family === "qwen-image-fast") {
     // Model-family-correct graph: Qwen-Image 2512 is an SD3-latent DiT whose text
@@ -272,7 +278,7 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
       sampler: flags.sampler || undefined, scheduler: flags.scheduler || undefined,
       shift: flags.shift != null ? Number(flags.shift) : undefined,
       width, height, seed,
-      ...(placement === "multicard" ? { placement, residentGb } : {}),
+      ...(placement === "multicard" || placement === "auto" ? { placement, residentGb, ditAllocation: multicard?.ditAllocation, vaeDevice: multicard?.vaeDevice } : {}),
     });
   } else if (flags.family === "qwen-image-2.1") {
     // Qwen-Image-2.1 (wf-qwen-image-21.mjs): a different model from 2512 — Qwen3-VL-8B
@@ -322,7 +328,7 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
       sampler: flags.sampler || undefined, scheduler: flags.scheduler || undefined,
       schedule, transparent,
       width, height, seed,
-      ...(placement === "multicard" ? { placement, residentGb } : {}),
+      ...(placement === "multicard" || placement === "auto" ? { placement, residentGb, ditAllocation: multicard?.ditAllocation, vaeDevice: multicard?.vaeDevice } : {}),
     });
   } else if (flags.family === "flux3-klein") {
     // FLUX 3 Image Klein (wf-flux3-klein.mjs): Qwen3-VL-4B encoder (CLIP type "flux3"), FLUX.2 VAE, 16 steps / cfg 1 on the
@@ -358,7 +364,7 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
         cfg: flags.cfg != null ? Number(flags.cfg) : undefined,
         sampler: flags.sampler || undefined, scheduler: flags.scheduler || undefined,
         width, height, seed,
-        ...(placement === "multicard" ? { placement, residentGb } : {}),
+        ...(placement === "multicard" || placement === "auto" ? { placement, residentGb, ditAllocation: multicard?.ditAllocation, vaeDevice: multicard?.vaeDevice } : {}),
       });
     } catch (e) {
       // a recipe refusal or a builder guard (a GGUF DiT, a bad size) is the caller's binding, refused before any ComfyUI work
@@ -394,9 +400,8 @@ export function buildRenderGraph({ pos, flags, env = process.env, random = Math.
     };
     if (!builtinVAE) graph["10"] = { class_type: "VAELoader", inputs: { vae_name: vae } };
   }
-  // The card-only recipe's canvas cap (multicard-recipes.json maxPixels), judged on the size that will actually render, a family default included: every
-  // path to a card-only render passes here, one job of a --batch as well as a single call.
-  if (recipe) {
+  // The strict card-only recipe's canvas cap (multicard-recipes.json maxPixels); skipped under dynamic --placement auto which scales activations & residentGb instead.
+  if (recipe && placement === "multicard") {
     const tooBig = canvasRefusal(recipe, width, height);
     if (tooBig) throw new UsageError("error: " + tooBig);
   }

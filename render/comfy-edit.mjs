@@ -40,7 +40,7 @@ import { familySignature } from "./comfy-family.mjs";
 import { COMFY_DIR, comfyApi, comfyLogCursor } from "./comfy-lifecycle.mjs";
 import { assertNodeClasses } from "./comfy-nodes.mjs";
 import { planImageMulticard, lifecycleOptions, verifyImagePlacement, imagePlacementMode, beginPlacedWatch, settlePlacedRun } from "./multicard-image.mjs";
-import { findRecipe, RecipeRefusal } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, RecipeRefusal } from "./multicard-recipes.mjs";
 import { stagedInputName } from "./comfy-input.mjs";
 import { buildQwenImageEdit, QWEN_EDIT_PRESETS, resolveEditMegapixels } from "./wf-qwen-image-edit.mjs";
 import {
@@ -108,10 +108,15 @@ export function planEdit({ pos, flags, refs = [], env = process.env, measure = (
   let placementMode;
   try { placementMode = imagePlacementMode(flags); } catch (e) { throw new UsageError("error: " + e.message); }
   let recipe = null;
-  if (placementMode === "multicard") {
+  if (placementMode === "auto" && !multicard) {
+    placementMode = "single";
+  }
+  if (placementMode === "multicard" || placementMode === "auto") {
     if (!multicard) throw new UsageError("error: --placement multicard needs the plan the runner makes before it builds a graph (the two cards and their launch); a direct call of planEdit has none");
     try {
-      recipe = findRecipe({ route: "edit", family, unet, clip: flags.clip });
+      recipe = placementMode === "auto"
+        ? (multicard.recipe || dynamicRecipe({ route: "edit", family, unet, clip: flags.clip }))
+        : findRecipe({ route: "edit", family, unet, clip: flags.clip });
     } catch (e) {
       if (e instanceof RecipeRefusal) throw new UsageError("error: " + e.message);
       throw e;
@@ -150,7 +155,7 @@ export function planEdit({ pos, flags, refs = [], env = process.env, measure = (
     // The card-only recipe's peaks are scaled to a canvas of at most recipe.maxMegapixels. resolveEditMegapixels holds a canvas it derives from the source to the
     // cap itself, but honours a pinned one verbatim, and a pinned canvas above the cap is one no peak was measured or scaled for: on a 16 GB card it is the
     // out-of-memory with both cards held. Refused here, before anything is started.
-    if (recipe && recipe.maxMegapixels > 0 && megapixels > recipe.maxMegapixels) {
+    if (recipe && placementMode === "multicard" && recipe.maxMegapixels > 0 && megapixels > recipe.maxMegapixels) {
       const via = flags.megapixels ? `--megapixels ${flags.megapixels}` : `COMFY_EDIT_MEGAPIXELS ${env.COMFY_EDIT_MEGAPIXELS} (gen_edit_megapixels reaches the runner as --megapixels)`;
       throw new UsageError(`error: ${via} pins a ${megapixels} MP edit canvas, and the card-only recipe ${recipe.id} is scaled to at most ${recipe.maxMegapixels.toFixed(1)} MP (its compute card holds ${recipe.activationsGiB} GiB of activations there, and a larger canvas needs more than the two cards have left): pin ${recipe.maxMegapixels.toFixed(1)} or less, or drop --placement multicard; nothing was started`);
     }
@@ -172,7 +177,7 @@ export function planEdit({ pos, flags, refs = [], env = process.env, measure = (
         scheduler: flags.scheduler || undefined,
         shift: Number(flags.shift || 0) || undefined,
         seed: noise,
-        ...(recipe ? { placement: "multicard", residentGb: multicard.residentGb ?? undefined } : {}),
+        ...(recipe ? { placement: placementMode, residentGb: multicard.residentGb ?? undefined, ditAllocation: multicard.ditAllocation, vaeDevice: multicard.vaeDevice } : {}),
       }),
     };
   }
@@ -212,7 +217,7 @@ export function planEdit({ pos, flags, refs = [], env = process.env, measure = (
   // The card-only recipe's peaks are scaled to a DiT sequence of at most recipe.maxPixels: the target's latent plus every image's, one token per 16x16 pixels, so
   // (images + 1) grids of resolution squared (the target is counted twice, once as a reference and once as the latent). At --resolution 0 each image counts at its own
   // size rounded to 32, and an unreadable header cannot be counted: refused by name, not guessed. Refused here, before anything is started.
-  if (recipe && recipe.maxPixels > 0) {
+  if (recipe && placementMode === "multicard" && recipe.maxPixels > 0) {
     let pixels = 0;
     if (resolution > 0) pixels = (sources.length + 1) * resolution * resolution;
     else {
@@ -243,7 +248,7 @@ export function planEdit({ pos, flags, refs = [], env = process.env, measure = (
       steps, cfg,
       sampler: flags.sampler || undefined, scheduler: flags.scheduler || undefined,
       resolution, cacheDevice, cacheDtype, schedule, transparent, seed: noise,
-      ...(recipe ? { placement: "multicard", residentGb: multicard.residentGb ?? undefined } : {}),
+      ...(recipe ? { placement: placementMode, residentGb: multicard.residentGb ?? undefined, ditAllocation: multicard.ditAllocation, vaeDevice: multicard.vaeDevice } : {}),
     }),
   };
 }

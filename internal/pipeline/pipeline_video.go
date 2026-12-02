@@ -233,22 +233,23 @@ func (p *Pipeline) runGenerateVideo(ctx context.Context, req core.Request, meta 
 	// The host RAM this call declares is sized from the files the runner will load: the family's binding
 	// with the request's own `transformer` over it (the runner was just handed that file, above).
 	over := hostneed.VideoOverrides{Transformer: paramStr(req.Params, "transformer")}
-	grant, lerr := p.acquireMediaLease(ctx, "video-gen", timeout, p.gpuWait(), videoNeed(p.cfg, paramStr(req.Params, "waiter_token"), renderFamily, over).resumableBy(req))
+	grant, lerr := p.acquireMediaLease(ctx, "video-gen", timeout, p.gpuWait(), videoNeedFor(p.cfg, paramStr(req.Params, "waiter_token"), renderFamily, over, req.Params).resumableBy(req))
 	if lerr != nil {
 		return p.deferForLease(lerr, req.Task, meta, len(req.Input), start)
 	}
 	defer grant.Release()
-	// COMFY_WAIT_SEC aligns the render script's poll budget with the harness timeout
-	// (quality-first: the native recipe at 720p legitimately exceeds the script's old
-	// hardcoded ceiling; the Go timeout stays the hard stop).
-	// The device pin applies when NOT pooled (see comfyLaunch's doc comment): a pooled
-	// video seat is placed by its pool keys, and the 3x16 pool must compute on
-	// ComfyUI's default device (MultiGPU #220) — an un-pooled seat has no pool keys to
-	// place it and must not silently land on ComfyUI's default device instead, which
-	// on this box's enumeration is the display card.
+	if grant.Placement == config.PlacementAuto {
+		args = append(args, "--wan-placement", config.PlacementAuto)
+		if fb.WanResidentGB > 0 {
+			args = append(args, "--wan-resident-gb", strconv.FormatFloat(fb.WanResidentGB, 'f', -1, 64))
+		}
+		if grant.DisplayStorageGiB > 0 {
+			args = append(args, "--wan-display-gb", strconv.FormatFloat(grant.DisplayStorageGiB, 'f', 1, 64))
+		}
+	}
 	var env []string
-	if wanMulticard {
-		// two cards: no pin, no dynamic VRAM (the runner drops both for the launch anyway); the operator's extra args stay
+	if wanMulticard || grant.Placement == config.PlacementAuto {
+		// multi-card: no pin, no dynamic VRAM (the runner drops both for the launch anyway); the operator's extra args stay
 		env = append(append(p.genEnv(), multicardLaunch(p.cfg).Env()...), grant.Env...)
 	} else {
 		env = append(p.comfyGenEnvFor(grant, !p.cfg.VideoPooled()), grant.Env...)
@@ -393,14 +394,23 @@ func (p *Pipeline) runAnimateCharacter(ctx context.Context, req core.Request, me
 	}
 
 	timeout := time.Duration(p.cfg.AnimateGenTimeoutSec) * time.Second
-	grant, lerr := p.acquireMediaLease(ctx, "animate", timeout, p.gpuWait(), animateNeed(p.cfg, paramStr(req.Params, "waiter_token")).resumableBy(req))
+	grant, lerr := p.acquireMediaLease(ctx, "animate", timeout, p.gpuWait(), animateNeedFor(p.cfg, paramStr(req.Params, "waiter_token"), req.Params).resumableBy(req))
 	if lerr != nil {
 		return p.deferForLease(lerr, req.Task, meta, len(req.Input), start)
 	}
 	defer grant.Release()
+	if grant.Placement == config.PlacementAuto {
+		args = append(args, "--placement", config.PlacementAuto)
+		if p.cfg.AnimateGenResidentGB > 0 {
+			args = append(args, "--resident-gb", strconv.FormatFloat(p.cfg.AnimateGenResidentGB, 'f', -1, 64))
+		}
+		if grant.DisplayStorageGiB > 0 {
+			args = append(args, "--display-gb", strconv.FormatFloat(grant.DisplayStorageGiB, 'f', 1, 64))
+		}
+	}
 	var env []string
-	if multicard {
-		// two cards: no pin, no dynamic VRAM (the runner drops both for the launch anyway); the operator's extra args stay
+	if multicard || grant.Placement == config.PlacementAuto {
+		// multi-card: no pin, no dynamic VRAM (the runner drops both for the launch anyway); the operator's extra args stay
 		env = append(append(p.genEnv(), multicardLaunch(p.cfg).Env()...), grant.Env...)
 	} else {
 		// Single-card route: the device pin applies (comfyLaunch), or the instance bound to the card.

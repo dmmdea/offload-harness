@@ -27,7 +27,7 @@
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { findRecipe, multicardLoaders, rowDevices, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
+import { findRecipe, dynamicRecipe, multicardLoaders, rowDevices, PLACEMENTS, PLACEMENT_DEFAULT } from "./multicard-recipes.mjs";
 
 const SYSTEM_PROMPTS = JSON.parse(readFileSync(new URL("./flux3-klein-system-prompts.json", import.meta.url), "utf8"));
 
@@ -63,7 +63,7 @@ export function buildFlux3Klein({
   seed = Math.floor(Math.random() * 1e15),
   filenamePrefix = "render",
   // placement: "single" (default: plain loaders, the launch profile pins the card) | "multicard" (the card-only recipe).
-  placement = PLACEMENT_DEFAULT, residentGb,
+  placement = PLACEMENT_DEFAULT, residentGb, ditAllocation, vaeDevice,
 } = {}) {
   if (!prompt) throw new Error("buildFlux3Klein: prompt is required");
   if (!unet) throw new Error("buildFlux3Klein: unet is required");
@@ -87,8 +87,9 @@ export function buildFlux3Klein({
   width = Math.max(64, Math.floor(width / 16) * 16);
   height = Math.max(64, Math.floor(height / 16) * 16);
 
-  const row = placement === "multicard" ? findRecipe({ route: "image", family: "flux3-klein", unet, clip }) : null;
-  const g = row ? multicardLoaders(row, { unet, clip, vae, residentGb }) : {
+  const isPlaced = placement === "multicard" || placement === "auto";
+  const row = isPlaced ? (placement === "auto" ? dynamicRecipe : findRecipe)({ route: "image", family: "flux3-klein", unet, clip }) : null;
+  const g = row ? multicardLoaders(row, { unet, clip, vae, residentGb, ditAllocation, vaeDevice }) : {
     "1": { class_type: "UNETLoader", inputs: { unet_name: unet, weight_dtype: "default" } },
     "2": { class_type: "CLIPLoader", inputs: { clip_name: clip, type: "flux3", device: "default" } },
     "3": { class_type: "VAELoader", inputs: { vae_name: vae } },

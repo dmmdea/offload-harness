@@ -53,10 +53,10 @@ func (c Config) WithImagePlacement(placement string) (Config, error) {
 	switch p := strings.ToLower(strings.TrimSpace(placement)); p {
 	case "":
 		return c, nil
-	case PlacementSingle, PlacementMulticard:
+	case PlacementSingle, PlacementMulticard, PlacementAuto:
 		c.ImageGenPlacement = p
 		return c, nil
 	default:
-		return c, fmt.Errorf("unknown placement %q (valid: %q, %q)", placement, PlacementSingle, PlacementMulticard)
+		return c, fmt.Errorf("unknown placement %q (valid: %q, %q, %q)", placement, PlacementSingle, PlacementMulticard, PlacementAuto)
 	}
 }

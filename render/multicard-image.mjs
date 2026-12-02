@@ -19,11 +19,11 @@ import { leaseDevices } from "./gpu-lock.mjs";
 import { fetchNodeInfo, missingNodeMessage } from "./comfy-nodes.mjs";
 import { comfyLogPath, comfyLogCursor } from "./comfy-lifecycle.mjs";
 import {
-  queryCardsRanked, queryLinkWidths, pairNeedsLinkTieBreak, computeOverride, computeChosen, wanCardTokens, resolveWanCards, confirmWithLease, refuseEqualsSpelling, multicardLaunch, multicardEnv, packDirs,
+  queryCardsRanked, queryLinkWidths, pairNeedsLinkTieBreak, computeOverride, computeChosen, wanCardTokens, resolveWanCards, resolveDynamicCards, pairCards, confirmWithLease, refuseEqualsSpelling, multicardLaunch, multicardEnv, packDirs,
   checkComfyDevices, createOomWatch, PACK_MULTIGPU, PACK_GGUF,
 } from "./wan-multicard.mjs";
 import {
-  findRecipe, recipeResident, recipePeaks, multicardLoaders, canvasRefusal, rowDevices, PLACEMENTS, PLACEMENT_DEFAULT,
+  findRecipe, dynamicRecipe, recipeResident, recipePeaks, multicardLoaders, canvasRefusal, rowDevices, PLACEMENTS, PLACEMENT_DEFAULT,
 } from "./multicard-recipes.mjs";
 
 /** The image runners' flags: the Wan placement's --wan-placement, --wan-resident-gb and --wan-cards with the prefix dropped. */
@@ -119,34 +119,103 @@ export function planImageMulticard({
   spawnSync, cards = () => queryCardsRanked(spawnSync), links = () => queryLinkWidths(spawnSync), launchFn, listFn, leaseDevicesFn = leaseDevices, say = () => {},
 }) {
   refuseEqualsSpelling(flags, IMAGE_FLAG_NAMES);
-  if (imagePlacementMode(flags) !== "multicard") return null;
+  const mode = imagePlacementMode(flags);
+  if (mode !== "multicard" && mode !== "auto") return null;
+  const auto = mode === "auto";
   if (isGraph) {
+    if (auto) return null;
     throw new Error("--placement multicard places the graphs this runner builds; this invocation posts a --graph file, which it does not touch");
   }
-  const recipe = findRecipe({ route, family, unet, clip });
-  const tooBig = canvas ? canvasRefusal(recipe, canvas.width, canvas.height) : "";
-  if (tooBig) throw placementError(tooBig);
-  const residentGb = recipeResident(recipe, imageResidentGb(flags));
+  const recipe = auto ? dynamicRecipe({ route, family, unet, clip }) : findRecipe({ route, family, unet, clip });
+  if (!auto) {
+    const tooBig = canvas ? canvasRefusal(recipe, canvas.width, canvas.height) : "";
+    if (tooBig) throw placementError(tooBig);
+  }
+  let residentGb = recipeResident(recipe, imageResidentGb(flags));
   let table = [];
-  const pair = relabel(() => {
+  const displayGb = Number(flags && flags["display-gb"]) || 0;
+  let pair;
+  if (auto) {
     const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn, cardsFlag: "cards" });
-    // no card named: refused before the driver is asked anything
-    table = tokens.length ? cards() : [];
-    const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
-    const found = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
-    if (source === "--cards") confirmWithLease(found, leaseDevicesFn(env), "cards");
-    return { ...found, source };
-  });
-  checkResident(recipe, residentGb, pair);
-  checkPeaks(recipe, residentGb, pair, flags);
-  // a compute-first row (rowDevices) is launched with the compute card first, under that order's own instance key
+    if (tokens.length < 2) return null; // dynamic auto runs single-card cleanly when <2 cards are leased
+    table = cards();
+    const widths = tokens.length > 2 || displayGb > 0 || pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+    pair = relabel(() => {
+      const found = resolveDynamicCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), displayGb, links: widths });
+      if (!found) return null;
+      if (source === "--cards") confirmWithLease(found, leaseDevicesFn(env), "cards");
+      return { ...found, source };
+    });
+    if (!pair) return null;
+  } else {
+    pair = relabel(() => {
+      const { tokens, source } = wanCardTokens({ flags, env, leaseDevicesFn, cardsFlag: "cards" });
+      // no card named: refused before the driver is asked anything
+      table = tokens.length ? cards() : [];
+      const widths = pairNeedsLinkTieBreak(tokens, table) ? links() : new Map();
+      const found = resolveWanCards({ tokens, source, cards: table, cardsFlag: "cards", compute: computeOverride(env), links: widths });
+      if (source === "--cards") confirmWithLease(found, leaseDevicesFn(env), "cards");
+      return { ...found, source };
+    });
+  }
   const devices = rowDevices(recipe);
+  let ditAllocation = "";
+  let vaeDevice = "";
+  if (auto) {
+    // Dynamic canvas scaling: scale activations with pixel count and auto-lower residentGb to fit any canvas/card combination.
+    const refPixels = recipe.maxPixels > 0 ? recipe.maxPixels : 2048 * 2048;
+    const askedPixels = canvas && Number(canvas.width) > 0 && Number(canvas.height) > 0 ? Number(canvas.width) * Number(canvas.height) : 0;
+    const scale = askedPixels > refPixels ? askedPixels / refPixels : 1;
+    const scaledAct = (recipe.activationsGiB || 2.5) * scale;
+    const computeTotal = pair.compute.totalMiB / 1024;
+    const maxRes = Math.max(0, computeTotal - scaledAct - COMPUTE_CARD_CONTEXT_GIB);
+    if (scaledAct + COMPUTE_CARD_CONTEXT_GIB > computeTotal) {
+      throw placementError(`canvas ${canvas.width}x${canvas.height} needs ~${scaledAct.toFixed(1)} GiB of sampler activations, exceeding compute card idx ${pair.compute.index} (${computeTotal.toFixed(1)} GiB) even with 0 GiB resident DiT`);
+    }
+    if (residentGb !== null && residentGb > maxRes) {
+      const lowered = Math.floor(maxRes * 2) / 2;
+      say(`CANVAS-SCALE-NOTE: ${canvas.width}x${canvas.height} (${(askedPixels / 1e6).toFixed(2)} MP) scales activations to ~${scaledAct.toFixed(1)} GiB on compute card idx ${pair.compute.index}; lowering DiT resident share from ${residentGb} to ${lowered} GiB and spreading remainder across storage card(s)`);
+      residentGb = lowered;
+    } else if (scale > 1) {
+      say(`CANVAS-SCALE-NOTE: ${canvas.width}x${canvas.height} (${(askedPixels / 1e6).toFixed(2)} MP) exceeds the measured ${(refPixels / 1e6).toFixed(2)} MP reference; estimated compute activations ~${scaledAct.toFixed(1)} GiB fit inside ${computeTotal.toFixed(1)} GiB`);
+    }
+    // Spread donor blocks across 2..N cards when >2 cards are leased (widest PCIe first; last card takes '*').
+    const ordered = pairCards(pair, devices.order);
+    if (ordered.length > 2 && recipe.unet.loader !== "plain") {
+      const devOf = (c) => `cuda:${ordered.indexOf(c)}`;
+      const reserve = reserveGiB(flags);
+      const ditTotal = recipe.estDitGiB || (recipe.peakGiB ? Math.max(12, (recipe.unet.residentGb || 0) + (recipe.peakGiB.storage || 8)) : 16);
+      let left = Math.max(0, ditTotal - (residentGb || 0));
+      const parts = [`${devOf(pair.compute)},${Number((residentGb || 0).toFixed(2))}gb`];
+      const storageCards = ordered.filter((c) => c !== pair.compute);
+      for (let i = 0; i < storageCards.length; i++) {
+        const sc = storageCards[i];
+        const isLast = i === storageCards.length - 1;
+        if (isLast) {
+          parts.push(`${devOf(sc)},*`);
+          vaeDevice = devOf(sc);
+          break;
+        }
+        const cap = sc === pair.display ? pair.displayGb : Math.max(0, sc.totalMiB / 1024 - reserve - 0.8);
+        const take = Math.min(cap, left);
+        if (take > 0) {
+          parts.push(`${devOf(sc)},${Number(take.toFixed(2))}gb`);
+          left -= take;
+        }
+      }
+      ditAllocation = parts.join(";");
+    }
+  } else {
+    checkResident(recipe, residentGb, pair);
+    checkPeaks(recipe, residentGb, pair, flags);
+  }
+  // a compute-first row (rowDevices) is launched with the compute card first, under that order's own instance key
   const built = launchFn ? launchFn(pair, { comfyDir, recipe }) : relabel(() => multicardLaunch(pair, { comfyDir, packDirsFn: (d) => imagePackDirs(d, recipe, listFn), order: devices.order }));
   // A GGUF recipe is loaded by ComfyUI-GGUF, so that pack is in this launch's whitelist (imagePackDirs) and `gguf` rides the launch, as it does for a GGUF Wan expert:
   // a kept instance of the pair that was launched for a recipe without the pack is then replaced, not reused (comfy-lifecycle.mjs). Without it a krea2 call
   // followed inside the idle bound by a 2512 GGUF one reused the instance and failed on ComfyUI's KeyError 'unet_gguf'.
   const launch = (recipe.packs || []).includes("gguf") ? { ...built, gguf: true } : built;
-  const plan ={ pair, launch, residentGb, recipe, comfyDir, env: multicardEnv(env, launch, table) };
+  const plan = { pair, launch, residentGb, recipe, comfyDir, ...(ditAllocation ? { ditAllocation } : {}), ...(vaeDevice ? { vaeDevice } : {}), env: multicardEnv(env, launch, table) };
   const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
   const share = residentGb === null ? "the whole DiT on the compute card" : `${residentGb} GiB of the DiT resident on the compute card`;
   const cardLines = devices.compute === "cuda:0"

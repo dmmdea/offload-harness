@@ -56,7 +56,7 @@ test("single is the default: no card table is read, nothing is launched", () => 
   assert.equal(I.planImageMulticard({ route: "image", ...GGUF, flags: { placement: "single" }, env: { ...LEASE }, comfyDir: "/c", cards: never }), null);
   assert.equal(I.imagePlacementMode({}), "single");
   assert.equal(I.imagePlacementMode({ placement: "multicard" }), "multicard");
-  assert.throws(() => I.imagePlacementMode({ placement: "both" }), /--placement must be single\|multicard, got "both"/);
+  assert.throws(() => I.imagePlacementMode({ placement: "both" }), /--placement must be single\|multicard\|auto, got "both"/);
   assert.throws(() => I.imagePlacementMode({ placement: undefined }), /--placement must be/);
 });
 

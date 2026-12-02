@@ -139,11 +139,18 @@ func (p *Pipeline) runGenerateImage(ctx context.Context, req core.Request, meta 
 	// Passive fleet footprint: key this render by the machine's image binding
 	// (family + the O1 bf16 quant) so measured peaks accumulate during normal use.
 	imgFamily, imgQuant := imageFootprintKey(cfg)
-	grant, lerr := p.acquireMediaLease(ctx, "image-gen", timeout, p.gpuWait(), imageNeed(cfg, paramStr(req.Params, "waiter_token")).forCanvas(req.Params).resumableBy(req))
+	grant, lerr := p.acquireMediaLease(ctx, "image-gen", timeout, p.gpuWait(), imageNeedFor(cfg, paramStr(req.Params, "waiter_token"), req.Params).forCanvas(req.Params).resumableBy(req))
 	if lerr != nil {
 		return p.deferForLease(lerr, req.Task, meta, len(req.Input), start)
 	}
 	defer grant.Release()
+	if grant.Placement != "" {
+		model.Placement = grant.Placement
+		model.DisplayStorageGiB = grant.DisplayStorageGiB
+		if grant.Placement == config.PlacementAuto {
+			model.Launch = multicardLaunch(cfg)
+		}
+	}
 	// On a per-card instance the launch names the instance and the card (and blanks the index).
 	model.Launch = grant.launch(model.Launch)
 	outPath, gerr := imagegen.Generate(ctx, imagegen.GenerateRequest{
@@ -769,11 +776,18 @@ func (p *Pipeline) runEditImageGenerative(ctx context.Context, req core.Request,
 		m.Launch = multicardLaunch(cfg) // two cards: no pin, no dynamic VRAM
 	}
 	timeout := time.Duration(cfg.GenEditTimeoutSec) * time.Second
-	grant, lerr := p.acquireMediaLease(ctx, "edit", timeout, p.gpuWait(), editNeed(cfg, paramStr(req.Params, "waiter_token")).resumableBy(req))
+	grant, lerr := p.acquireMediaLease(ctx, "edit", timeout, p.gpuWait(), editNeedFor(cfg, paramStr(req.Params, "waiter_token"), req.Params).resumableBy(req))
 	if lerr != nil {
 		return p.deferForLease(lerr, req.Task, meta, len(req.Input), start)
 	}
 	defer grant.Release()
+	if grant.Placement != "" {
+		m.Placement = grant.Placement
+		m.DisplayStorageGiB = grant.DisplayStorageGiB
+		if grant.Placement == config.PlacementAuto {
+			m.Launch = multicardLaunch(cfg)
+		}
+	}
 	m.Launch = grant.launch(m.Launch)
 	// Passive footprint like the image door: the VRAM peak and the host peaks of this render, under the key editNeed carries.
 	editFam, editQuant := editFootprintKey(cfg)

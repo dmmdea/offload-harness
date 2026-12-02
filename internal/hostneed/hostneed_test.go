@@ -787,8 +787,8 @@ func TestTheResidentDefaultMirrorsTheRunner(t *testing.T) {
 	if got != wanResidentDefaultGiB {
 		t.Fatalf("the runner keeps %v GiB of each expert resident by default, this package assumes %v", got, wanResidentDefaultGiB)
 	}
-	if !regexp.MustCompile(`WAN_PLACEMENTS = Object\.freeze\(\["single", "multicard"\]\)`).Match(src) {
-		t.Fatal("the runner's placements are no longer single|multicard; --wan-placement multicard is what this package sizes")
+	if !regexp.MustCompile(`WAN_PLACEMENTS = Object\.freeze\(\["single", "multicard", "auto"\]\)`).Match(src) {
+		t.Fatal("the runner's placements are no longer single|multicard|auto; --wan-placement multicard|auto is what this package sizes")
 	}
 }
 
