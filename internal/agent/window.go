@@ -120,6 +120,7 @@ func probeWindow(ctx context.Context, base, model string, upstreamOnly, waitFenc
 	// on such a seat silently budgeted FallbackContextTokens (8,192) against a
 	// 163,840-token window. llama-server's /v1/models carries no max_model_len,
 	// so the order is safe: the second probe answers only where the first cannot.
+	propsNotFound := false
 	upstream := []struct {
 		path  string
 		fetch func(context.Context, *http.Client, string) (int, bool)
@@ -127,12 +128,16 @@ func probeWindow(ctx context.Context, base, model string, upstreamOnly, waitFenc
 		{"/props", func(ctx context.Context, c *http.Client, u string) (int, bool) {
 			n, ok, notFound := fetchNCtxStatus(ctx, c, u)
 			if notFound {
-				markPropsAbsent(b, model)
+				propsNotFound = true
 			}
 			return n, ok
 		}},
 		{"/v1/models", func(ctx context.Context, c *http.Client, u string) (int, bool) {
-			return fetchMaxModelLen(ctx, c, u, model)
+			n, ok := fetchMaxModelLen(ctx, c, u, model)
+			if ok && propsNotFound {
+				markPropsAbsent(b, model)
+			}
+			return n, ok
 		}},
 	}
 	// One budget for both passthrough probes, carried by context rather than a

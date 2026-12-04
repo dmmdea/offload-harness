@@ -188,8 +188,11 @@ func ProbeSeatPin(ctx context.Context, base, model string) (SeatPin, bool) {
 		// the run where the seat is already struggling. Every non-404 keeps
 		// the pre-existing behaviour, one request and an honest absent pin.
 		if resp.StatusCode == http.StatusNotFound {
-			markPropsAbsent(b, model)
-			return probeVLLMSeatPin(ctx, b, model)
+			pin, ok := probeVLLMSeatPin(ctx, b, model)
+			if ok {
+				markPropsAbsent(b, model)
+			}
+			return pin, ok
 		}
 		return SeatPin{}, false
 	}
