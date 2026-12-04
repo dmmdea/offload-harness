@@ -32,6 +32,10 @@ test("auto image placement scales a large 2560x1440 canvas on 3 cards without st
   });
   assert.ok(plan, "expected a dynamic 3-card plan");
   assert.ok(plan.ditAllocation && plan.ditAllocation.includes("cuda:2"), `expected 3-card ditAllocation, got ${plan.ditAllocation}`);
+  assert.equal(plan.vaeDevice, "cuda:2", `expected vaeDevice cuda:2 on 3-card storage-first plan, got ${plan.vaeDevice}`);
+  assert.equal(plan.launch.cards.length, 3, `storage-first 3-card launch must expose all 3 cards, got ${plan.launch.cards.length}`);
+  assert.equal(plan.launch.cudaVisibleDevices.split(",").length, 3, `CUDA_VISIBLE_DEVICES must list all 3 UUIDs, got ${plan.launch.cudaVisibleDevices}`);
+  assert.equal(plan.launch.key.split("-").length, 4, `mc instance key must include all 3 card heads, got ${plan.launch.key}`);
   assert.ok(notes.some((n) => n.includes("CANVAS-SCALE-NOTE")), "expected CANVAS-SCALE-NOTE");
 });
 

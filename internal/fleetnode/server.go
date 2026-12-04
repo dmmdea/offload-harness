@@ -170,6 +170,9 @@ type Options struct {
 	// Host reports the last host CPU/RAM sample (hostsample.Sampler.Load).
 	// nil omits the host_* fields; the handler never samples itself.
 	Host func() (hostsample.Sample, bool)
+	// HostRAMBlock reports whether the host's current RAM / commit headroom cannot admit a
+	// cold load of its agent seat (checked only when the seat is cold; nil = not checked).
+	HostRAMBlock func() (blocked bool, reason string)
 	// Lease reads this node's machine-wide GPU lease (gpulease.InspectDir over
 	// the config's lease dir). nil = not advertised, never refused.
 	Lease func() gpulease.Info
@@ -1755,9 +1758,11 @@ type healthPayload struct {
 	// when known and therefore serves as the presence signal for the group —
 	// a reader must check host_ram_total_gb (or the key's mere presence)
 	// before trusting host_cpu_pct as a real zero rather than an absent field.
-	HostCPUPct     int     `json:"host_cpu_pct,omitempty"`
-	HostRAMUsedGb  float64 `json:"host_ram_used_gb,omitempty"`
-	HostRAMTotalGb float64 `json:"host_ram_total_gb,omitempty"`
+	HostCPUPct         int     `json:"host_cpu_pct,omitempty"`
+	HostRAMUsedGb      float64 `json:"host_ram_used_gb,omitempty"`
+	HostRAMTotalGb     float64 `json:"host_ram_total_gb,omitempty"`
+	HostRAMBlocked     bool    `json:"host_ram_blocked,omitempty"`
+	HostRAMBlockReason string  `json:"host_ram_block_reason,omitempty"`
 }
 
 // withoutPrivateFields is the view of the health payload served to a caller that does not hold the bearer, on a
@@ -2091,7 +2096,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// me would start immediately", which is false while we refuse. Before
 	// 0.113.27 the two were computed independently, so a draining or leased
 	// node still advertised an idle slot and sheddable work was dealt to it.
-	refusing := s.jobs.Draining() || leaseClosed
+	hostRAMBlocked := false
+	if s.agentLane && s.opts.HostRAMBlock != nil && payload.SeatLoaded != nil && !*payload.SeatLoaded && (payload.SeatStarting == nil || !*payload.SeatStarting) {
+		if blocked, why := s.opts.HostRAMBlock(); blocked {
+			hostRAMBlocked = true
+			payload.HostRAMBlocked = true
+			payload.HostRAMBlockReason = why
+		}
+	}
+	refusing := s.jobs.Draining() || leaseClosed || hostRAMBlocked
 	sat := saturationOf(queued, running, s.jobs.RunningCapped(), admitting, payload.MaxConcurrentJobs, payload.MaxQueueDepth,
 		refusing, s.jobs.IdleSlot() && !refusing)
 	payload.Saturation = &sat

@@ -677,9 +677,10 @@ export const CARD_ORDER_COMPUTE_FIRST = "compute-first";
  */
 export function multicardInstanceKey(pair, order = CARD_ORDER_STORAGE_FIRST) {
   const head = (c) => c.uuid.replace(/^GPU-/i, "").slice(0, 8).toLowerCase();
-  // a larger LTX-2.5 set (resolveLtxCards) spells every card it lists, in the launch's order: four heads are 39 characters
-  if (order === CARD_ORDER_COMPUTE_FIRST) return `mcc-${pairCards(pair, order).map(head).join("-")}`;
-  return `mc-${head(pair.storage)}-${head(pair.compute)}`;
+  const listed = pairCards(pair, order);
+  // Every multi-card launch spells every card it lists in launch order so 2-card and 3..N-card instances never collide.
+  if (order === CARD_ORDER_COMPUTE_FIRST) return `mcc-${listed.map(head).join("-")}`;
+  return `mc-${listed.map(head).join("-")}`;
 }
 
 /**
@@ -700,8 +701,8 @@ export function multicardLaunch(pair, { comfyDir, packDirsFn = packDirs, yaml = 
   if (!existsSync(yaml)) throw placementError(`the harness's ComfyUI extension file is missing: ${yaml}`);
   const packs = packDirsFn(comfyDir);
   const computeFirst = order === CARD_ORDER_COMPUTE_FIRST;
-  // the compute-first launch of a larger LTX-2.5 set lists its further storage cards after the two (pairCards); a pair is the two, as it always was
-  const listed = computeFirst ? pairCards(pair, order) : [pair.storage, pair.compute];
+  // List every card in launch order (storage-first or compute-first) so 3..N-card dynamic auto launches expose cuda:2..N to ComfyUI.
+  const listed = pairCards(pair, order);
   return {
     key: multicardInstanceKey(pair, order),
     cards: listed.map((c) => c.uuid),

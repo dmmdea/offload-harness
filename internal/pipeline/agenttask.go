@@ -1043,6 +1043,9 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 			listCapInstruction(contract.OutputSchema),
 			time.Duration(seatrate.MinTurnFor(0, startFit.Budget, 0, est.TokS))*time.Second,
 		)
+		if hint := directSchemaInstruction(outSchema); hint != "" {
+			built.Loop.WithSystemSuffix(hint)
+		}
 	}
 
 	built.Loop.WithObserver(obs).WithLiveness(live)
@@ -2376,6 +2379,31 @@ const directWrapperMax = core.AnswerWrapperMax
 func directStructured(output string, rawSchema json.RawMessage) (json.RawMessage, bool) {
 	direct, _, ok := directStructuredNoted(output, rawSchema)
 	return direct, ok
+}
+
+// directSchemaInstruction builds a concise system-prompt suffix naming the exact JSON
+// keys and types required by rawSchema so capable agent seats emit valid JSON directly
+// on their final turn (accepted by directStructuredNoted in 0 ms, skipping the extra
+// structured re-pack LLM round-trip). Returns "" for schemas without named properties.
+func directSchemaInstruction(rawSchema json.RawMessage) string {
+	var schema map[string]any
+	if json.Unmarshal(rawSchema, &schema) != nil {
+		return ""
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return ""
+	}
+	fields := gbnf.FromJSONSchema(schema)
+	if len(fields) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(fields))
+	for _, f := range fields {
+		names = append(names, f.Name)
+	}
+	return fmt.Sprintf("FINAL ANSWER FORMAT: Once you have finished your tool calls, reply with ONLY a single raw JSON object (no surrounding prose or markdown fences) containing these exact fields: %s. %s",
+		repackFieldList(names, props), repackTypeRule)
 }
 
 // directStructuredNoted is directStructured that also says which fields the

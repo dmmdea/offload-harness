@@ -334,8 +334,9 @@ type Loop struct {
 	envRules EnvRules
 	// setup is the replay list (setup.go): tool calls run before the model's
 	// first turn. Empty = no replay, byte-for-byte the pre-key loop.
-	setup     []SetupAction
-	system    string
+	setup        []SetupAction
+	system       string
+	systemSuffix string
 	mem       Memory
 	worktree  string // RW worktree root for durable working memory (AGENT.md + .agent/plan.md); "" disables it
 	exemplars []Msg  // trusted few-shot messages injected after system, before recall/objective (Task C6)
@@ -564,6 +565,10 @@ func NewLoop(c Client, tools []Tool, maxSteps int) *Loop {
 // WithSystem sets an optional system prompt. WithMaxTokens overrides the
 // per-call completion cap.
 func (l *Loop) WithSystem(s string) *Loop { l.system = s; return l }
+
+// WithSystemSuffix appends a short directive (such as direct-JSON output schema keys)
+// to the system prompt without replacing the base profile prompt or mutating the user goal.
+func (l *Loop) WithSystemSuffix(s string) *Loop { l.systemSuffix = strings.TrimSpace(s); return l }
 
 // WithMemory attaches a memory layer: the loop recalls relevant context before
 // planning and persists the run outcome when it finishes. nil = no memory.
@@ -1082,8 +1087,16 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 			tokOut += c.Serve.UsageCompletionTokens
 		}
 	}
-	if l.system != "" {
-		msgs = append(msgs, Msg{Role: "system", Content: l.system})
+	sys := l.system
+	if l.systemSuffix != "" {
+		if sys != "" {
+			sys += "\n\n" + l.systemSuffix
+		} else {
+			sys = l.systemSuffix
+		}
+	}
+	if sys != "" {
+		msgs = append(msgs, Msg{Role: "system", Content: sys})
 	}
 	// Few-shot exemplars (Task C6) go RIGHT after the system message and BEFORE the
 	// untrusted recall/AGENT.md blocks and the objective. They are TRUSTED,

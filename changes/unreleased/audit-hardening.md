@@ -1,0 +1,8 @@
+### Fixed
+- Fixed 3..N-card `storage-first` dynamic ComfyUI launches (`render/wan-multicard.mjs`): `multicardLaunch` and `multicardInstanceKey` now emit every card in `pairCards(pair, order)` instead of truncating to 2 cards, preventing `VAELoaderMultiGPU` HTTP 400 validation errors on `cuda:2..N` during 3-card `auto` image and edit runs.
+- Accounted for `OffloadFreeAfterEncode` non-overlapping text-encoder VRAM on `image` and `edit` routes in `internal/pipeline/mediadynamic.go` so 2-card recipes fit 2 cards cleanly at standard resolutions while larger canvases and heavier weights still scale dynamically across 3..N cards.
+- Added a read-only cold-seat host-RAM/commit health gate (`host_ram_blocked` / `host_ram_block_reason`) to `/fleet/health` (`internal/fleetnode/server.go`, `internal/pipeline/seathostram.go`) folding into saturation `refusing`, plus remote eligibility exclusion and a firm cross-call cooldown on remote `host RAM` deferrals (`internal/delegate/{nodeview.go,gate.go,run_placements.go}`) so delegators never repeatedly hammer a RAM-constrained peer.
+
+### Changed
+- Added `Loop.WithSystemSuffix` (`internal/agent/loop.go`) and a concise direct-JSON output schema field/type directive on schema-backed agent contracts (`internal/pipeline/agenttask.go`) so capable seats emit schema-valid JSON directly on their final turn (`directStructuredNoted`), avoiding unnecessary structured repack round-trips.
+- Memoized HTTP 404 responses on `/props` per `(base, model)` for 10 minutes (`internal/agent/{props.go,window.go}`) so vLLM seats bypass repeated llama.cpp `/props` probes and query `/v1/models` directly.

@@ -147,6 +147,31 @@ func SeatColdLoadAdmission(ctx context.Context, cfg config.Config, m *gpulease.M
 	return why, waited, ""
 }
 
+// SeatColdLoadHostRAMBlocked is a pure, non-blocking read-only check for /fleet/health:
+// reports whether this node's host RAM / commit ceiling currently CANNOT admit a cold load
+// of its configured agent seat. Returns (false, "") when no seat footprint is known or when
+// the lease manager cannot be opened (fail-open, matching SeatColdLoadAdmissionFor).
+func SeatColdLoadHostRAMBlocked(cfg config.Config) (bool, string) {
+	need, _ := SeatNeedFor(cfg)
+	if (need.Source != hostneed.SourceSeat && need.Source != hostneed.SourceMeasured) || need.GiB <= 0 {
+		return false, ""
+	}
+	m, err := gpulease.OpenAt(cfg.GPULockPath, cfg.StateDir)
+	if err != nil {
+		return false, ""
+	}
+	for _, l := range m.Leases() {
+		if l.DeclaresHostRAM() {
+			return true, fmt.Sprintf("a lane that declared %.1f GiB of host RAM is live (%s lease epoch %d)", max(l.HostRAMGiB, l.HostRAMCommitGiB), l.Class, l.Epoch)
+		}
+	}
+	chk := m.HostRAMCheckLoad(need.HostLoad())
+	if chk.OK {
+		return false, ""
+	}
+	return true, need.SeatRefusal(chk.Why)
+}
+
 // SeatColdLoadAdmissionFor is SeatColdLoadAdmission with the lease manager this config names (the state root and lease path it
 // configures). A manager that cannot be opened refuses nothing: the gate is a guard on top of the load that always ran, and
 // an unreadable lease directory is not evidence the host is short.
