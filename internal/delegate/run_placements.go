@@ -275,6 +275,70 @@ func (c *cooldowns) hold(base string, until time.Time) {
 	}
 }
 
+// holdFirm records an unliftable hold on base until `until` (used for remote host-RAM refusals
+// where health still reports 0/1 running workers so freeWorkerProven must not lift it early).
+func (c *cooldowns) holdFirm(base string, until time.Time) {
+	if base == "" {
+		return
+	}
+	c.hold(base, until)
+	c.mu.Lock()
+	c.firm[base] = true
+	c.mu.Unlock()
+}
+
+// remoteHostRAMTTL bounds the cross-call circuit breaker when a remote node defers a contract
+// on host RAM / commit headroom so sequential MCP calls do not repeatedly hammer a RAM-blocked peer.
+var remoteHostRAMTTL = 45 * time.Second
+
+type hostRAMBlockEntry struct {
+	until  time.Time
+	reason string
+}
+
+var remoteHostRAMCache = struct {
+	mu sync.Mutex
+	m  map[string]hostRAMBlockEntry
+}{}
+
+func noteRemoteHostRAMBlock(base, reason string) {
+	if base == "" || remoteHostRAMTTL <= 0 {
+		return
+	}
+	remoteHostRAMCache.mu.Lock()
+	defer remoteHostRAMCache.mu.Unlock()
+	if remoteHostRAMCache.m == nil {
+		remoteHostRAMCache.m = map[string]hostRAMBlockEntry{}
+	}
+	remoteHostRAMCache.m[base] = hostRAMBlockEntry{until: time.Now().Add(remoteHostRAMTTL), reason: reason}
+}
+
+func remoteHostRAMBlock(base string) (string, bool) {
+	if base == "" {
+		return "", false
+	}
+	remoteHostRAMCache.mu.Lock()
+	defer remoteHostRAMCache.mu.Unlock()
+	e, ok := remoteHostRAMCache.m[base]
+	if !ok {
+		return "", false
+	}
+	if !time.Now().Before(e.until) {
+		delete(remoteHostRAMCache.m, base)
+		return "", false
+	}
+	return e.reason, true
+}
+
+func clearRemoteHostRAMBlock(base string) {
+	if base == "" {
+		return
+	}
+	remoteHostRAMCache.mu.Lock()
+	delete(remoteHostRAMCache.m, base)
+	remoteHostRAMCache.mu.Unlock()
+}
+
 // newestHold is the latest refusal that holds any node at now, or the zero time when none does:
 // a health read for the capacity wait is taken after it, so a hold can be judged against it.
 func (c *cooldowns) newestHold(now time.Time) time.Time {
@@ -355,6 +419,11 @@ func (c *cooldowns) heldUntil(base string, now time.Time) (time.Time, bool) {
 // the node's prose, and the cooldown is capped at that ceiling. The refusal has
 // already re-placed the subtask; nothing sleeps.
 func (r *runner) noteCooldown(pr PlacedResult) {
+	if pr.ranBase != "" && HostRAMDefer(pr.Result) {
+		r.cool.holdFirm(pr.ranBase, time.Now().Add(remoteHostRAMTTL))
+		noteRemoteHostRAMBlock(pr.ranBase, pr.Result.Reason)
+		return
+	}
 	if !pr.refused || !capacityRefusal(pr.refusalStatus) || pr.ranBase == "" {
 		return
 	}

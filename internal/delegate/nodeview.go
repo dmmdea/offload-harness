@@ -189,6 +189,10 @@ type NodeView struct {
 	SaturationScore float64
 	SaturationHigh  bool
 	IdleSlot        bool
+	// HostRAMBlocked / HostRAMBlockReason decode health's host_ram_blocked / host_ram_block_reason:
+	// true when the remote's agent seat is cold and its host RAM / commit ceiling cannot admit a cold load.
+	HostRAMBlocked     bool
+	HostRAMBlockReason string
 	// Tasks is the node's advertised `supported_task_types` (0.116.0). nil on
 	// a node that publishes none. PlaceVision keys on it: a node serves the
 	// vision lane exactly when "vision" is listed, so an older node — which
@@ -663,6 +667,8 @@ type healthWire struct {
 		High     bool    `json:"high"`
 		IdleSlot bool    `json:"idle_slot"`
 	} `json:"saturation"`
+	HostRAMBlocked     bool   `json:"host_ram_blocked"`
+	HostRAMBlockReason string `json:"host_ram_block_reason"`
 	// Additive (0.116.0): the task list every node has always published, now
 	// decoded (the vision lane is found in it), and the vision seat name.
 	SupportedTaskTypes []string `json:"supported_task_types"`
@@ -812,6 +818,8 @@ func FetchNodeView(ctx context.Context, base, token string) (NodeView, error) {
 		NewJobWaitSec:        w.NewJobWaitSec,
 		PowerProfile:         w.PowerProfile,
 		GpuFaults:            w.GpuFaults,
+		HostRAMBlocked:       w.HostRAMBlocked,
+		HostRAMBlockReason:   w.HostRAMBlockReason,
 	}
 	if w.MediaRoutes != nil {
 		v.MediaRoutes, v.MediaRoutesKnown = *w.MediaRoutes, true
@@ -827,6 +835,17 @@ func FetchNodeView(ctx context.Context, base, token string) (NodeView, error) {
 		v.SaturationScore = w.Saturation.Score
 		v.SaturationHigh = w.Saturation.High
 		v.IdleSlot = w.Saturation.IdleSlot
+	}
+	if v.SeatLoaded != nil && *v.SeatLoaded {
+		clearRemoteHostRAMBlock(base)
+	} else if !v.HostRAMBlocked {
+		if why, ok := remoteHostRAMBlock(base); ok {
+			v.HostRAMBlocked = true
+			v.HostRAMBlockReason = why
+			v.SaturationKnown = true
+			v.SaturationHigh = true
+			v.IdleSlot = false
+		}
 	}
 	return v, nil
 }

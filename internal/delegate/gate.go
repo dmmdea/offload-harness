@@ -486,6 +486,13 @@ func eligibilityVerdict(st Subtask, r NodeView) (eligible bool, word, detail str
 	if fenced, why := leaseFenceReason(r, &st); fenced {
 		return false, "lease", why
 	}
+	if r.HostRAMBlocked {
+		why := r.HostRAMBlockReason
+		if why == "" {
+			why = "host RAM cannot admit a cold seat load"
+		}
+		return false, "host_ram", why
+	}
 	if len(st.Contract.OutputSchema) == 0 {
 		return false, "noschema", ""
 	}

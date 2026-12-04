@@ -124,7 +124,13 @@ func probeWindow(ctx context.Context, base, model string, upstreamOnly, waitFenc
 		path  string
 		fetch func(context.Context, *http.Client, string) (int, bool)
 	}{
-		{"/props", fetchNCtx},
+		{"/props", func(ctx context.Context, c *http.Client, u string) (int, bool) {
+			n, ok, notFound := fetchNCtxStatus(ctx, c, u)
+			if notFound {
+				markPropsAbsent(b, model)
+			}
+			return n, ok
+		}},
 		{"/v1/models", func(ctx context.Context, c *http.Client, u string) (int, bool) {
 			return fetchMaxModelLen(ctx, c, u, model)
 		}},
@@ -140,6 +146,9 @@ func probeWindow(ctx context.Context, base, model string, upstreamOnly, waitFenc
 	}
 	coldClient := &http.Client{}
 	for _, c := range upstream {
+		if c.path == "/props" && propsIsAbsent(b, model) {
+			continue
+		}
 		// EVERY request passes the GPU-lease fence, not the probe once: a render
 		// can take the card while the first request is absorbing a cold start,
 		// and the second would then start the seat again on top of it.
@@ -214,21 +223,26 @@ func fetchMaxModelLen(ctx context.Context, client *http.Client, u, model string)
 
 // fetchNCtx GETs a /props URL and extracts default_generation_settings.n_ctx.
 func fetchNCtx(ctx context.Context, client *http.Client, u string) (int, bool) {
+	n, ok, _ := fetchNCtxStatus(ctx, client, u)
+	return n, ok
+}
+
+func fetchNCtxStatus(ctx context.Context, client *http.Client, u string) (int, bool, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, false
+		return 0, false, resp.StatusCode == http.StatusNotFound
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	var payload struct {
 		DefaultGenerationSettings struct {
@@ -236,12 +250,12 @@ func fetchNCtx(ctx context.Context, client *http.Client, u string) (int, bool) {
 		} `json:"default_generation_settings"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if n := payload.DefaultGenerationSettings.NCtx; n > 0 {
-		return n, true
+		return n, true, false
 	}
-	return 0, false
+	return 0, false, false
 }
 
 // ResolveContextTokens turns the --ctx-tokens knob + a probe result into the

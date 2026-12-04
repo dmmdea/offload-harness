@@ -26,6 +26,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
@@ -92,6 +93,41 @@ type seatPinBasis struct {
 // unfenced box, where a stray warm seat costs GPU-seconds and nothing else.
 var seatPinClient = &http.Client{Timeout: 3 * time.Second}
 
+// propsAbsentCache remembers (base, model) pairs whose /props returned 404 (vLLM seats) so subsequent
+// window and seat-pin probes skip the wasted llama.cpp /props round-trip and go straight to /v1/models.
+// Entries expire after propsAbsentTTL so a seat swapped back to llama.cpp self-heals automatically.
+const propsAbsentTTL = 10 * time.Minute
+
+var propsAbsentCache = struct {
+	mu sync.Mutex
+	m  map[string]time.Time
+}{}
+
+func propsIsAbsent(base, model string) bool {
+	k := base + "\x00" + model
+	propsAbsentCache.mu.Lock()
+	defer propsAbsentCache.mu.Unlock()
+	exp, ok := propsAbsentCache.m[k]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(propsAbsentCache.m, k)
+		return false
+	}
+	return true
+}
+
+func markPropsAbsent(base, model string) {
+	k := base + "\x00" + model
+	propsAbsentCache.mu.Lock()
+	defer propsAbsentCache.mu.Unlock()
+	if propsAbsentCache.m == nil {
+		propsAbsentCache.m = map[string]time.Time{}
+	}
+	propsAbsentCache.m[k] = time.Now().Add(propsAbsentTTL)
+}
+
 // ProbeSeatPin GETs the llama-swap per-model /props passthrough (upstream
 // only — the bare-root /props answers for whatever model happens to be
 // loaded, the exact mis-attribution ProbeUpstreamWindow already refuses) and
@@ -113,6 +149,9 @@ func ProbeSeatPin(ctx context.Context, base, model string) (SeatPin, bool) {
 	// of a fresh one each. A caller's own shorter deadline still wins.
 	ctx, cancel := context.WithTimeout(ctx, seatPinClient.Timeout)
 	defer cancel()
+	if propsIsAbsent(b, model) {
+		return probeVLLMSeatPin(ctx, b, model)
+	}
 	// The GPU-lease fence, in its no-wait form (2026-09-22). A pin is telemetry:
 	// under a render or an exclusive hold over a seat that is not resident, the
 	// request would START the seat on the held card, and the 3 s client would
@@ -149,6 +188,7 @@ func ProbeSeatPin(ctx context.Context, base, model string) (SeatPin, bool) {
 		// the run where the seat is already struggling. Every non-404 keeps
 		// the pre-existing behaviour, one request and an honest absent pin.
 		if resp.StatusCode == http.StatusNotFound {
+			markPropsAbsent(b, model)
 			return probeVLLMSeatPin(ctx, b, model)
 		}
 		return SeatPin{}, false

@@ -35,6 +35,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/mediacap"
 	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
+	"github.com/dmmdea/offload-harness/internal/pipeline"
 	"github.com/dmmdea/offload-harness/internal/research"
 	"github.com/dmmdea/offload-harness/internal/rosterprobe"
 	"github.com/dmmdea/offload-harness/internal/storesteward"
@@ -918,6 +919,7 @@ func runFleetServe(args []string) error {
 		KVSlotDir:        filepath.Join(filepath.Dir(fleetnode.InstalledJSONPath()), "kvslots"),
 		KVSlotCapGiB:     cfg.KVSlotCapGiB,
 		Host:             host.Load,
+		HostRAMBlock:     func() (bool, string) { return pipeline.SeatColdLoadHostRAMBlocked(cfg) },
 	})
 
 	ln, err := net.Listen("tcp", listen)

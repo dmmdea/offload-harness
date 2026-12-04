@@ -105,6 +105,26 @@ func estimateDynamicRouteGiB(route hostneed.Route, cfg config.Config, params map
 			weights = 12.0
 		}
 	}
+	// For image/edit families that release the text encoder before DiT sampling via OffloadFreeAfterEncode
+	// (e.g. krea2 bf16 ~24.5 GiB DiT + ~8.3 GiB TE; qwen-image-edit-2511 fp8 ~20.4 GiB DiT + ~9.4 GiB TE),
+	// subtract the non-overlapping text-encoder share so 2-card recipes fit 2x16 GiB instead of grabbing a 3rd card
+	// while heavier bf16 families or large canvases still scale dynamically to 3..N cards.
+	if (route == hostneed.RouteImage || route == hostneed.RouteEdit) {
+		fam := strings.ToLower(strings.TrimSpace(cfg.ImageGenFamily))
+		if route == hostneed.RouteEdit {
+			fam = strings.ToLower(strings.TrimSpace(cfg.GenEditFamily))
+		}
+		teOverlap := 0.0
+		switch {
+		case fam == "krea2" && weights > 26.0:
+			teOverlap = 8.3
+		case (route == hostneed.RouteEdit || strings.HasPrefix(fam, "qwen-image")) && weights > 25.0:
+			teOverlap = 8.5
+		}
+		if teOverlap > 0 {
+			weights = math.Max(14.0, weights-teOverlap)
+		}
+	}
 	// Scale activation estimate dynamically with requested canvas / edit refs / frames.
 	act := 2.5
 	switch route {
