@@ -340,6 +340,13 @@ func (r *runner) noEligibleRemoteAmong(st Subtask, views []NodeView, probeErrs [
 			}
 			return why, core.DeferClassInfrastructure
 		}
+		if blocked := hostRAMBlockedLanes(views); len(blocked) > 0 {
+			why := fmt.Sprintf("%d remote(s) cannot admit a cold seat load for want of host RAM: %s", len(blocked), strings.Join(blocked, "; "))
+			if contractWhy != "" {
+				why += "; and the contract could not be placed on the others as written: " + contractWhy
+			}
+			return why, core.DeferClassCapacity
+		}
 		// Composite nodes (ADR 0052): for a remote-shaped contract (schema,
 		// origin depth) the table's own verdict per layered node is the
 		// reason — a window no layer holds (contract), a guard the node's
@@ -529,6 +536,24 @@ func leasedLanes(views []NodeView) []string {
 			// land on the worse node knows the lease behind the order.
 			out = append(out, laneID(v)+" (GPU lease overdue, ranked last)")
 		}
+	}
+	return out
+}
+
+// hostRAMBlockedLanes lists agent-enabled, roster-resident remotes excluded by
+// host-RAM scarcity (advertised via health or recorded by the cross-call breaker)
+// so noEligibleRemoteAmong reports DeferClassCapacity instead of a bogus bug alarm.
+func hostRAMBlockedLanes(views []NodeView) []string {
+	var out []string
+	for _, v := range views {
+		if !v.AgentEnabled || !v.AgentResident || !v.HostRAMBlocked {
+			continue
+		}
+		why := strings.TrimSpace(v.HostRAMBlockReason)
+		if why == "" {
+			why = "host RAM too tight for cold seat"
+		}
+		out = append(out, laneID(v)+" ("+why+")")
 	}
 	return out
 }

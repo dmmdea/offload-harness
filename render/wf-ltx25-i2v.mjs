@@ -295,8 +295,17 @@ export function mergeLtx25Batch(graphs) {
   if (!Array.isArray(graphs) || graphs.length < 1 || graphs.length > LTX25_BATCH_MAX) {
     throw new Error(`mergeLtx25Batch: 1 to ${LTX25_BATCH_MAX} clips make one graph, got ${Array.isArray(graphs) ? graphs.length : typeof graphs}`);
   }
+  const has35 = graphs[0]?.["35"]?.class_type === "OffloadFreeAfterEncode";
+  const has36 = graphs[0]?.["36"]?.class_type === "OffloadFreeForDecode";
+  const isKeepResidentBatch = !has35 && !has36 && graphs[0]?.["4"]?.class_type === "OffloadCLIPLoaderDisTorch2";
   for (const graph of graphs) {
-    if (graph?.["35"]?.class_type !== "OffloadFreeAfterEncode" || graph?.["36"]?.class_type !== "OffloadFreeForDecode") {
+    const gHas35 = graph?.["35"]?.class_type === "OffloadFreeAfterEncode";
+    const gHas36 = graph?.["36"]?.class_type === "OffloadFreeForDecode";
+    if (isKeepResidentBatch) {
+      if (gHas35 || gHas36 || graph?.["4"]?.class_type !== "OffloadCLIPLoaderDisTorch2") {
+        throw new Error("mergeLtx25Batch: every clip in a keep-resident batch must be a keep-resident card-only LTX-2.5 graph");
+      }
+    } else if (!gHas35 || !gHas36) {
       throw new Error("mergeLtx25Batch: every clip must be a card-only (multicard) LTX-2.5 graph, with the encoder release (node 35) and the decode release (node 36)");
     }
   }
@@ -323,9 +332,13 @@ export function mergeLtx25Batch(graphs) {
     if (tiled.class_type === "OffloadVAEDecodeTiledOnCards" && tiled.inputs.decode_devices && index < graphs.length - 1) tiled.inputs.keep_replicas = true;
     if (index === 0) return;
     const n = index + 1;
-    out["35"].inputs[`positive_${n}`] = [ltx25BatchNodeId("11", index), 0];
-    out["35"].inputs[`negative_${n}`] = [ltx25BatchNodeId("11", index), 1];
-    out["36"].inputs[`samples_${n}`] = [ltx25BatchNodeId("29", index), 0];
+    if (out["35"]) {
+      out["35"].inputs[`positive_${n}`] = [ltx25BatchNodeId("11", index), 0];
+      out["35"].inputs[`negative_${n}`] = [ltx25BatchNodeId("11", index), 1];
+    }
+    if (out["36"]) {
+      out["36"].inputs[`samples_${n}`] = [ltx25BatchNodeId("29", index), 0];
+    }
     const decode = out[ltx25BatchNodeId("31", index)];
     if (decode.class_type === "OffloadVAEDecodeTiledOnCards") decode.inputs.after = [ltx25BatchNodeId("33", index - 1), 0];
     // the same negative prompt is encoded once

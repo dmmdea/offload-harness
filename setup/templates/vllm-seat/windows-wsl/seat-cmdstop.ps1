@@ -1,4 +1,4 @@
-# seat-cmdstop.ps1 <seat> — llama-swap `cmdStop` for a vLLM seat whose engine runs in WSL.
+﻿# seat-cmdstop.ps1 <seat> — llama-swap `cmdStop` for a vLLM seat whose engine runs in WSL.
 # RENDERED; do not hand-edit.
 #
 # Like seat-cmd.ps1, ONE file serves every Windows seat of the tier: the table below maps the seat argument to the port the
@@ -55,7 +55,8 @@ try { Start-ScheduledTask -TaskName $stopTask -ErrorAction Stop } catch {
 $deadline = (Get-Date).AddSeconds(55)
 $again = 0
 $launching = $false
-$began = $false
+$stopSeen = $false
+$stopRunning = $false
 while ((Get-Date) -lt $deadline) {
   Start-Sleep 2
   $busy = $false
@@ -63,13 +64,15 @@ while ((Get-Date) -lt $deadline) {
   if ($busy) { $launching = $false; continue }
   $launching = ((Get-ScheduledTask -TaskName $startTask -ErrorAction SilentlyContinue).State -eq 'Running')
   $stopRunning = ((Get-ScheduledTask -TaskName $stopTask -ErrorAction SilentlyContinue).State -eq 'Running')
+  if ($stopRunning) { $stopSeen = $true }
   if (-not $launching) {
-    $began = (-not $stopAsked) -or $stopRunning
-    if (-not $began) {
-      # Not running now: it has finished, or it has not begun. Its last start time tells the two apart.
-      try { $began = ((Get-ScheduledTaskInfo -TaskName $stopTask -ErrorAction Stop).LastRunTime -ge $asked.AddSeconds(-1)) } catch { $began = $true }
+    if ($stopRunning) { continue }
+    $finished = (-not $stopAsked) -or $stopSeen
+    if (-not $finished) {
+      # Not running now and not seen running: either it finished between polls, or it has not begun.
+      try { $finished = ((Get-ScheduledTaskInfo -TaskName $stopTask -ErrorAction Stop).LastRunTime -ge $asked.AddSeconds(-1)) } catch { $finished = $true }
     }
-    if ($began) { "[$(Get-Date -Format s)] seat stopped" | Out-File -Append $log; exit 0 }
+    if ($finished) { "[$(Get-Date -Format s)] seat stopped" | Out-File -Append $log; exit 0 }
     continue
   }
   if ((-not $stopRunning) -and $again -lt 3) {
@@ -89,7 +92,11 @@ if ($launching) {
   exit 1
 }
 if (-not $busy) {
-  "[$(Get-Date -Format s)] WARN: the port is silent and the start task has ended, but the stop task was not seen to begin in 55 s" | Out-File -Append $log
+  if ($stopRunning) {
+    "[$(Get-Date -Format s)] WARN: the port is silent and the start task has ended, but the stop task is still running after 55 s" | Out-File -Append $log
+  } else {
+    "[$(Get-Date -Format s)] WARN: the port is silent and the start task has ended, but the stop task was not seen to finish in 55 s" | Out-File -Append $log
+  }
   exit 1
 }
 "[$(Get-Date -Format s)] WARN: seat still answering after 55 s" | Out-File -Append $log

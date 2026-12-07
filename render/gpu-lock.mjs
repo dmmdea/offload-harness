@@ -595,6 +595,7 @@ export async function withGpuSlot(opts, fn) {
     keepComfy,
     comfyManaged = true,
     warm = false,
+    keepResident = false,
     reserveVram,
     api,
     instanceEnv = process.env,
@@ -685,10 +686,11 @@ export async function withGpuSlot(opts, fn) {
     if (cleaning) return; cleaning = true;
     stopWatch();
     if (tickRun) { try { await tickRun; } catch {} }
-    if (comfyManaged) {
-      // ALWAYS, kept or not: a kept instance outlives this runner, and what it still holds is what the
-      // next lease's family is loaded beside. Only a free that reported failure leaves the family
-      // recorded (the next runner then tries again); a fake that returns nothing counts as done.
+    if (comfyManaged && !(keepResident && !failed)) {
+      // ALWAYS (unless keepResident succeeded and intentionally retains weights bounded by COMFY_IDLE_FREE_SEC):
+      // a kept instance outlives this runner, and what it still holds is what the next lease's family is loaded
+      // beside. Only a free that reported failure leaves the family recorded (the next runner then tries again);
+      // a fake that returns nothing counts as done.
       let freed;
       try { freed = await (instanceKey || api ? freeCfy(instance.api) : freeCfy()); } catch { freed = false; }
       if (freed !== false && family) releaseFamily({ comfyDir, key: instanceKey });
@@ -740,6 +742,7 @@ export async function withGpuSlot(opts, fn) {
         ...(instanceKey || instance.port !== DEFAULT_COMFY_PORT ? { api: instance.api } : {}),
         ...(reserveVram != null ? { reserveVram } : {}),
         ...(warm ? { warm: true } : {}),
+        ...(keepResident ? { keepResident: true } : {}),
         // A kept instance is spawned detached and unref'd (comfy-lifecycle.mjs): it must not hold
         // this runner's event loop. It carries the process bound that ends it once it is idle, when
         // there is one. Absent for a runner that tears its own ComfyUI down (COMFY_IDLE_EXIT_SEC=0).

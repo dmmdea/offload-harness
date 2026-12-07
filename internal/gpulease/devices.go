@@ -510,6 +510,9 @@ func (m *Manager) bumpEpochLocked() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if hi := m.maxLiveEpochLocked(); hi > cur {
+		cur = hi
+	}
 	next := cur + 1
 	return next, m.writeEpoch(next)
 }

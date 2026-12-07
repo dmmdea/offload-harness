@@ -272,3 +272,13 @@ test("the recipe file names no machine, user or path", () => {
   const text = JSON.stringify(RECIPES);
   assert.ok(!/[A-Za-z]:[\\/]|\/home\/|\/Users\/|\.local|GPU-[0-9a-f]{8}/i.test(text));
 });
+
+test("dynamicRecipe includes loraLoader and never pairs dual:true with distorch2-host", async () => {
+  const { dynamicRecipe } = await import("./multicard-recipes.mjs");
+  const qwen = dynamicRecipe({ route: "image", family: "qwen-image", unet: "qwen_image_2512_bf16.safetensors", clip: "qwen_2.5_vl_7b_fp8_scaled.safetensors" });
+  assert.equal(qwen.loraLoader, "LoraLoaderModelOnly");
+  const ace = dynamicRecipe({ route: "music", family: "acestep", unet: "acestep_bf16.safetensors", clip: "t5_bf16.safetensors" });
+  assert.equal(ace.clip.loader, "plain");
+  assert.equal(ace.clip.dual, true);
+  assert.doesNotThrow(() => multicardLoaders(ace, { unet: "acestep_bf16.safetensors", clip: "t5_bf16.safetensors", clip2: "qwen_bf16.safetensors", vae: "v.safetensors" }));
+});

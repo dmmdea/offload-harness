@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -107,5 +108,35 @@ func TestGPUReserveDevicesOnTheDisplayCardIsHeldToItsRule(t *testing.T) {
 	}
 	if err := reserve("--vram", "4"); err != nil {
 		t.Fatalf("the desk idle and 4 GiB on 2.6 in use of 15.9 is under the 60 percent cap: the named card is taken: %v", err)
+	}
+}
+
+func TestAcquireNamedCardsFailsClosedWhenCardTableUnreadableOnUnknownHint(t *testing.T) {
+	called := false
+	var out bytes.Buffer
+	_, err := acquireNamedCards(
+		gpulease.Options{Devices: []string{"gpu-bbbb0000-x"}},
+		0,
+		displayUnknown,
+		func() (gpulease.AllocInput, error) {
+			return gpulease.AllocInput{}, errors.New("nvidia-smi unavailable")
+		},
+		func(gpulease.Options, time.Duration) (*gpulease.Lease, error) {
+			called = true
+			return nil, nil
+		},
+		&out,
+		func(time.Duration) {},
+		time.Now,
+		"gpu hold",
+	)
+	if err == nil {
+		t.Fatal("expected refusal when card table is unreadable even on displayUnknown hint")
+	}
+	if called {
+		t.Fatal("acquire must not be invoked when card table cannot be read")
+	}
+	if !strings.Contains(err.Error(), "could not be read") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

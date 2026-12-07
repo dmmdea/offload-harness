@@ -185,7 +185,7 @@ export function buildQwenImageEdit({
   const modelSrc = lora ? "6" : "1";
   if (lora) {
     // The bypass loader (card-only fp8mixed recipe) leaves the LoRA unmerged: the merging one ran out of memory requantising on the storage card.
-    g["6"] = { class_type: recipe ? recipe.loraLoader : "LoraLoaderModelOnly", inputs: { model: ["1", 0], lora_name: lora, strength_model: loraStrength } };
+    g["6"] = { class_type: (recipe && recipe.loraLoader) || "LoraLoaderModelOnly", inputs: { model: ["1", 0], lora_name: lora, strength_model: loraStrength } };
   }
   g["7"] = { class_type: "ModelSamplingAuraFlow", inputs: { model: [modelSrc, 0], shift } };
 

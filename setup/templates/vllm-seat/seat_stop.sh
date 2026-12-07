@@ -42,7 +42,7 @@ MP_PORT="${SEAT_MP_PORT:-18796}"
 WAIT="${SEAT_REAP_WAIT_SEC:-10}"
 case "$WAIT" in *[!0-9]*) echo "seat_stop: WARN SEAT_REAP_WAIT_SEC='$WAIT' is not a number of seconds; using 10"; WAIT=10 ;; esac
 WAIT=$((10#$WAIT))
-PAT="vllm serve .*--port $PORT"
+PAT="vllm serve .*--port $PORT( |\$)"
 # The API server owns the engine as CHILD processes ("VLLM::EngineCore", "VLLM::Worker_TP0" …). Killing the server
 # alone leaves them alive when it dies mid-request — measured 2026-09-05: an EngineCore + worker outlived the
 # unload by 8 minutes holding 1.8 / 12 / 3.5 GB on three cards with the port free, so llama-swap saw a clean
@@ -149,14 +149,16 @@ if ss -ltn 2>/dev/null | grep -q ":$PORT "; then echo "seat_stop: WARN :$PORT st
 # VRAM readback: the stop is only real when the seat's cards are empty again. Warning, not failure — the
 # holder may be another seat that legitimately shares a card; the message names it.
 DEVS="${SEAT_DEVICES:-0,1}"; VFLOOR="${SEAT_VRAM_FLOOR_MIB:-1024}"; held=""
-if command -v nvidia-smi >/dev/null 2>&1; then
+NVSMI="$(command -v nvidia-smi 2>/dev/null || true)"
+[ -z "$NVSMI" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && NVSMI=/usr/lib/wsl/lib/nvidia-smi
+if [ -n "$NVSMI" ]; then
   sleep 2
   for d in ${DEVS//,/ }; do
     vf_var="SEAT_VRAM_FLOOR_MIB_$d"; vf="${!vf_var:-$VFLOOR}"   # per-device floor (seat_fg.sh): a display card keeps the desktop
-    used="$(CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$d" 2>/dev/null | head -1 | tr -d ' ')"
+    used="$(CUDA_DEVICE_ORDER=PCI_BUS_ID "$NVSMI" --query-gpu=memory.used --format=csv,noheader,nounits -i "$d" 2>/dev/null | head -1 | tr -d ' ')"
     if [ -n "$used" ] && [ "$used" -gt "$vf" ] 2>/dev/null; then held="$held dev$d=${used}MiB>${vf}"; fi
   done
-  [ -n "$held" ] && echo "seat_stop: WARN seat devices still hold VRAM after the stop:$held — holders: $(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | tr '\n' ';')"
+  [ -n "$held" ] && echo "seat_stop: WARN seat devices still hold VRAM after the stop:$held — holders: $("$NVSMI" --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | tr '\n' ';')"
 fi
 # --- exit status: seat_fg.stale-mp.tests.sh runs from here to the end as well ---
 # A process that survived SIGKILL (or an MP server that did) is an incomplete stop: say so and fail, like a bound port.

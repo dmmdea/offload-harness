@@ -22,11 +22,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
+	"github.com/dmmdea/offload-harness/internal/seatinflight"
 )
 
 // HeaderLeaseEpoch lets a caller running inside a live GPU lease prove its
@@ -83,18 +85,35 @@ func New(cfg Config) (*Proxy, error) {
 	}, nil
 }
 
+var (
+	errInvalidPath       = errors.New("seatproxy: request path must be canonical")
+	errAmbiguousModelKey = errors.New("seatproxy: ambiguous model field in request")
+)
+
 // ServeHTTP enforces GPU leases on model-loading routes and forwards everything
 // else transparently to upstream llama-swap.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	model, needsGate := extractTargetModel(r)
+	cleanPath, err := canonicalRequestPath(r)
+	if err != nil {
+		writeBadRequestError(w, err)
+		return
+	}
+
+	model, needsGate, err := extractTargetModel(r, cleanPath)
+	if err != nil {
+		writeBadRequestError(w, err)
+		return
+	}
 	if !needsGate {
 		p.rp.ServeHTTP(w, r)
 		return
 	}
 
 	if hdr := strings.TrimSpace(r.Header.Get(HeaderLeaseEpoch)); hdr != "" {
-		if ep, err := strconv.ParseUint(hdr, 10, 64); err == nil && ep != 0 {
+		if ep, perr := strconv.ParseUint(hdr, 10, 64); perr == nil && ep != 0 {
 			if modelaffinity.AllBlockingLeasesMatchEpoch(model, ep) {
+				end := seatinflight.Begin(model)
+				defer end()
 				p.rp.ServeHTTP(w, r)
 				return
 			}
@@ -102,11 +121,38 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deadline := time.Now().Add(p.wait)
-	if _, err := modelaffinity.AwaitModelRoute(r.Context(), p.upstream.String(), model, r.URL.Path, deadline); err != nil {
-		writeBusyError(w, err)
+	for {
+		if _, err := modelaffinity.AwaitModelRoute(r.Context(), p.upstream.String(), model, cleanPath, deadline); err != nil {
+			writeBusyError(w, err)
+			return
+		}
+		end := seatinflight.Begin(model)
+		if modelaffinity.WouldBlockUpstream(r.Context(), p.upstream.String(), model) {
+			end()
+			if r.Context().Err() != nil || !time.Now().Before(deadline) {
+				if _, aerr := modelaffinity.AwaitModelRoute(r.Context(), p.upstream.String(), model, cleanPath, deadline); aerr != nil {
+					writeBusyError(w, aerr)
+					return
+				}
+			}
+			continue
+		}
+		defer end()
+		p.rp.ServeHTTP(w, r)
 		return
 	}
-	p.rp.ServeHTTP(w, r)
+}
+
+func writeBadRequestError(w http.ResponseWriter, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"message": err.Error(),
+			"type":    "invalid_request_error",
+			"code":    "invalid_request",
+		},
+	})
 }
 
 func writeBusyError(w http.ResponseWriter, err error) {
@@ -122,46 +168,112 @@ func writeBusyError(w http.ResponseWriter, err error) {
 	})
 }
 
-// extractTargetModel classifies whether r can cause llama-swap to load a model
-// and, if so, extracts the model name without mutating the body seen by the
-// upstream server.
-func extractTargetModel(r *http.Request) (string, bool) {
-	path := r.URL.Path
-	if model, ok := modelaffinity.ParseUpstreamPath(path); ok {
-		return model, true
+// canonicalRequestPath rejects non-canonical paths (double slashes, dot
+// segments, backslashes, or percent-encoded path separators) so seatproxy and
+// upstream llama-swap can never disagree on which route a request hits.
+func canonicalRequestPath(r *http.Request) (string, error) {
+	raw := r.URL.Path
+	if raw == "" || !strings.HasPrefix(raw, "/") {
+		return "", errInvalidPath
 	}
-	if r.Method == http.MethodOptions || r.Method == http.MethodHead {
-		return "", false
+	if strings.Contains(raw, "//") || strings.Contains(raw, "\\") || strings.ContainsRune(raw, 0) {
+		return "", errInvalidPath
 	}
-	if r.Method == http.MethodGet {
-		if qModel := strings.TrimSpace(r.URL.Query().Get("model")); qModel != "" && (path == "/props" || isModelDispatchedPath(path)) {
-			return qModel, true
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "." || seg == ".." {
+			return "", errInvalidPath
 		}
-		return "", false
 	}
-	if !isModelDispatchedPath(path) {
-		return "", false
+	if rp := r.URL.RawPath; rp != "" {
+		low := strings.ToLower(rp)
+		if strings.Contains(low, "%2f") || strings.Contains(low, "%5c") || strings.Contains(low, "%00") {
+			return "", errInvalidPath
+		}
 	}
-	if qModel := strings.TrimSpace(r.URL.Query().Get("model")); qModel != "" && r.Body == nil {
-		return qModel, true
-	}
-	model := peekModelFromBody(r)
-	if model == "" {
-		model = strings.TrimSpace(r.URL.Query().Get("model"))
-	}
-	return model, true
+	return path.Clean(raw), nil
 }
 
-func peekModelFromBody(r *http.Request) string {
+// extractTargetModel classifies whether r can cause llama-swap to load a model
+// and, if so, extracts the model name without mutating the body seen by the
+// upstream server. Unknown or mutating routes fail closed (needsGate = true).
+func extractTargetModel(r *http.Request, cleanPath string) (string, bool, error) {
+	if model, ok := modelaffinity.ParseUpstreamPath(cleanPath); ok {
+		return model, true, nil
+	}
+	if cleanPath == "/upstream" {
+		return "", true, nil
+	}
+	if r.Method == http.MethodOptions || r.Method == http.MethodHead {
+		return "", false, nil
+	}
+	qModel, hasQueryModel, err := extractQueryModel(r.URL.Query())
+	if err != nil {
+		return "", false, err
+	}
+	if r.Method == http.MethodGet {
+		if cleanPath == "/props" {
+			if hasQueryModel && qModel != "" {
+				return qModel, true, nil
+			}
+			return "", false, nil
+		}
+		if isReadOnlyGetPath(cleanPath) {
+			return "", false, nil
+		}
+		return qModel, true, nil
+	}
+	if r.Method == http.MethodPost && isUnloadOnlyPath(cleanPath) {
+		return "", false, nil
+	}
+	// Fail closed for all other POST/PUT/PATCH/DELETE and non-read-only methods.
 	if r.Body == nil || r.Body == http.NoBody {
-		return ""
+		return qModel, true, nil
+	}
+	bodyModel, hasBodyModel, err := peekModelFromBody(r)
+	if err != nil {
+		return "", false, err
+	}
+	if hasBodyModel && hasQueryModel && bodyModel != "" && qModel != "" && bodyModel != qModel {
+		return "", false, fmt.Errorf("%w: query model %q conflicts with body model %q", errAmbiguousModelKey, qModel, bodyModel)
+	}
+	if bodyModel != "" {
+		return bodyModel, true, nil
+	}
+	return qModel, true, nil
+}
+
+func extractQueryModel(q url.Values) (string, bool, error) {
+	var found string
+	var seen bool
+	for k, vals := range q {
+		if !strings.EqualFold(k, "model") {
+			continue
+		}
+		if k != "model" {
+			return "", false, fmt.Errorf("%w: non-canonical query key %q", errAmbiguousModelKey, k)
+		}
+		for _, v := range vals {
+			v = strings.TrimSpace(v)
+			if seen && v != found {
+				return "", false, fmt.Errorf("%w: duplicate query key \"model\"", errAmbiguousModelKey)
+			}
+			found = v
+			seen = true
+		}
+	}
+	return found, seen, nil
+}
+
+func peekModelFromBody(r *http.Request) (string, bool, error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return "", false, nil
 	}
 	orig := r.Body
 	limited := io.LimitReader(orig, maxInspectBytes+1)
 	buf, err := io.ReadAll(limited)
 	if err != nil {
 		r.Body = io.NopCloser(bytes.NewReader(buf))
-		return ""
+		return "", false, nil
 	}
 	if int64(len(buf)) > maxInspectBytes {
 		// Stream the full original body without buffering unbounded uploads.
@@ -172,7 +284,7 @@ func peekModelFromBody(r *http.Request) string {
 			Reader: io.MultiReader(bytes.NewReader(buf), orig),
 			Closer: orig,
 		}
-		return ""
+		return "", false, nil
 	}
 	_ = orig.Close()
 	r.Body = io.NopCloser(bytes.NewReader(buf))
@@ -185,63 +297,133 @@ func peekModelFromBody(r *http.Request) string {
 	mediaType, params, _ := mime.ParseMediaType(ct)
 	if strings.HasPrefix(mediaType, "multipart/") {
 		if boundary := params["boundary"]; boundary != "" {
-			mr := multipart.NewReader(bytes.NewReader(buf), boundary)
-			for {
-				part, perr := mr.NextPart()
-				if perr != nil {
-					break
-				}
-				if part.FormName() == "model" {
-					val, _ := io.ReadAll(io.LimitReader(part, 4096))
-					_ = part.Close()
-					return strings.TrimSpace(string(val))
-				}
-				_ = part.Close()
-			}
+			return parseMultipartModel(buf, boundary)
 		}
-		return ""
+		return "", false, nil
+	}
+	if mediaType == "application/x-www-form-urlencoded" {
+		vals, perr := url.ParseQuery(string(buf))
+		if perr != nil {
+			return "", false, nil
+		}
+		return extractQueryModel(vals)
 	}
 
-	var envelope struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(buf, &envelope) == nil {
-		return strings.TrimSpace(envelope.Model)
-	}
-	return ""
+	return parseStrictJSONModel(buf)
 }
 
-// isModelDispatchedPath matches llama-swap's model-dispatched routes (and their
-// versionless /v/... aliases). Registered in upstream_fence_lint_test.go
-// because every matched route is fenced by modelaffinity.AwaitModelRoute above.
-func isModelDispatchedPath(path string) bool {
-	if strings.HasPrefix(path, "/v/") {
-		path = "/v1/" + strings.TrimPrefix(path, "/v/")
+func parseMultipartModel(buf []byte, boundary string) (string, bool, error) {
+	mr := multipart.NewReader(bytes.NewReader(buf), boundary)
+	var model string
+	seen := false
+	for {
+		part, perr := mr.NextPart()
+		if perr != nil {
+			break
+		}
+		name := part.FormName()
+		if strings.EqualFold(name, "model") {
+			val, _ := io.ReadAll(io.LimitReader(part, 4096))
+			_ = part.Close()
+			if name != "model" {
+				return "", false, fmt.Errorf("%w: non-canonical multipart key %q", errAmbiguousModelKey, name)
+			}
+			if seen {
+				return "", false, fmt.Errorf("%w: duplicate multipart key \"model\"", errAmbiguousModelKey)
+			}
+			model = strings.TrimSpace(string(val))
+			seen = true
+			continue
+		}
+		_ = part.Close()
 	}
-	switch path {
-	case "/v1/chat/completions",
-		"/v1/responses",
-		"/v1/completions",
-		"/v1/messages",
-		"/v1/messages/count_tokens",
-		"/v1/embeddings",
-		"/reranking",
-		"/rerank",
-		"/v1/rerank",
-		"/v1/reranking",
-		"/infill",
-		"/completion",
-		"/tokenize",
-		"/v1/audio/speech",
-		"/v1/audio/voices",
-		"/v1/audio/transcriptions",
-		"/v1/images/generations",
-		"/v1/images/edits",
-		"/sdapi/v1/txt2img",
-		"/sdapi/v1/img2img",
-		"/sdapi/v1/loras",
-		"/audioapi/v1/tasks/run":
+	return model, seen, nil
+}
+
+// parseStrictJSONModel extracts the top-level exact-case "model" string field
+// from a JSON object and rejects duplicate or case-variant keys ("MODEL", etc.)
+// so seatproxy and upstream llama-swap (gjson first-key-wins) cannot diverge.
+func parseStrictJSONModel(buf []byte) (string, bool, error) {
+	trimmed := bytes.TrimSpace(buf)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", false, nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return "", false, nil
+	}
+	var model string
+	seen := false
+	for dec.More() {
+		ktok, kerr := dec.Token()
+		if kerr != nil {
+			return "", false, nil
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return "", false, nil
+		}
+		if strings.EqualFold(key, "model") {
+			if key != "model" {
+				return "", false, fmt.Errorf("%w: case-variant JSON key %q", errAmbiguousModelKey, key)
+			}
+			if seen {
+				return "", false, fmt.Errorf("%w: duplicate JSON key \"model\"", errAmbiguousModelKey)
+			}
+			var raw json.RawMessage
+			if derr := dec.Decode(&raw); derr != nil {
+				return "", false, nil
+			}
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				model = strings.TrimSpace(s)
+			}
+			seen = true
+			continue
+		}
+		var skip json.RawMessage
+		if derr := dec.Decode(&skip); derr != nil {
+			return "", false, nil
+		}
+	}
+	return model, seen, nil
+}
+
+// isReadOnlyGetPath is the explicit allowlist of GET routes on llama-swap that
+// can never trigger a model load. Everything else fails closed through the gate.
+func isReadOnlyGetPath(cleanPath string) bool {
+	switch cleanPath {
+	case "/",
+		"/health",
+		"/healthz",
+		"/ready",
+		"/running",
+		"/v1/models",
+		"/v/models",
+		"/models",
+		"/metrics",
+		"/api/events",
+		"/favicon.ico",
+		"/robots.txt",
+		"/unload",
+		"/ui",
+		"/log",
+		"/logs":
 		return true
 	}
-	return false
+	return strings.HasPrefix(cleanPath, "/ui/") ||
+		strings.HasPrefix(cleanPath, "/log/") ||
+		strings.HasPrefix(cleanPath, "/logs/")
+}
+
+// isUnloadOnlyPath matches llama-swap endpoints that strictly unload models and
+// can never load one, so drain/unload calls from a lease holder never deadlock.
+func isUnloadOnlyPath(cleanPath string) bool {
+	return cleanPath == "/unload" ||
+		cleanPath == "/api/models/unload" ||
+		strings.HasPrefix(cleanPath, "/api/models/unload/")
 }

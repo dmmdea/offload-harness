@@ -59,7 +59,7 @@ export class UsageError extends Error {}
 export const EDIT_DEFAULT_FAMILY = "qwen-image-edit-2511";
 export const EDIT_FAMILIES = Object.freeze([EDIT_DEFAULT_FAMILY, "qwen-image-2.1"]);
 
-const BOOL_FLAGS = ["no-lock"];
+const BOOL_FLAGS = ["no-lock", "keep-comfy"];
 const ONLY_2511 = ["preset", "lora", "lora-strength", "megapixels", "shift", "loader"];
 const ONLY_21 = ["resolution", "cache-device", "cache-dtype", "transparent", "schedule"];
 
@@ -328,7 +328,16 @@ async function main() {
   // named, not two, a display card). Its own environment names the instance, so the api and the lease slot read it too.
   let placement = null;
   try {
-    placement = planImageMulticard({ route: "edit", family: flags.family || EDIT_DEFAULT_FAMILY, unet: flags.unet || process.env.COMFY_EDIT_UNET, clip: flags.clip, flags, comfyDir: COMFY_DIR, say: (m) => console.error(m) });
+    let editCanvas;
+    const resNum = Number(flags.resolution || 0);
+    const mpNum = Number(flags.megapixels || 0);
+    if (resNum > 0) {
+      editCanvas = { width: resNum, height: resNum };
+    } else if (mpNum > 0) {
+      const side = Math.round(Math.sqrt(mpNum * 1e6));
+      editCanvas = { width: side, height: side };
+    }
+    placement = planImageMulticard({ route: "edit", family: flags.family || EDIT_DEFAULT_FAMILY, unet: flags.unet || process.env.COMFY_EDIT_UNET, clip: flags.clip, flags, comfyDir: COMFY_DIR, ...(editCanvas ? { canvas: editCanvas } : {}), say: (m) => console.error(m) });
   } catch (e) { console.error("PLACEMENT REFUSED: " + e.message); process.exit(2); }
   const API = comfyApi(flags.api, placement ? placement.env : process.env);
   let plan;
@@ -344,7 +353,7 @@ async function main() {
   const render = () => renderEdit({ out, API, plan, placement, inputDir });
 
   await withGpuSlot(
-    { noLock: flags["no-lock"], comfyManaged: true, api: API, reserveVram: flags["reserve-vram"],
+    { noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api: API, reserveVram: flags["reserve-vram"],
       family: familySignature(flags.family || EDIT_DEFAULT_FAMILY, flags.unet || process.env.COMFY_EDIT_UNET),
       ...lifecycleOptions(placement) },
     render,

@@ -52,8 +52,9 @@ type acquireFn func(opts gpulease.Options, wait time.Duration) (*gpulease.Lease,
 type displayHint int
 
 const (
-	// displayUnknown: no table was read against the set (a hand-run holder). The gate reads one; when it cannot, the
-	// set takes its place in the line as it always did, because nothing shows it is the screen's card.
+	// displayUnknown: no table was read against the set (a hand-run holder). The gate reads one; when it cannot,
+	// it fails closed (retrying while --wait lasts and refusing if still unreadable) so an unreadable card table
+	// can never bypass the display card's rule.
 	displayUnknown displayHint = iota
 	// displayClear: the caller's table shows the set clear of the display card: straight to the line, no further read,
 	// so a reserve that never names the screen's card costs nothing more than it did.
@@ -112,14 +113,10 @@ func acquireNamedCards(opts gpulease.Options, wait time.Duration, hint displayHi
 			return nil, gpulease.ErrCancelled
 		}
 		in, err := build()
-		if err != nil && hint == displayUnknown && !waited {
-			// Only the card table fails a build. Nothing has shown this set to be the screen's card (no table was read
-			// against it before), so it takes its place in the line as it did before this rule.
-			return acquire(opts, wait)
-		}
 		if err != nil {
-			// A table showed this set includes the display card, and without a fresh one the request cannot be shown to
-			// stay within the rule, so nothing is taken: the read is tried again while --wait lasts.
+			// Fail closed (Invariant 1b): without a readable card table we cannot verify
+			// whether this named set includes the operator's display card or fits under
+			// the display cap, so retry within --wait and refuse if still unreadable.
 			why := "the card table could not be read (" + err.Error() + "), so these cards cannot be checked against the display card's rule"
 			if remaining() <= 0 {
 				return nil, fmt.Errorf("%s: %s; nothing was taken", prefix, why)

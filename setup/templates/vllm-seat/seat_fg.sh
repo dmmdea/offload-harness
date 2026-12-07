@@ -94,6 +94,17 @@ if [ "${SEAT_USE_FLOCK:-1}" = "1" ] && command -v flock >/dev/null 2>&1; then
   fi
 fi
 printf '%s %s\n' "$$" "$(proc_start $$)" > "$LAUNCH_MARK" 2>/dev/null || echo "seat_fg: WARN could not write the launch marker $LAUNCH_MARK — a stop that arrives before the engine starts will not end this launch"
+find_nvsmi() {
+  local p=""
+  if [ -n "${VENV:-}" ] && [ -x "$VENV/bin/nvidia-smi" ]; then
+    p="$VENV/bin/nvidia-smi"
+  else
+    p="$(command -v nvidia-smi 2>/dev/null || true)"
+    [ -z "$p" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && p=/usr/lib/wsl/lib/nvidia-smi
+  fi
+  printf '%s' "$p"
+}
+NVSMI="$(find_nvsmi)"
 # Launch-time GPU lease check (Wave 3): refuse to boot vLLM onto cards currently held by a live media or
 # exclusive text GPU lease (checked both before starting the MP server and right before exec vllm serve).
 check_gpu_lease() {
@@ -110,8 +121,7 @@ check_gpu_lease() {
   local py=""
   if [ -x "$VENV/bin/python" ]; then py="$VENV/bin/python"; else py="$(command -v python3 2>/dev/null)"; fi
   [ -n "$py" ] || return 0
-  local nvsmi=""
-  nvsmi="$(command -v nvidia-smi 2>/dev/null)"; [ -z "$nvsmi" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ] && nvsmi=/usr/lib/wsl/lib/nvidia-smi
+  local nvsmi="${NVSMI:-$(find_nvsmi)}"
   local seat_uuids=""
   if [ -n "$nvsmi" ] && [ -n "${SEAT_DEVICES:-}" ]; then
     local d u all_ok=1
@@ -128,11 +138,21 @@ ldir, seat_csv, inherit = sys.argv[1], sys.argv[2], sys.argv[3].strip()
 seat_set = {x.strip().lower() for x in seat_csv.split(",") if x.strip()}
 now_s = time.time()
 now_ms = int(now_s * 1000)
+# Normalize lease_dir whether the caller passed <root>/gpu or <root>/gpu/lease.
+clean_dir = os.path.normpath(ldir)
+if os.path.basename(clean_dir) == "lease":
+    lease_dir = clean_dir
+else:
+    lease_dir = os.path.join(clean_dir, "lease")
 paths = []
-whole = os.path.join(ldir, "lease", "meta.json")
+whole = os.path.join(lease_dir, "meta.json")
 if os.path.isfile(whole):
     paths.append(whole)
-paths.extend(sorted(glob.glob(os.path.join(ldir, "e", "*", "meta.json"))))
+for p in sorted(glob.glob(os.path.join(lease_dir, "e", "*.json"))):
+    base = os.path.basename(p)
+    if base.endswith(".tmp") or base.endswith(".restamp"):
+        continue
+    paths.append(p)
 for p in paths:
     try:
         with open(p, "r", encoding="utf-8") as f:
@@ -154,7 +174,7 @@ for p in paths:
     exp_ms = int(m.get("expires_at_ms") or 0)
     fresh = (exp_ms > 0 and now_ms < exp_ms)
     if not fresh and ep:
-        hb = os.path.join(ldir, "hb", ep)
+        hb = os.path.join(lease_dir, f"hb.{ep}")
         try:
             if now_s - os.path.getmtime(hb) < 150:
                 fresh = True
@@ -717,18 +737,19 @@ systemctl stop "$MP_UNIT" 2>/dev/null; systemctl reset-failed "$MP_UNIT" 2>/dev/
 # SEAT_VRAM_FLOOR_MIB (default 1024) — a display card never drops below the desktop's own 2-4 GB, so one global
 # floor either never clears there or is too loose to catch a previous engine on the other cards.
 DEVS="${SEAT_DEVICES:-0,1}"; VWAIT="${SEAT_VRAM_WAIT_SEC:-60}"; VFLOOR="${SEAT_VRAM_FLOOR_MIB:-1024}"
-if command -v nvidia-smi >/dev/null 2>&1 && [ "$VWAIT" -gt 0 ] 2>/dev/null; then
+NVSMI="${NVSMI:-$(find_nvsmi)}"
+if [ -n "$NVSMI" ] && [ "$VWAIT" -gt 0 ] 2>/dev/null; then
   deadline=$(( $(date +%s) + VWAIT )); busy=""
   while :; do
     busy=""
     for d in ${DEVS//,/ }; do
       vf_var="SEAT_VRAM_FLOOR_MIB_$d"; vf="${!vf_var:-$VFLOOR}"   # per-device floor, else the global one
-      used="$(CUDA_DEVICE_ORDER=PCI_BUS_ID nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i "$d" 2>/dev/null | head -1 | tr -d ' ')"
+      used="$(CUDA_DEVICE_ORDER=PCI_BUS_ID "$NVSMI" --query-gpu=memory.used --format=csv,noheader,nounits -i "$d" 2>/dev/null | head -1 | tr -d ' ')"
       if [ -n "$used" ] && [ "$used" -gt "$vf" ] 2>/dev/null; then busy="$busy dev$d=${used}MiB>${vf}"; fi
     done
     [ -z "$busy" ] && break
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "seat_fg: WARNING — seat devices still hold VRAM above their floor after ${VWAIT} s:$busy — holders: $(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | tr '\n' ';')"
+      echo "seat_fg: WARNING — seat devices still hold VRAM above their floor after ${VWAIT} s:$busy — holders: $("$NVSMI" --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | tr '\n' ';')"
       break
     fi
     sleep 2

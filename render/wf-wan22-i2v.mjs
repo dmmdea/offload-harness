@@ -130,7 +130,7 @@ export function buildWan22I2V({
   // placement (helper flag --wan-placement): "single" (default, today's graph) | "multicard" (the card-only placement on two
   // cards, see the PLACEMENT note in the header). residentGb is the multicard share of each expert kept on the compute card.
   // warn takes the one-line notes (stderr by default).
-  placement = WAN_PLACEMENT_DEFAULT, residentGb = WAN_RESIDENT_GB_DEFAULT, warn = (line) => console.error(line),
+  placement = WAN_PLACEMENT_DEFAULT, residentGb = WAN_RESIDENT_GB_DEFAULT, ditAllocation = "", warn = (line) => console.error(line),
 } = {}) {
   if (!imagePath) throw new Error("buildWan22I2V: imagePath is required");
   if (!prompt) throw new Error("buildWan22I2V: prompt is required");
@@ -179,7 +179,7 @@ export function buildWan22I2V({
   // multicard: the DisTorch2 loader with compute on the compute card and the allocation string that keeps `residentGb` GiB of the
   // expert there and the rest ("*") on the storage card. virtual_vram_gb 0 and donor "cpu" are inputs the loader requires and does
   // not use here (the string names only cards: measured, no host growth); eject_models false as measured.
-  const allocation = multicard ? `${WAN_COMPUTE_DEVICE},${Number(residentGb.toFixed(2))}gb;${WAN_STORAGE_DEVICE},*` : "";
+  const allocation = multicard ? (ditAllocation || `${WAN_COMPUTE_DEVICE},${Number(residentGb.toFixed(2))}gb;${WAN_STORAGE_DEVICE},*`) : "";
   // A .gguf expert loads through the GGUF flavour of the same loader (no weight_dtype input: the quant type is in the file). With an
   // allocation string set and virtual_vram_gb 0 the loader ignores donor_device; the donor is the storage card.
   const multicardLoader = (unet) => /\.gguf$/i.test(unet)

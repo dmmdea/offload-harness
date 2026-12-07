@@ -542,7 +542,10 @@ async function main() {
   // named, not two, a display card). Its own environment names the instance, so the api and the lease slot read it too.
   let placement = null;
   try {
-    placement = planImageMulticard({ route: "image", family: flags.family, unet: flags.ckpt || process.env.COMFY_CKPT, clip: flags.clip, flags, comfyDir: COMFY_DIR, isGraph: !!flags.graph, say: (m) => console.error(m) });
+    const reqW = Number(pos[3] || flags.width || 0);
+    const reqH = Number(pos[4] || flags.height || 0);
+    const canvas = reqW > 0 && reqH > 0 ? { width: reqW, height: reqH } : undefined;
+    placement = planImageMulticard({ route: "image", family: flags.family, unet: flags.ckpt || process.env.COMFY_CKPT, clip: flags.clip, flags, comfyDir: COMFY_DIR, isGraph: !!flags.graph, ...(canvas ? { canvas } : {}), say: (m) => console.error(m) });
   } catch (e) { console.error("PLACEMENT REFUSED: " + e.message); process.exit(2); }
   const API = comfyApi(flags.api, placement ? placement.env : process.env);
   if (!out) { console.error('usage: node comfy-render.mjs <out.png> "<prompt>" [seed] [w] [h] [flags]   |   <out.png> --graph wf.json'); process.exit(2); }

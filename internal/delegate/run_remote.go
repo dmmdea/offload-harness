@@ -414,6 +414,12 @@ func (r *runner) runRemote(ctx context.Context, base, jobID string, contract cor
 			pr.Result = wire
 			pr.Node = wire.NodeID
 			pr.Seat = wire.Seat
+			if HostRAMDefer(wire) {
+				// Record the firm per-node cooldown and cross-call block immediately,
+				// even though an acked remote result is terminal (ADR 0064) and never
+				// routes through isReplaceable -> noteRefusal.
+				r.noteCooldown(PlacedResult{ranBase: base, Result: wire})
+			}
 			if !wire.Deferred {
 				pr.gradeAcceptance(contract, wire)
 				r.noteFingerprint(base, contract, wire, pr.AcceptanceFailures)
