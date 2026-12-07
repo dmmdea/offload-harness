@@ -178,17 +178,17 @@ const foreignDisplayProbeTimeout = 1200 * time.Millisecond
 // never an error the caller must handle — this is advisory evidence for a
 // warning line, not a gate on GPU work.
 func foreignGPUHolders(ctx context.Context, cfg config.Config) []ForeignGPUHolder {
+	fctx, cancel := context.WithTimeout(ctx, foreignProbeTimeout)
+	defer cancel()
 	type result struct {
 		holders []ForeignGPUHolder
 	}
 	done := make(chan result, 1)
-	go func() { done <- result{rawForeignGPUHolders(ctx, cfg)} }()
+	go func() { done <- result{rawForeignGPUHolders(fctx, cfg)} }()
 	select {
 	case r := <-done:
 		return r.holders
-	case <-time.After(foreignProbeTimeout):
-		return nil
-	case <-ctx.Done():
+	case <-fctx.Done():
 		return nil
 	}
 }

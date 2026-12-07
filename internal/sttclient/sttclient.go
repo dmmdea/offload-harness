@@ -30,6 +30,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/gpuactivity"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatwait"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
 	"llamaswap-pp-cli/pkg/llamaswap"
@@ -292,6 +293,10 @@ const maxErrorBody = 4096
 // until the answer is read, so a second caller waits for the connection to fully drain), and marks the call where
 // other processes can see it (modelaffinity.Call). A call whose model went away under it is sent again: the audio is on
 // disk, the request is the same, and llama-swap loads the model back. It waits at the fence like a new call, so a lease
+// maxSTTResponseBytes bounds a 200 OK transcription JSON body so a misbehaving
+// server cannot OOM the caller (64 MiB holds tens of hours of verbose_json).
+const maxSTTResponseBytes = 64 << 20
+
 // that took the model is waited for, and it is bounded by the call's own timeout (seatwait.Resend).
 func (c *Client) exchange(ctx context.Context, model, path, contentType string, body []byte) (reply, error) {
 	call := modelaffinity.Call{Kind: gpuactivity.KindSTT, Endpoint: c.base, Model: model, Path: path, Fence: c.fenceWaitLeft(), Slot: &inferMu}
@@ -314,11 +319,15 @@ func (c *Client) exchange(ctx context.Context, model, path, contentType string, 
 			}
 			defer resp.Body.Close()
 			rep.status = resp.StatusCode
-			var answer io.Reader = resp.Body
+			var answer io.Reader = io.LimitReader(resp.Body, maxSTTResponseBytes+1)
 			if resp.StatusCode != http.StatusOK {
 				answer = io.LimitReader(resp.Body, maxErrorBody)
 			}
 			rep.body, rep.cut = io.ReadAll(answer)
+			if resp.StatusCode == http.StatusOK && int64(len(rep.body)) > maxSTTResponseBytes {
+				rep.body = nil
+				rep.cut = fmt.Errorf("sttclient: response body exceeded %d MiB cap", maxSTTResponseBytes>>20)
+			}
 			return nil
 		})
 		cancel()
@@ -337,7 +346,7 @@ func (c *Client) exchange(ctx context.Context, model, path, contentType string, 
 func New(base string, timeout time.Duration) *Client {
 	return &Client{
 		base: strings.TrimRight(base, "/"),
-		http: &http.Client{Timeout: timeout},
+		http: &http.Client{Timeout: timeout, Transport: netguard.NoProxyTransport()},
 	}
 }
 

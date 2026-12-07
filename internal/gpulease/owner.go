@@ -711,6 +711,18 @@ func (m *Manager) standing(info Info, grace time.Duration, stamp bool) Standing 
 // every lease (orphaned, overdue and stalled are each true if true of ANY of them) and the
 // detail of the most escalated one.
 func (m *Manager) StandingAll(info Info, grace time.Duration) Standing {
+	return m.standingAll(info, grace, true)
+}
+
+// StandingAllReadOnly is StandingAll without stamping or clearing orphan
+// markers (never takes the epoch lock or mutates disk). Use it from hot
+// read-only surfaces like /fleet/health while a background observer runs
+// StandingAll to maintain orphan markers.
+func (m *Manager) StandingAllReadOnly(info Info, grace time.Duration) Standing {
+	return m.standingAll(info, grace, false)
+}
+
+func (m *Manager) standingAll(info Info, grace time.Duration, stamp bool) Standing {
 	var out Standing
 	rank := func(st Standing) int {
 		switch st.Escalation() {
@@ -726,7 +738,7 @@ func (m *Manager) StandingAll(info Info, grace time.Duration) Standing {
 		return 0
 	}
 	for i, l := range info.Each() {
-		st := m.Standing(l, grace)
+		st := m.standing(l, grace, stamp)
 		orphaned, overdue, stalled := out.Orphaned || st.Orphaned, out.Overdue || st.Overdue, out.Stalled || st.Stalled
 		treeOrphan := out.TreeOrphan || st.TreeOrphan
 		if i == 0 || rank(st) > rank(out) {

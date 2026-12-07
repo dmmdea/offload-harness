@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatload"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
 )
@@ -145,7 +146,7 @@ func New(cfg config.Config) *Guard {
 	constructed.Add(1)
 	root := swapclient.BaseURL(cfg.Endpoint)
 	path := strings.TrimSpace(cfg.ServingConfigPath)
-	hc := &http.Client{Timeout: probeTimeout}
+	hc := &http.Client{Timeout: probeTimeout, Transport: netguard.SafeTransport(nil)}
 	return &Guard{
 		root:       root,
 		seats:      append([]string(nil), cfg.VLLMSeats...),

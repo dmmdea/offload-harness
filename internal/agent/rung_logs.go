@@ -580,17 +580,21 @@ func logsCallsByID(msgs []Msg) map[string]ToolCall {
 // Role, ToolCallID or the assistant tool calls. It mutates out in place, which
 // is already the ladder's private copy. An out-of-range window is clamped.
 func logsRung(out []Msg, from, to, budget int, pinned map[string]bool) {
+	logsRungTokens(out, from, to, budget, pinned, estimateTokens(out))
+}
+
+func logsRungTokens(out []Msg, from, to, budget int, pinned map[string]bool, curTokens int) int {
 	if from < 0 {
 		from = 0
 	}
 	if to > len(out) {
 		to = len(out)
 	}
-	if from >= to {
-		return
+	if from >= to || curTokens <= budget {
+		return curTokens
 	}
 	calls := logsCallsByID(out)
-	for i := from; i < to && estimateTokens(out) > budget; i++ {
+	for i := from; i < to && curTokens > budget; i++ {
 		id := out[i].ToolCallID
 		if out[i].Role != "tool" || id == "" || pinned[id] {
 			continue
@@ -599,7 +603,9 @@ func logsRung(out []Msg, from, to, budget int, pinned map[string]bool) {
 			continue
 		}
 		if c, ok := logCollapse(out[i].Content); ok {
+			curTokens += len(c)/bytesPerToken - len(out[i].Content)/bytesPerToken
 			out[i].Content = c
 		}
 	}
+	return curTokens
 }

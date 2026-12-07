@@ -57,6 +57,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/hostneed"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/pipeline"
 	"github.com/dmmdea/offload-harness/internal/seatdrain"
 	"github.com/dmmdea/offload-harness/internal/seatload"
@@ -675,7 +676,7 @@ func seatTarget(cfg config.Config) (endpoint, model string, err error) {
 
 // maintenanceClient is the HTTP client the drain/unload/warm verbs share:
 // loopback llama-swap, generous timeout so a warm-back (a model load) fits.
-var maintenanceClient = &http.Client{Timeout: 15 * time.Minute}
+var maintenanceClient = &http.Client{Timeout: 15 * time.Minute, Transport: netguard.SafeTransport(nil)}
 
 // restamper rewrites the holder's own lease record (Lease.Restamp for the
 // wrapper form; Manager.Restamp by epoch for the detached child's lease).

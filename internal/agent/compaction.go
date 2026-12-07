@@ -35,14 +35,18 @@ const perMsgOverhead = 4
 // sum over messages of len(content)/4 + a small per-message overhead, plus the
 // tool-call argument bytes (they go on the wire too). Approximate by design —
 // see bytesPerToken. Never returns a negative number.
+func estimateMsgTokens(m Msg) int {
+	n := len(m.Content)/bytesPerToken + perMsgOverhead
+	for _, c := range m.ToolCalls {
+		n += (len(c.Name) + len(c.Args)) / bytesPerToken
+	}
+	return n
+}
+
 func estimateTokens(msgs []Msg) int {
 	total := 0
 	for _, m := range msgs {
-		total += len(m.Content) / bytesPerToken
-		total += perMsgOverhead
-		for _, c := range m.ToolCalls {
-			total += (len(c.Name) + len(c.Args)) / bytesPerToken
-		}
+		total += estimateMsgTokens(m)
 	}
 	return total
 }
@@ -234,7 +238,8 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 			latest[out[i].Content] = i
 		}
 	}
-	for i := protectedEnd; i < recentStart && estimateTokens(out) > budget; i++ {
+	curTokens := estimateTokens(out)
+	for i := protectedEnd; i < recentStart && curTokens > budget; i++ {
 		if out[i].Role != "tool" || pinned[out[i].ToolCallID] || len(out[i].Content) < dedupeMinChars || IsCompactionArtifact(out[i].Content) {
 			continue
 		}
@@ -242,11 +247,12 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 			// Guard against GROWTH: a long call id can make the marker larger
 			// than a smallish body — collapsing must always shrink.
 			if m := dedupeMarker(out[j].ToolCallID, logsMarkerSize(out[i].Content, opts.LogCollapse)); len(m) < len(out[i].Content) {
+				curTokens += len(m)/bytesPerToken - len(out[i].Content)/bytesPerToken
 				out[i].Content = m
 			}
 		}
 	}
-	if estimateTokens(out) <= budget {
+	if curTokens <= budget {
 		return out, fitUnknown
 	}
 
@@ -255,14 +261,15 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// it always runs before any lossy rung. Deterministic and idempotent
 	// (gcf.IsCompacted stops re-encoding).
 	if opts.GCF {
-		for i := protectedEnd; i < recentStart && estimateTokens(out) > budget; i++ {
+		for i := protectedEnd; i < recentStart && curTokens > budget; i++ {
 			if out[i].Role == "tool" && !isElided(out[i].Content) && !isSkeletonized(out[i].Content) && !gcf.IsCompacted(out[i].Content) {
 				if c, ok := gcf.Compact(out[i].Content); ok {
+					curTokens += len(c)/bytesPerToken - len(out[i].Content)/bytesPerToken
 					out[i].Content = c
 				}
 			}
 		}
-		if estimateTokens(out) <= budget {
+		if curTokens <= budget {
 			return out, fitUnknown
 		}
 	}
@@ -274,8 +281,8 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// Before the search rung: it keeps every distinct line, the search rung drops most
 	// of a listing, so the gentler edit gets the first chance to fit the budget.
 	if opts.LogCollapse {
-		logsRung(out, protectedEnd, recentStart, budget, pinned)
-		if estimateTokens(out) <= budget {
+		curTokens = logsRungTokens(out, protectedEnd, recentStart, budget, pinned, curTokens)
+		if curTokens <= budget {
 			return out, fitUnknown
 		}
 	}
@@ -284,8 +291,8 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// to the objective (rung_search.go). Before the generic skeleton on purpose: a
 	// skeletonized listing is no longer one, and this rung would never see it.
 	if opts.SearchResults {
-		searchRung(out, protectedEnd, recentStart, budget, pinned)
-		if estimateTokens(out) <= budget {
+		curTokens = searchRungTokens(out, protectedEnd, recentStart, budget, pinned, curTokens)
+		if curTokens <= budget {
 			return out, fitUnknown
 		}
 	}
@@ -294,14 +301,15 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// least-destructive body edit. Deterministic, so a transcript compacted
 	// twice lands on identical bytes (isSkeletonized stops re-pruning).
 	if opts.Skeleton {
-		for i := protectedEnd; i < recentStart && estimateTokens(out) > budget; i++ {
+		for i := protectedEnd; i < recentStart && curTokens > budget; i++ {
 			if out[i].Role == "tool" && !pinned[out[i].ToolCallID] {
 				if sk, ok := skeletonizeAs(out[i].Content, logsMarkerSize(out[i].Content, opts.LogCollapse)); ok {
+					curTokens += len(sk)/bytesPerToken - len(out[i].Content)/bytesPerToken
 					out[i].Content = sk
 				}
 			}
 		}
-		if estimateTokens(out) <= budget {
+		if curTokens <= budget {
 			return out, fitUnknown
 		}
 	}
@@ -317,16 +325,18 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// preserves) keeps up to a bounded residue of those lines under the marker
 	// instead of losing them to a bare marker. Deduped references are skipped —
 	// already tiny, and eliding one would sever the reference for no gain.
-	for i := protectedEnd; i < recentStart && estimateTokens(out) > budget; i++ {
+	for i := protectedEnd; i < recentStart && curTokens > budget; i++ {
 		if out[i].Role == "tool" && !isElided(out[i].Content) && !isDeduped(out[i].Content) && !pinned[out[i].ToolCallID] {
 			n := logsMarkerSize(out[i].Content, opts.LogCollapse)
 			if orig, ok := skeletonOriginalSize(out[i].Content); ok && !opts.LogCollapse {
 				n = orig // rung on: logsMarkerSize already weighed the skeleton's header
 			}
-			out[i].Content = elideWithSignal(out[i].Content, n)
+			el := elideWithSignal(out[i].Content, n)
+			curTokens += len(el)/bytesPerToken - len(out[i].Content)/bytesPerToken
+			out[i].Content = el
 		}
 	}
-	if estimateTokens(out) <= budget {
+	if curTokens <= budget {
 		return out, fitUnknown
 	}
 
@@ -361,7 +371,7 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	for i := range keep {
 		keep[i] = true
 	}
-	for i := protectedEnd; i < dropEnd && estimateTokens(masked(out, keep)) > budget; i++ {
+	for i := protectedEnd; i < dropEnd && curTokens > budget; i++ {
 		if !keep[i] {
 			continue
 		}
@@ -392,9 +402,13 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 				continue
 			}
 			keep[i] = false
+			curTokens -= estimateMsgTokens(out[i])
 			for j := i + 1; j < dropEnd; j++ {
 				if out[j].Role == "tool" && ids[out[j].ToolCallID] {
-					keep[j] = false
+					if keep[j] {
+						keep[j] = false
+						curTokens -= estimateMsgTokens(out[j])
+					}
 				}
 			}
 		} else if out[i].Role != "tool" {
@@ -402,6 +416,7 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 			// drop on its own (no pairing to preserve). Never a tool result here
 			// — those only exist as part of a pair handled above.
 			keep[i] = false
+			curTokens -= estimateMsgTokens(out[i])
 		}
 	}
 	return masked(out, keep), fitUnknown

@@ -509,6 +509,13 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 		withPlaced(dout, placed)
 		return deferSized(dout)
 	}
+	// Validate task profile BEFORE touching any seat, GPU cordon, or cold-load
+	// warm-up so an unknown profile defers instantly instead of waiting minutes.
+	// Resolution is explicit > config agent_profile > general.
+	prof, perr := agent.LookupProfile(cfg.AgentTaskProfile(strings.TrimSpace(in.Profile)))
+	if perr != nil {
+		return deferSized(map[string]any{"deferred": true, "reason": perr.Error()})
+	}
 	// Fail LOUD when the resolved planner is not in the served roster — a seat
 	// that silently fell back to the workhorse would ship the exact silent
 	// downgrade this seat exists to cure. Roster unreachable = proceed (the
@@ -880,20 +887,7 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 			return n, ok
 		})
 	}
-	// Task profile. Until now this door could only produce bare `general` — the
-	// one configuration MEASURED to fail (a 4B planner given every tool calls
-	// none of them). An unknown name is a clean defer naming the valid ones, not
-	// a silent fall back to the configuration we know does not work.
-	// A caller that names none now falls back to the BOX's configured agent_profile
-	// before general, so a small-seat box is never left on the un-narrowed set by
-	// omission — which is what "the default" meant in every measurement that scored
-	// 0%. Resolution is explicit > config agent_profile > general, and general is
-	// still a no-op on the tool set (Loop.WithProfile), so this is byte-identical
-	// behavior for any box that does not set the key.
-	prof, perr := agent.LookupProfile(cfg.AgentTaskProfile(strings.TrimSpace(in.Profile)))
-	if perr != nil {
-		return deferSized(map[string]any{"deferred": true, "reason": perr.Error()})
-	}
+	// Profile was validated early before GPU cordon/cold-load above.
 	built.Loop.WithProfile(prof)
 	if in.Judge {
 		built.Loop.WithBatchJudge(true)

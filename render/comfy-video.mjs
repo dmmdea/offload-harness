@@ -363,10 +363,13 @@ export const GENERATE_IO = Object.freeze({
  * sayRoom: the LTX-2.5 placement's room check (wan-multicard.mjs ltxRoomNote), run here because this is inside the lease, after the slot cleared the cards
  * and with ComfyUI up: it names a card on which memory the plan did not count is in use. Best effort: a card table that cannot be read says nothing.
  */
-function sayRoom(multicard, say) {
-  if (!multicard || typeof multicard.roomNote !== "function") return;
+async function sayRoom(multicard, say) {
+  if (!multicard) return;
   let note = "";
-  try { note = multicard.roomNote(); } catch { /* no card table: nothing to say */ }
+  try {
+    if (typeof multicard.roomNoteAsync === "function") note = await multicard.roomNoteAsync();
+    else if (typeof multicard.roomNote === "function") note = multicard.roomNote();
+  } catch { /* no card table: nothing to say */ }
   if (note) say(note);
 }
 
@@ -375,7 +378,7 @@ export async function generate(out, API, pos, flags, multicard, io = {}) {
   if (multicard) {
     await x.verifyDevices(API, multicard);
     await x.verifyPack(API, multicard);
-    sayRoom(multicard, x.stderr);
+    await sayRoom(multicard, x.stderr);
   }
   const { graph, seed, model } = await x.buildGraph(pos, flags, API, { multicard });
   // Shared submission/polling/retrieval (comfy-submit.mjs): CLI-preferred submit with

@@ -21,6 +21,15 @@ func MediaRecipes(cfg config.Config) []MediaRecipeHealth { return mediacap.LaneR
 // mediaRecipeRows is the memoised MediaRecipes of this server's config: re-read at most every mediaRoutesTTL, the freshness a
 // route verdict has, so polling health does not stat the weight files each time and a file that appears or goes shows within a
 // minute. The config cannot change under a running server, so the memo is keyed on time alone.
+func (s *Server) mediaRecipesFresh() bool {
+	s.mediaRecipeMu.Lock()
+	defer s.mediaRecipeMu.Unlock()
+	if !s.mediaRecipeRead {
+		return false
+	}
+	return mediaClock().Sub(s.mediaRecipeAt) < mediaRoutesTTL
+}
+
 func (s *Server) mediaRecipeRows() []MediaRecipeHealth {
 	s.mediaRecipeMu.Lock()
 	defer s.mediaRecipeMu.Unlock()

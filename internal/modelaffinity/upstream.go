@@ -62,6 +62,7 @@ import (
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/gpulease"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatload"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
 )
@@ -274,7 +275,7 @@ func awaitUpstream(ctx context.Context, endpoint, model string, deadline time.Ti
 func upstreamResident(ctx context.Context, endpoint, model string) bool {
 	rctx, cancel := context.WithTimeout(ctx, upstreamResidencyTimeout)
 	defer cancel()
-	client := &http.Client{Timeout: upstreamResidencyTimeout}
+	client := &http.Client{Timeout: upstreamResidencyTimeout, Transport: netguard.SafeTransport(nil)}
 	rd, err := seatload.Running(rctx, client, swapclient.BaseURL(endpoint), model)
 	return err == nil && rd.Loaded && !rd.Starting
 }

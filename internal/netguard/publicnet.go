@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -201,20 +202,36 @@ func PublicDialContext(next DialFunc) DialFunc {
 	}
 }
 
+var (
+	defaultPublicTransportOnce sync.Once
+	defaultPublicTransport     http.RoundTripper
+)
+
 // PublicTransport returns a transport that carries fallback's settings with
 // every dial path routed through PublicDialContext (and, where we build the
-// dialer, PublicDialControl). fallback is cloned, never mutated; nil — or any
-// non-*http.Transport RoundTripper, whose dial path we cannot reach — starts
-// from http.DefaultTransport's defaults instead, because the dial gate is the
-// one part that cannot be optional. Proxy is stripped for the same reason
-// SafeTransport strips it: an env-configured proxy would be handed the request
-// and dial anywhere on our behalf, outside the gate.
+// dialer, PublicDialControl). fallback is cloned, never mutated; nil returns a
+// shared process-wide guarded transport singleton (preserving keep-alive
+// connection pooling and avoiding per-call idle-goroutine leaks), while a
+// non-nil fallback builds a fresh clone (or starts from http.DefaultTransport's
+// defaults for non-*http.Transport RoundTrippers). Proxy is stripped for the
+// same reason SafeTransport strips it: an env-configured proxy would be handed
+// the request and dial anywhere on our behalf, outside the gate.
 //
 // DialTLSContext is wrapped too when set. A custom TLS dialer receives the
 // vetted IP literal rather than the hostname, so a caller that sets one must
 // carry its own TLSClientConfig.ServerName — the alternative (leaving it
 // unwrapped) is a dial path that silently escapes the guard.
 func PublicTransport(fallback http.RoundTripper) http.RoundTripper {
+	if fallback == nil {
+		defaultPublicTransportOnce.Do(func() {
+			defaultPublicTransport = newPublicTransport(nil)
+		})
+		return defaultPublicTransport
+	}
+	return newPublicTransport(fallback)
+}
+
+func newPublicTransport(fallback http.RoundTripper) http.RoundTripper {
 	tr, ok := fallback.(*http.Transport)
 	var next DialFunc
 	if ok {

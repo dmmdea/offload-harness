@@ -101,6 +101,15 @@ func namesACheckpoint(r mediacap.Recipe) bool {
 // read has settled since it was built, so a row published pending turns into its digest on the next health read and not
 // a minute later. The generation is read BEFORE the rows are built: a read that settles during the build then shows as
 // a newer generation on the next call and the rows are built again.
+func (s *Server) imageRecipesFresh() bool {
+	s.recipeMu.Lock()
+	defer s.recipeMu.Unlock()
+	if !s.recipeRead {
+		return false
+	}
+	return mediaClock().Sub(s.recipeAt) < mediaRoutesTTL && recipeFingerprints.Generation() == s.recipeGen
+}
+
 func (s *Server) imageRecipeRows() []ImageRecipeHealth {
 	s.recipeMu.Lock()
 	defer s.recipeMu.Unlock()

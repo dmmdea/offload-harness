@@ -39,6 +39,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
 	"github.com/dmmdea/offload-harness/internal/ledger"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
 )
 
@@ -201,6 +202,7 @@ type Emitter struct {
 	appDir string
 
 	idMu     sync.Mutex
+	idFlight chan struct{}
 	idAt     time.Time
 	selfUUID string
 	// The identity fallback's cached answers (nodeinfo.go), guarded by idMu.
@@ -284,7 +286,7 @@ func New(c Config) *Emitter {
 	if c.Endpoint == "" {
 		c.Endpoint = DefaultEndpoint
 	}
-	e := &Emitter{cfg: c, client: &http.Client{Timeout: sendTimeout}, appDir: c.AppDir,
+	e := &Emitter{cfg: c, client: &http.Client{Timeout: sendTimeout, Transport: netguard.SafeTransport(nil)}, appDir: c.AppDir,
 		fetchRoster: swapclient.FetchRoster,
 		alive:       gpulease.PIDAlive, procStart: gpulease.ProcessStart, now: time.Now}
 	e.relay.client = newRelayClient()
@@ -350,80 +352,121 @@ func (e *Emitter) identity() (self string, members map[string]string) {
 // identityFull is identity plus the member address map (lower(ipAddress) ->
 // uuid), for a node whose dispatch base is an address literal.
 func (e *Emitter) identityFull() (self string, members, byAddr map[string]string) {
+	e.ensureIdentity()
 	e.idMu.Lock()
 	defer e.idMu.Unlock()
-	e.loadIdentityLocked()
 	return e.selfUUID, e.members, e.byAddr
 }
 
-// loadIdentityLocked (re)reads PAIR's identity files when the cache is older than
-// identityTTL. Caller holds idMu.
-func (e *Emitter) loadIdentityLocked() {
-	if !e.idAt.IsZero() && time.Since(e.idAt) < identityTTL {
-		return
-	}
-	e.idAt = time.Now()
-	e.selfUUID, e.members, e.byAddr, e.selfName, e.viewName, e.viewAddr = "", nil, nil, "", nil, nil
-	e.idSource = ""
-	raw, err := os.ReadFile(filepath.Join(e.appDir, "node-id.json"))
-	if err != nil {
-		// Missing or unreadable (PAIR is another OS user's, or not installed). The members files
-		// below stay best-effort: unreadable, only this node resolves.
-		id := e.fallbackIdentityLocked(err)
-		if id == "" {
+// ensureIdentity (re)reads PAIR's identity files and optional node-info HTTP
+// fallback when the cache is older than identityTTL. All filesystem and HTTP
+// I/O runs outside idMu with singleflight deduplication so a slow loopback
+// probe never blocks concurrent card-resolution readers behind idMu.
+func (e *Emitter) ensureIdentity() {
+	for {
+		e.idMu.Lock()
+		if !e.idAt.IsZero() && time.Since(e.idAt) < identityTTL {
+			e.idMu.Unlock()
 			return
 		}
-		e.selfUUID = id
-		e.idSource = idSourceNodeInfo
-	} else {
-		var nid struct {
-			NodeUUID string `json:"node_uuid"`
+		if ch := e.idFlight; ch != nil {
+			e.idMu.Unlock()
+			<-ch
+			continue
 		}
-		if json.Unmarshal(raw, &nid) != nil || nid.NodeUUID == "" {
-			return
-		}
-		e.selfUUID = nid.NodeUUID
-		e.idSource = idSourceFile
-	}
-	e.members = map[string]string{}
-	e.byAddr = map[string]string{}
-	if raw, err := os.ReadFile(filepath.Join(e.appDir, "cluster", "members.json")); err == nil {
-		var list []struct {
-			Name      string `json:"name"`
-			NodeUUID  string `json:"nodeUuid"`
-			IPAddress string `json:"ipAddress"`
-		}
-		if json.Unmarshal(raw, &list) == nil {
-			for _, m := range list {
-				if m.NodeUUID == "" {
-					continue
+		ch := make(chan struct{})
+		e.idFlight = ch
+		appDir := e.appDir
+		fbUUID, fbUUIDAt := e.fbUUID, e.fbUUIDAt
+		fbIngress, fbIngressAt := e.fbIngress, e.fbIngressAt
+		e.idMu.Unlock()
+
+		var (
+			selfUUID, idSource, selfName string
+			members, byAddr              map[string]string
+			viewName, viewAddr           map[string]string
+		)
+		func() {
+			defer func() {
+				e.idMu.Lock()
+				e.idAt = time.Now()
+				e.selfUUID = selfUUID
+				e.idSource = idSource
+				e.members = members
+				e.byAddr = byAddr
+				e.selfName = selfName
+				e.viewName = viewName
+				e.viewAddr = viewAddr
+				e.fbUUID, e.fbUUIDAt = fbUUID, fbUUIDAt
+				e.fbIngress, e.fbIngressAt = fbIngress, fbIngressAt
+				e.idFlight = nil
+				e.idMu.Unlock()
+				close(ch)
+			}()
+
+			raw, err := os.ReadFile(filepath.Join(appDir, "node-id.json"))
+			if err != nil {
+				// Missing or unreadable (PAIR is another OS user's, or not installed). The members files
+				// below stay best-effort: unreadable, only this node resolves.
+				id, newUUID, newUUIDAt, newIng, newIngAt := e.fallbackIdentity(err, fbUUID, fbUUIDAt, fbIngress, fbIngressAt)
+				fbUUID, fbUUIDAt, fbIngress, fbIngressAt = newUUID, newUUIDAt, newIng, newIngAt
+				if id == "" {
+					return
 				}
-				if m.Name != "" {
-					e.members[strings.ToLower(m.Name)] = m.NodeUUID
-					if m.NodeUUID == e.selfUUID {
-						e.selfName = strings.ToLower(strings.TrimSpace(m.Name))
+				selfUUID = id
+				idSource = idSourceNodeInfo
+			} else {
+				var nid struct {
+					NodeUUID string `json:"node_uuid"`
+				}
+				if json.Unmarshal(raw, &nid) != nil || nid.NodeUUID == "" {
+					return
+				}
+				selfUUID = nid.NodeUUID
+				idSource = idSourceFile
+			}
+			members = map[string]string{}
+			byAddr = map[string]string{}
+			if raw, err := os.ReadFile(filepath.Join(appDir, "cluster", "members.json")); err == nil {
+				var list []struct {
+					Name      string `json:"name"`
+					NodeUUID  string `json:"nodeUuid"`
+					IPAddress string `json:"ipAddress"`
+				}
+				if json.Unmarshal(raw, &list) == nil {
+					for _, m := range list {
+						if m.NodeUUID == "" {
+							continue
+						}
+						if m.Name != "" {
+							members[strings.ToLower(m.Name)] = m.NodeUUID
+							if m.NodeUUID == selfUUID {
+								selfName = strings.ToLower(strings.TrimSpace(m.Name))
+							}
+						}
+						if a := strings.ToLower(strings.TrimSpace(m.IPAddress)); a != "" && a != "127.0.0.1" && a != "::1" {
+							byAddr[a] = m.NodeUUID
+						}
 					}
 				}
-				if a := strings.ToLower(strings.TrimSpace(m.IPAddress)); a != "" && a != "127.0.0.1" && a != "::1" {
-					e.byAddr[a] = m.NodeUUID
-				}
 			}
-		}
+			viewName, viewAddr = readViewOnlyNodes(appDir)
+		}()
+		return
 	}
-	e.loadViewOnlyLocked()
 }
 
 // viewOnlyNodesFile is PAIR's list of nodes the desktop can see but that are not cluster members
 // (fork desktop/src/electron/service-bridge/view-only-nodes.ts), relative to the app dir.
 var viewOnlyNodesFile = filepath.Join("configs", "view-only-nodes.json")
 
-// loadViewOnlyLocked reads the view-only list: a JSON array of {name, address, port, nodeUuid}. A
+// readViewOnlyNodes reads the view-only list: a JSON array of {name, address, port, nodeUuid}. A
 // missing, empty or malformed file means no view-only nodes, never an error: the members still
 // resolve. An entry without a nodeUuid, or naming neither a name nor an address, is skipped.
-func (e *Emitter) loadViewOnlyLocked() {
-	raw, err := os.ReadFile(filepath.Join(e.appDir, viewOnlyNodesFile))
+func readViewOnlyNodes(appDir string) (viewName, viewAddr map[string]string) {
+	raw, err := os.ReadFile(filepath.Join(appDir, viewOnlyNodesFile))
 	if err != nil {
-		return
+		return nil, nil
 	}
 	var list []struct {
 		Name     string `json:"name"`
@@ -431,20 +474,21 @@ func (e *Emitter) loadViewOnlyLocked() {
 		NodeUUID string `json:"nodeUuid"`
 	}
 	if json.Unmarshal(raw, &list) != nil {
-		return
+		return nil, nil
 	}
-	e.viewName, e.viewAddr = map[string]string{}, map[string]string{}
+	viewName, viewAddr = map[string]string{}, map[string]string{}
 	for _, n := range list {
 		if strings.TrimSpace(n.NodeUUID) == "" {
 			continue
 		}
 		if k := strings.ToLower(strings.TrimSpace(n.Name)); k != "" {
-			e.viewName[k] = n.NodeUUID
+			viewName[k] = n.NodeUUID
 		}
 		if k := strings.ToLower(strings.TrimSpace(n.Address)); k != "" {
-			e.viewAddr[k] = n.NodeUUID
+			viewAddr[k] = n.NodeUUID
 		}
 	}
+	return viewName, viewAddr
 }
 
 // resolveNode turns the names a job's node is known by into the PAIR UUID

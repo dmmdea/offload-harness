@@ -46,7 +46,7 @@
 //   - the DisTorch2 allocation string.
 // It reads the lease's cards from gpu-lock.mjs and the sage-attention token rule from comfy-lifecycle.mjs, and nothing else of the harness; the card table and the
 // pack scan are injectable for tests.
-import { spawnSync as nodeSpawnSync } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -1132,12 +1132,52 @@ export function queryCardUse(spawnSync = nodeSpawnSync) {
   let r;
   try { r = spawnSync("nvidia-smi", ["--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"], { encoding: "utf8", timeout: 30000, windowsHide: true }); } catch { return use; }
   if (!r || r.status !== 0 || !r.stdout) return use;
-  for (const raw of String(r.stdout).split(/\r?\n/)) {
+  return parseCardUseCsv(r.stdout);
+}
+
+function parseCardUseCsv(stdout) {
+  const use = new Map();
+  for (const raw of String(stdout).split(/\r?\n/)) {
     const cols = raw.split(",").map((c) => c.trim());
     const mib = Number(cols[1]);
     if (/^GPU-/i.test(cols[0]) && cols[1] !== "" && Number.isFinite(mib) && mib >= 0) use.set(cols[0].toLowerCase(), mib);
   }
   return use;
+}
+
+/**
+ * queryCardUseAsync: non-blocking twin of queryCardUse for calls under an active GPU lease
+ * so slow nvidia-smi queries never stall /offload/hold or reclear timers.
+ */
+export function queryCardUseAsync(spawnImpl = nodeSpawn) {
+  return new Promise((resolve) => {
+    const use = new Map();
+    let child;
+    try {
+      child = spawnImpl("nvidia-smi", ["--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      return resolve(use);
+    }
+    let stdout = "";
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      finish(use);
+    }, 30000);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (d) => { if (stdout.length < 256 * 1024) stdout += d; });
+    child.on("error", () => finish(use));
+    child.on("close", (code) => finish(code === 0 && stdout ? parseCardUseCsv(stdout) : use));
+  });
 }
 export function ltxRoomPeaks(pair, residentGb, flags, placed = null, { stored = false } = {}) {
   const { tokens } = ltxGeometry(flags);
@@ -1549,7 +1589,7 @@ export function portNote(flags, env, api, label = "wan-placement") {
  * (injectable); `isWanGraph` says whether this invocation builds the Wan 2.2 graph; `isLtxGraph` whether it builds the LTX-2.5 one (--model ltx25: the same
  * placement with the compute card first, its own sizes and no experts, --fast or GGUF to refuse); `leaseDevicesFn` names the cards the lease holds.
  */
-export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, isLtxGraph = false, isAnimateGraph = false, spawnSync: smiRun, cards = () => queryCardsRanked(smiRun), links = () => queryLinkWidths(smiRun), cardUse = () => queryCardUse(smiRun), launchFn = multicardLaunch, leaseDevicesFn = leaseDevices, say = () => {} }) {
+export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, isLtxGraph = false, isAnimateGraph = false, spawnSync: smiRun, cards = () => queryCardsRanked(smiRun), links = () => queryLinkWidths(smiRun), cardUse, launchFn = multicardLaunch, leaseDevicesFn = leaseDevices, say = () => {} }) {
   // WAN-Animate-2 (comfy-animate.mjs) has its own flags (--placement, --resident-gb, --cards) and its own plan below; the Wan and LTX flags are not read for it.
   if (isAnimateGraph) return planAnimateMulticard({ flags, env, comfyDir, cards, links, launchFn, leaseDevicesFn, say });
   refuseEqualsSpelling(flags);
@@ -1668,9 +1708,13 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
       ...(compute === LTX_COMPUTE_STORED ? { computeOnCards: true, ...(screen ? { computeSkip: screen.device } : {}) } : {}),
     };
     const kernelClause = `; attention ${attention === LTX25_ATTENTION_SPARSE ? "block-sparse on long sequences, int8 (comfy kitchen) elsewhere" : attention === LTX25_ATTENTION_KITCHEN ? "int8 (comfy kitchen)" : "pytorch"}; ${compute === LTX_COMPUTE_STORED ? `every block runs on the card that stores it${screen ? ` (the display card's on the card the pass is on)` : ""}` : "one card computes, the stored blocks cross to it at every step"}`;
-    // roomNote: the room check, run by the runner inside the lease once ComfyUI is up (ltxRoomNote), on what the cards have in use then (cardUse)
+    // roomNote / roomNoteAsync: the room check, run by the runner inside the lease once ComfyUI is up (ltxRoomNote), on what the cards have in use then
     const roomPeaks = ltxRoomPeaks(pair, residentGb, flags, placed, { stored: compute === LTX_COMPUTE_STORED });
-    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), batchClips: ltxBatchClips(flags, pair, decode), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}), roomNote: () => ltxRoomNote(roomPeaks, cardUse()) };
+    const hasCustomCardUse = smiRun !== undefined || cardUse !== undefined;
+    const resolveCardUse = cardUse ?? (() => queryCardUse(smiRun));
+    const roomNote = () => ltxRoomNote(roomPeaks, resolveCardUse());
+    const roomNoteAsync = async () => ltxRoomNote(roomPeaks, hasCustomCardUse ? resolveCardUse() : await queryCardUseAsync());
+    const plan = { pair, launch, residentGb, family: "ltx25", env: multicardEnv(env, launch, table), batchClips: ltxBatchClips(flags, pair, decode), ...(Object.keys(graphOpts).length ? { ltx: graphOpts } : {}), roomNote, roomNoteAsync };
     const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
     const decodeClause = decode.mode === "cards"
       ? `; decode ${decode.decodeDevices.length ? `the ${decode.temporalTiles} temporal tiles on ${decode.decodeDevices.length + 1} cards at once (the VAE's and ${decode.decodeDevices.join(", ")})` : "one temporal tile at a time"}, the ${decode.framesGib.toFixed(1)} GiB of frames kept on ${decode.framesDevice}${decode.stockGib > LTX_STOCK_DECODE_MAX_GIB ? ` (the stock tiled decode would build ${decode.stockGib.toFixed(1)} GiB beside the VAE)` : ""}`

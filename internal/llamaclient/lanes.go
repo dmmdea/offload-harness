@@ -79,7 +79,7 @@ func (c *Client) WithRemoteLanes(lanes map[string]string, busy func() bool, busy
 	c.laneBusyFor = busyFor
 	c.laneResident = resident
 	if c.safeHTTP == nil {
-		c.safeHTTP = &http.Client{Timeout: c.http.Timeout, Transport: netguard.SafeTransport(newTransport())}
+		c.safeHTTP = &http.Client{Timeout: c.http.Timeout, Transport: sharedSafeTransport()}
 	}
 	return c
 }
@@ -107,6 +107,18 @@ func (c *Client) WithLaneRoute(route func(base string) (path, token string)) *Cl
 		return c
 	}
 	c.laneRoute = route
+	return c
+}
+
+// WithLaneResolve installs an atomic residency+route resolver beside
+// WithRemoteLanes so resolveEndpointWith evaluates both from ONE probe reading
+// instead of calling laneResident and laneRoute separately across a potential
+// 30 s TTL boundary.
+func (c *Client) WithLaneResolve(resolve func(base, model string) (resident bool, path, token string)) *Client {
+	if resolve == nil || c.remoteLanes == nil {
+		return c
+	}
+	c.laneResolve = resolve
 	return c
 }
 
@@ -166,20 +178,30 @@ func (c *Client) resolveEndpointWith(model, localBusy string) endpointChoice {
 			if why == "" {
 				why = c.laneWhyBusy(model)
 			}
-			if why != "" && c.laneResident(base, model) {
-				path, token, suffix := c.path, "", ""
-				if c.laneRoute != nil {
-					// A node lane speaks /fleet/chat with a bearer; a plain
-					// llama-swap lane answers ("", "") and keeps c.path. The
-					// node path is also printed, because "my call went to the
-					// node" and "my call went to its llama-swap" fail
-					// differently and the serve log is where that is read.
-					if p, t := c.laneRoute(base); p != "" {
-						path, token, suffix = p, t, p
+			if why != "" {
+				var ok bool
+				var p, t string
+				if c.laneResolve != nil {
+					ok, p, t = c.laneResolve(base, model)
+				} else if c.laneResident(base, model) {
+					ok = true
+					if c.laneRoute != nil {
+						p, t = c.laneRoute(base)
 					}
 				}
-				log.Printf("cascade remote lane: %s -> %s%s (%s)", model, base, suffix, why)
-				return endpointChoice{base: base, path: path, token: token, client: c.safeHTTP, offBox: true}
+				if ok {
+					path, token, suffix := c.path, "", ""
+					if p != "" {
+						// A node lane speaks /fleet/chat with a bearer; a plain
+						// llama-swap lane answers ("", "") and keeps c.path. The
+						// node path is also printed, because "my call went to the
+						// node" and "my call went to its llama-swap" fail
+						// differently and the serve log is where that is read.
+						path, token, suffix = p, t, p
+					}
+					log.Printf("cascade remote lane: %s -> %s%s (%s)", model, base, suffix, why)
+					return endpointChoice{base: base, path: path, token: token, client: c.safeHTTP, offBox: true}
+				}
 			}
 		}
 	}
@@ -225,7 +247,14 @@ func (c *Client) OffBoxFor(model string) bool {
 		return base != c.base
 	}
 	base, ok := c.remoteLanes[model]
-	if !ok || c.laneResident == nil {
+	if !ok {
+		return false
+	}
+	if c.laneResolve != nil {
+		res, _, _ := c.laneResolve(base, model)
+		return res
+	}
+	if c.laneResident == nil {
 		return false
 	}
 	return c.laneResident(base, model)
@@ -352,7 +381,27 @@ func (e laneProbe) serves(model string) bool {
 // Every probe runs through the tailnet dial gate (netguard.SafeTransport /
 // FetchRosterGuarded): a lane base is operator config, and only a per-dial
 // check can prove the name still lands inside the tailnet.
+// FleetLaneGates returns the residency gate and route gate backed by ONE
+// shared probe cache. New callers should prefer FleetLaneResolver +
+// WithLaneResolve so residency and route come from the exact same cached
+// snapshot without a TTL-expiry split.
 func FleetLaneGates(fleetToken string) (resident func(base, model string) bool, route func(base string) (path, token string)) {
+	resident, route, _ = fleetLaneGateTriplet(fleetToken)
+	return resident, route
+}
+
+// FleetLaneResolver returns the residency gate and atomic residency+route
+// resolver backed by ONE shared probe cache.
+func FleetLaneResolver(fleetToken string) (resident func(base, model string) bool, resolve func(base, model string) (ok bool, path, token string)) {
+	resident, _, resolve = fleetLaneGateTriplet(fleetToken)
+	return resident, resolve
+}
+
+func fleetLaneGateTriplet(fleetToken string) (
+	resident func(base, model string) bool,
+	route func(base string) (path, token string),
+	resolve func(base, model string) (ok bool, path, token string),
+) {
 	// mu guards cache and inflight and NOTHING ELSE: it is never held across a probe.
 	// It used to be, so one dead lane base (a probe that cannot answer costs its whole
 	// timeout) held every OTHER lane base's residency and route reads behind it.
@@ -398,12 +447,22 @@ func FleetLaneGates(fleetToken string) (resident func(base, model string) bool, 
 			return e
 		}
 	}
-	resident = func(base, model string) bool {
+	resolve = func(base, model string) (bool, string, string) {
 		e := get(base)
 		if e.node && !fleetTokenUsable(base, fleetToken) {
-			return false
+			return false, "", ""
 		}
-		return e.serves(model)
+		if !e.serves(model) {
+			return false, "", ""
+		}
+		if e.ok && e.node && e.chat {
+			return true, FleetChatPath, fleetToken
+		}
+		return true, "", ""
+	}
+	resident = func(base, model string) bool {
+		ok, _, _ := resolve(base, model)
+		return ok
 	}
 	route = func(base string) (string, string) {
 		e := get(base)
@@ -412,7 +471,7 @@ func FleetLaneGates(fleetToken string) (resident func(base, model string) bool, 
 		}
 		return "", ""
 	}
-	return resident, route
+	return resident, route, resolve
 }
 
 // RosterResident returns the residency gate ALONE, for a caller with no fleet
@@ -463,14 +522,10 @@ func probeLane(base string, hc *http.Client, fleetToken string) laneProbe {
 		}
 		return laneProbe{at: time.Now(), ok: true, node: true, chat: h.ChatLane, served: h.ServedModels}
 	}
-	// GUARDED fetch: a lane base is a REMOTE, operator-configured endpoint,
-	// and netguard.TailnetURL admits a dotless MagicDNS name on shape alone
-	// (it resolves nothing at config time). Only the per-dial check inside
-	// FetchRosterGuarded can prove the name still lands inside the tailnet —
-	// the plain FetchRoster used here before rode the default transport, proxy
-	// and all.
+	// GUARDED fetch: reuse hc, which already carries netguard.SafeTransport(nil)
+	// and laneProbeTimeout, avoiding a fresh client/transport allocation per probe.
 	ctx, cancel := context.WithTimeout(context.Background(), laneProbeTimeout)
-	roster, err := swapclient.FetchRosterGuarded(ctx, base, laneProbeTimeout)
+	roster, err := swapclient.FetchRosterWith(ctx, hc, base, laneProbeTimeout)
 	cancel()
 	if err != nil {
 		// A TAKEN lane logs a line (resolveEndpoint above); a lane that never
@@ -587,32 +642,60 @@ func LocalSwapBusy(endpoint string) func(model string) (bool, string) {
 	}
 	var mu sync.Mutex
 	var snap snapshot
-	probeClient := &http.Client{Timeout: laneBusyProbeTimeout}
+	var inflight chan struct{}
+	probeClient := &http.Client{Timeout: laneBusyProbeTimeout, Transport: netguard.SafeTransport(nil)}
+	get := func() snapshot {
+		for {
+			mu.Lock()
+			if !snap.at.IsZero() && time.Since(snap.at) <= laneBusyTTL {
+				s := snap
+				mu.Unlock()
+				return s
+			}
+			if ch := inflight; ch != nil {
+				mu.Unlock()
+				<-ch
+				continue
+			}
+			ch := make(chan struct{})
+			inflight = ch
+			mu.Unlock()
+
+			var s snapshot
+			func() {
+				defer func() {
+					mu.Lock()
+					snap = s
+					inflight = nil
+					mu.Unlock()
+					close(ch)
+				}()
+				roster, occ, ok := probeLocalSwap(endpoint, probeClient)
+				s = snapshot{at: time.Now(), roster: roster, occupants: occ, ok: ok}
+			}()
+			return s
+		}
+	}
 	return func(model string) (bool, string) {
 		if strings.TrimSpace(endpoint) == "" || strings.TrimSpace(model) == "" {
 			return false, ""
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if snap.at.IsZero() || time.Since(snap.at) > laneBusyTTL {
-			roster, occ, ok := probeLocalSwap(endpoint, probeClient)
-			snap = snapshot{at: time.Now(), roster: roster, occupants: occ, ok: ok}
-		}
-		if !snap.ok {
+		s := get()
+		if !s.ok {
 			return false, ""
 		}
 		names := []string{model}
-		if id, ok := snap.roster.Canonical(model); ok && !strings.EqualFold(id, model) {
+		if id, ok := s.roster.Canonical(model); ok && !strings.EqualFold(id, model) {
 			names = append(names, id)
 		}
-		for _, o := range snap.occupants {
+		for _, o := range s.occupants {
 			for _, n := range names {
 				if strings.EqualFold(o.id, n) {
 					return false, "" // the requested model IS the loaded one: no swap, no wait
 				}
 			}
 		}
-		for _, o := range snap.occupants {
+		for _, o := range s.occupants {
 			switch {
 			case o.starting:
 				return true, fmt.Sprintf("local seat busy: %s starting", o.id)
@@ -643,7 +726,7 @@ func probeLocalSwap(endpoint string, client *http.Client) (swapclient.Roster, []
 		log.Printf("cascade remote lane: the local llama-swap at %s could not be addressed; the local seat is treated as NOT busy for %s (calls stay local): %v", endpoint, laneBusyTTL, err)
 		return swapclient.Roster{}, nil, false
 	}
-	roster, rerr := swapclient.FetchRoster(ctx, endpoint, laneBusyProbeTimeout)
+	roster, rerr := swapclient.FetchRosterWith(ctx, client, endpoint, laneBusyProbeTimeout)
 	if rerr != nil {
 		// Without the roster the requested model cannot be resolved to the id
 		// /running lists it under, so an alias-bound seat serving THIS VERY

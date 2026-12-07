@@ -29,6 +29,13 @@ type probeSnapshot struct {
 	failed map[string]string
 }
 
+// dispatchMark records a local dispatch while a fleet probe may be in flight
+// so a newly completing probe preserves post-start dispatch increments.
+type dispatchMark struct {
+	at   time.Time
+	base string
+}
+
 // deadProbe is one base's last TRANSPORT failure — the negative cache's entry.
 type deadProbe struct {
 	at  time.Time
@@ -87,17 +94,82 @@ func (r *runner) fetchViewsSince(ctx context.Context, notBefore time.Time) ([]No
 }
 
 func (r *runner) fetchViewsDetailedSince(ctx context.Context, notBefore time.Time) ([]NodeView, []string, []string, map[string]string) {
-	if v, b, e, f, ok := r.memoisedProbeCopy(notBefore); ok {
-		return v, b, e, f
+	for {
+		var waitCh chan struct{}
+		var ownCh chan struct{}
+		var startedAt time.Time
+
+		r.probeMu.Lock()
+		if fetchViewsMemoTTL > 0 && r.probeMemo != nil && time.Since(r.probeMemo.at) < fetchViewsMemoTTL &&
+			(notBefore.IsZero() || r.probeMemo.at.After(notBefore)) {
+			v, b, e := r.probeMemo.copyOut()
+			f := maps.Clone(r.probeMemo.failed)
+			r.probeMu.Unlock()
+			return v, b, e, f
+		}
+		if fetchViewsMemoTTL > 0 && r.probeFlight != nil && (notBefore.IsZero() || r.probeFlightAt.After(notBefore)) {
+			waitCh = r.probeFlight
+			r.probeMu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				// Caller's context ended while waiting on the leader probe; fall
+				// through to probeRemotes(ctx) so the error shape matches direct calls.
+			}
+		} else {
+			startedAt = time.Now()
+			if fetchViewsMemoTTL > 0 && r.probeFlight == nil {
+				ownCh = make(chan struct{})
+				r.probeFlight = ownCh
+				r.probeFlightAt = startedAt
+			}
+			r.probeMu.Unlock()
+		}
+
+		if startedAt.IsZero() {
+			startedAt = time.Now()
+		}
+		s := &probeSnapshot{at: startedAt}
+		func() {
+			if ownCh != nil {
+				defer func() {
+					r.probeMu.Lock()
+					if r.probeFlight == ownCh {
+						r.probeFlight = nil
+						r.probeFlightAt = time.Time{}
+					}
+					r.probeMu.Unlock()
+					close(ownCh)
+				}()
+			}
+			s.views, s.bases, s.probeErrs, s.failed = r.probeRemotes(ctx)
+			r.probeMu.Lock()
+			for _, m := range r.probeDispatched {
+				if m.at.After(s.at) {
+					s.applyDispatched(m.base)
+				}
+			}
+			// Monotonic publish: a slower older probe must never overwrite a newer
+			// snapshot (and its post-start dispatch counts).
+			if r.probeMemo == nil || s.at.After(r.probeMemo.at) {
+				r.probeMemo = s
+			}
+			if r.probeFlight == nil || r.probeFlight == ownCh {
+				cutoff := r.probeMemo.at
+				kept := r.probeDispatched[:0]
+				for _, m := range r.probeDispatched {
+					if m.at.After(cutoff) {
+						kept = append(kept, m)
+					}
+				}
+				r.probeDispatched = kept
+			}
+			r.probeMu.Unlock()
+		}()
+		v, b, e := s.copyOut()
+		return v, b, e, maps.Clone(s.failed)
 	}
-	s := &probeSnapshot{at: time.Now()}
-	s.views, s.bases, s.probeErrs, s.failed = r.probeRemotes(ctx)
-	r.probeMu.Lock()
-	r.probeMemo = s
-	v, b, e := s.copyOut()
-	f := maps.Clone(s.failed)
-	r.probeMu.Unlock()
-	return v, b, e, f
 }
 
 // copyOut hands every caller its OWN slices. The snapshot is shared by the
@@ -146,14 +218,27 @@ func (r *runner) noteDispatched(base string) {
 	}
 	r.probeMu.Lock()
 	defer r.probeMu.Unlock()
+	now := time.Now()
+	if fetchViewsMemoTTL > 0 {
+		if len(r.probeDispatched) >= 64 {
+			r.probeDispatched = r.probeDispatched[len(r.probeDispatched)-32:]
+		}
+		r.probeDispatched = append(r.probeDispatched, dispatchMark{at: now, base: base})
+	}
 	if r.probeMemo == nil {
 		return
 	}
-	for i, b := range r.probeMemo.bases {
+	r.probeMemo.applyDispatched(base)
+}
+
+// applyDispatched increments the queued count and updates NewJobWaitSec for
+// base on s. Caller must hold r.probeMu when s is shared.
+func (s *probeSnapshot) applyDispatched(base string) {
+	for i, b := range s.bases {
 		if b != base {
 			continue
 		}
-		v := &r.probeMemo.views[i]
+		v := &s.views[i]
 		v.JobsQueued++
 		if v.NewJobWaitSec != nil && v.MaxConcurrentJobs > 0 && v.RecentAgentWallSec > 0 {
 			ahead := (v.JobsRunning + v.JobsQueued) - v.MaxConcurrentJobs + 1

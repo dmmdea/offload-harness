@@ -213,12 +213,12 @@ func (p *Pipeline) rescueOnOrigin(ctx context.Context, schemaMap map[string]any,
 	defer cancel()
 	rctx = seatwait.WithBudget(rctx, seatwait.NewBudget(p.cfg.SeatContentionWaitSec))
 	tokens := repackBudget(output)
-	resident, route := llamaclient.FleetLaneGates(p.cfg.FleetAuthToken)
+	resident, resolve := llamaclient.FleetLaneResolver(p.cfg.FleetAuthToken)
 	// No seat_endpoints on this client: those pins exist for this box's own cascade, and a pin that
 	// happened to name the origin's seat would divert a call that is aimed at one named node.
 	client := llamaclient.New(p.cfg.Endpoint, repackChatPath, p.cfg.Model, repackAttemptDeadline(rctx, p.cfg, tokens, 1)).
 		WithRemoteLanes(map[string]string{o.Seat: o.Base}, func() bool { return false }, nil, resident).
-		WithLaneRoute(route)
+		WithLaneResolve(resolve)
 	reason := "this box's seat " + ownSeat + " is not resident; the node that wrote the answer holds its seat hot"
 	structured, gres, coerced, err := p.repackViaChat(rctx, client, o.Seat, schemaMap, output, tokens, "", false, "", llamaclient.WithLocalBusy(reason))
 	if err != nil {

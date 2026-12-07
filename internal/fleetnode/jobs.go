@@ -326,6 +326,73 @@ func (j *Jobs) MaxConcurrent() int {
 // from Counts' all-jobs running: the two disagree whenever an uncapped job
 // (a render, an stt, a pipeline route) is executing, and a node could then
 // publish score 1.0 and idle_slot true in one payload (2026-09-07 audit).
+// jobsHealthSnapshot is a single consistent point-in-time read of all job store
+// counters / state that /fleet/health publishes, taken under one RLock instead
+// of eight separate lock acquisitions.
+type jobsHealthSnapshot struct {
+	queued             int
+	running            int
+	cappedQueued       int
+	cappedRunning      int
+	withdrawn          int
+	reaped             int
+	maxConcurrent      int
+	draining           bool
+	idleSlot           bool
+	finishedAgentWalls []time.Duration
+}
+
+func (j *Jobs) healthSnapshot(recentAgentN int) jobsHealthSnapshot {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	type wallRow struct {
+		at   time.Time
+		wall time.Duration
+	}
+	s := jobsHealthSnapshot{
+		withdrawn:     j.withdrawnTotal,
+		reaped:        j.reapedTotal,
+		maxConcurrent: j.maxConcurrent,
+		draining:      j.draining,
+	}
+	var rows []wallRow
+	for _, jb := range j.m {
+		switch jb.state {
+		case JobAccepted:
+			s.queued++
+			if jb.capped {
+				s.cappedQueued++
+			}
+		case JobRunning:
+			s.running++
+			if jb.capped {
+				s.cappedRunning++
+			}
+		}
+		if !jb.agent || jb.finishedAt.IsZero() || jb.startedAt.IsZero() {
+			continue
+		}
+		if j.pollLease > 0 && jb.leased && jb.finishedAt.Sub(jb.polledAt) > j.pollLease {
+			continue
+		}
+		if w := jb.finishedAt.Sub(jb.startedAt); w > 0 {
+			rows = append(rows, wallRow{at: jb.finishedAt, wall: w})
+		}
+	}
+	s.idleSlot = s.cappedQueued == 0 && (j.maxConcurrent <= 0 || s.cappedRunning < j.maxConcurrent)
+	if len(rows) > 0 {
+		sort.SliceStable(rows, func(a, b int) bool { return rows[a].at.After(rows[b].at) })
+		if recentAgentN > 0 && len(rows) > recentAgentN {
+			rows = rows[:recentAgentN]
+		}
+		s.finishedAgentWalls = make([]time.Duration, 0, len(rows))
+		for _, r := range rows {
+			s.finishedAgentWalls = append(s.finishedAgentWalls, r.wall)
+		}
+	}
+	return s
+}
+
 func (j *Jobs) RunningCapped() int {
 	j.mu.RLock()
 	defer j.mu.RUnlock()

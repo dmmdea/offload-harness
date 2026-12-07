@@ -66,7 +66,10 @@ func decodeSSE(r io.Reader, onDelta func(tokensSoFar int)) (wireResp, error) {
 	var content, reasoning strings.Builder
 	var finish string
 	usedReasoningContent := false
-	type toolAcc struct{ id, typ, name, args string }
+	type toolAcc struct {
+		id, typ, name string
+		args          strings.Builder
+	}
 	calls := map[int]*toolAcc{}
 	var order []int
 	for sc.Scan() {
@@ -128,7 +131,7 @@ func decodeSSE(r io.Reader, onDelta func(tokensSoFar int)) (wireResp, error) {
 					ticked = true
 				}
 				if t.Function.Arguments != "" {
-					cur.args += t.Function.Arguments
+					cur.args.WriteString(t.Function.Arguments)
 					ticked = true
 				}
 			}
@@ -166,7 +169,7 @@ func decodeSSE(r io.Reader, onDelta func(tokensSoFar int)) (wireResp, error) {
 		if typ == "" {
 			typ = "function"
 		}
-		msg.ToolCalls = append(msg.ToolCalls, wireToolCall{ID: c.id, Type: typ, Function: wireFn{Name: c.name, Arguments: c.args}})
+		msg.ToolCalls = append(msg.ToolCalls, wireToolCall{ID: c.id, Type: typ, Function: wireFn{Name: c.name, Arguments: c.args.String()}})
 	}
 	wr.Choices = append(wr.Choices, struct {
 		Message      wireMsg `json:"message"`

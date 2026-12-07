@@ -32,6 +32,7 @@ type StaleRead struct {
 const (
 	staleMediaRoutes   = "media_routes"
 	staleImageRecipes  = "image_recipes"
+	staleEditRecipes   = "edit_recipes"
 	staleMediaRecipes  = "media_recipes"
 	staleAgentResident = "agent_residency"
 )
@@ -43,6 +44,22 @@ type lastKnown[T any] struct {
 	at     time.Time
 	have   bool
 	flight chan struct{} // non-nil while a read runs; closed when it ends
+}
+
+// readCached fast-paths warm memos without spawning a goroutine or timer when
+// fresh() reports that the last completed value is still current and no rebuild
+// is already in flight. Otherwise it delegates to read(bound, fn).
+func (l *lastKnown[T]) readCached(bound time.Duration, fresh func() bool, fn func() T) (val T, age time.Duration, stale bool) {
+	if fresh != nil {
+		l.mu.Lock()
+		if l.have && l.flight == nil && fresh() {
+			v := l.val
+			l.mu.Unlock()
+			return v, 0, false
+		}
+		l.mu.Unlock()
+	}
+	return l.read(bound, fn)
 }
 
 // read runs fn (unless one is already running) and returns its result, waiting at most bound once a previous result

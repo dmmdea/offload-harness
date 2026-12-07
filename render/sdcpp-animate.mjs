@@ -62,7 +62,7 @@ import {
   installLifecycle, makeDeadline, normalizeFrames, floorFrames, normalizeSize, finiteNum, encodeMp4, makeTempDir, taeArgs, TAE_MIN_FRAMES,
   vulkanDeviceFromBackend, refuseRelativeBinary, ensureOutDir, engineExitError, failAndExit,
 } from "./igpu-engine.mjs";
-import { checkClip, convertDepthFrames, countVideoFrames, trimDecision } from "./igpu-qa.mjs";
+import { checkClip, convertDepthFramesAsync, countVideoFrames, trimDecision } from "./igpu-qa.mjs";
 import { vaeTileOverlap } from "./sdcpp-video.mjs";
 
 export { parseArgs };
@@ -220,7 +220,7 @@ async function main() {
       }
       // 2b. sd-cli refuses 1-channel PNGs: rgb24 at exactly W x H into the directory it reads
       deadline.enforce("depth frame conversion");
-      convertDepthFrames({ ffmpeg, rawDir: depthRawTmp.dir, outDir: depthTmp.dir, width: p.width, height: p.height, count: n, timeoutMs: deadline.remainingMs() });
+      await convertDepthFramesAsync({ ffmpeg, rawDir: depthRawTmp.dir, outDir: depthTmp.dir, width: p.width, height: p.height, count: n, timeoutMs: deadline.remainingMs() });
       // 3. VACE with the depth directory as the control video
       const args = buildSdAnimateArgs({ outFile: webm, ref, depthDir: depthTmp.dir, prompt, flags: finalFlags, extra });
       deadline.enforce("sd-cli");

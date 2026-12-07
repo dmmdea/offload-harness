@@ -681,6 +681,10 @@ func ScreenCardIndexes(devs []Device) []string {
 // on a box with three NVIDIA cards would fail every display-card guard
 // closed forever. The lookup happens per call, not at construction, so a
 // driver install after the harness started is picked up.
+// nvidiaSmiRunnerTimeout bounds each nvidia-smi exec run by the 2s health
+// sampler so a wedged driver cannot wedge the sampler goroutine indefinitely.
+const nvidiaSmiRunnerTimeout = 10 * time.Second
+
 func NvidiaSmiRunner() func() (string, error) {
 	return func() (string, error) {
 		bin, err := nvidiaSmiPath()
@@ -688,7 +692,9 @@ func NvidiaSmiRunner() func() (string, error) {
 			return "", err
 		}
 		return RunDisplayAware(func(withAttached bool) (string, error) {
-			out, err := winexec.Command(bin, smiArgs(withAttached)...).Output()
+			ctx, cancel := context.WithTimeout(context.Background(), nvidiaSmiRunnerTimeout)
+			defer cancel()
+			out, err := winexec.CommandContext(ctx, bin, smiArgs(withAttached)...).Output()
 			return string(out), err
 		})
 	}

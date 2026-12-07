@@ -1,0 +1,21 @@
+### Performance & Resource Optimizations (Audit Wave 4)
+
+- **HTTP transport pooling & proxy stripping (`netguard`, `llamaclient`, `fleetnode`, `nimclient`, sibling probes)**:
+  - Made `netguard.SafeTransport(nil)` and `netguard.PublicTransport(nil)` return shared process-wide transport singletons and added `netguard.NoProxyTransport()`, preserving keep-alive reuse and eliminating per-call transport/idle-goroutine leaks across `swapclient`, `fleetnode/ingress`, `research/fetch`, `nimclient`, `pairworkloads/relay`, and `llamaclient`.
+  - Wired `netguard.SafeTransport(nil)` or `netguard.NoProxyTransport()` across sibling HTTP clients (`modelaffinity/upstream`, `seatguard`, `gpu_drain`, `pairworkloads`, `displaywatch`, `nodeswap`, `placement`, `sttclient`, `ttsclient`).
+  - Added zero-allocation `llamaclient.StreamRefusedAt` lookup so `pipeline.streamRefusedNote` no longer constructs HTTP clients/transports per check, and reused the guarded lane probe client in `probeLane`.
+- **Fine-grained locking & atomic lane resolution (`placement`, `llamaclient`, `pairworkloads`, `delegate`)**:
+  - Split `placement.Snapshot` locking by subsystem (`gpuMu`/`ramMu`/`presMu`/`seatMu`) with singleflight dedup so slow `nvidia-smi` or seat probes never block unrelated readers.
+  - Added atomic `llamaclient.FleetLaneResolver` + `WithLaneResolve` (fixing 30 s TTL-boundary splits between residency and route) and singleflight probe dedup in `LocalSwapBusy`.
+  - Moved `pairworkloads` seat-load and identity fallback HTTP probes outside state mutexes.
+  - Added singleflight deduplication and monotonic snapshot publishing to `delegate.runner.fetchViewsDetailedSince`, preserving in-flight `noteDispatched` deltas.
+- **Faster status & non-mutating `/fleet/health` (`mcpserver`, `fleetnode`, `gpulease`)**:
+  - Parallelized independent blocks in `offload_status` (`all` and `brief`) while preserving deterministic output structure.
+  - Made `/fleet/health` lease standing read-only (`gpulease.StandingAllReadOnly`) with a background observer ticking orphan markers, added warm fast-paths (`lastKnown.readCached`) and TTL caching for `HostRAMBlock`/`EditRecipes`, and consolidated 8 `Jobs` RLock reads into a single `Jobs.healthSnapshot`.
+- **O(N) compaction, streaming, config load & early profile validation (`agent`, `config`, `llamaclient`, `mcpserver`)**:
+  - Switched `agent.compact` rungs to incremental token tracking and `decodeSSE` tool-call arg assembly to `strings.Builder`.
+  - Cached `config.knownConfigKeys` via `sync.Once` and decoded raw config keys in a single pass; moved `llamaclient.sendWithSeatWait` `done()` cleanup per retry iteration; moved `agent.LookupProfile` validation before GPU cordon/cold-load in `handleAgentRun`.
+- **Subprocess bounds, response caps, ComfyUI multicard & iGPU renderers (`gpuprobe`, `gpu_foreign`, `ttsclient`, `sttclient`, `llamaclient`, `render/`)**:
+  - Added 10 s timeout to `gpuprobe.NvidiaSmiRunner`, child timeout context to `foreignGPUHolders`, unique `.part` staging / case-insensitive content-type / body size caps in `ttsclient`, `sttclient`, and `llamaclient`.
+  - Hardened `offload_multicard` with transactional monkey-patch rollback, direct cross-card VAE replica cloning (avoiding primary-card VRAM doubling), `try...except` router `memo` cleanup, full mmap cleanup, cancellable touch-ahead threads, `**kwargs` wrappers, and MRO `__slots__`/`__dict__` traversal.
+  - Added `leaseBeat` heartbeats across `igpu-engine.mjs` and `sdcpp-generate.mjs` and non-blocking async helpers under active GPU leases in `sdcpp-animate.mjs`, `wan-multicard.mjs`, `comfy-video.mjs`, and `comfy-lifecycle.mjs`.

@@ -166,12 +166,8 @@ func New(base, apiKey string, timeout time.Duration) *Client {
 		hc.Transport = netguard.PublicTransport(nil)
 	} else {
 		// Self-hosted NIM bases (loopback/LAN/tailnet) strip ambient HTTP_PROXY
-		// so proxy env vars cannot hijack inference traffic.
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = nil
-		tr.Dial = nil    //nolint:staticcheck
-		tr.DialTLS = nil //nolint:staticcheck
-		hc.Transport = tr
+		// via the shared no-proxy transport pool.
+		hc.Transport = netguard.NoProxyTransport()
 	}
 	return &Client{
 		base:   strings.TrimRight(base, "/"),
