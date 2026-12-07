@@ -165,11 +165,10 @@ func Build(req Request, fetched []Fetched) (specs []delegate.SubtaskSpec, source
 		}
 		name := DocName(i, f.FinalURL, f.URL)
 
-		head := fmt.Sprintf("The page at %s", f.URL)
-		if f.Title != "" {
-			head += fmt.Sprintf(" (titled %q)", f.Title)
-		}
-		head += fmt.Sprintf(" has already been fetched for you and is provided as the context file %s in your read root — read that file with your file tool first; it is the ONLY source. Never fetch from the network. ", name)
+		// Keep untrusted page <title> OUT of the trusted Goal prompt; deliver it inside
+		// the untrusted context document below so attacker-controlled titles cannot
+		// inject instructions into the task prompt.
+		head := fmt.Sprintf("The page at %s has already been fetched for you and is provided as the context file %s in your read root — read that file with your file tool first; it is the ONLY source. Never fetch from the network. ", f.URL, name)
 		// The length rule is load-bearing: a long page digested into an unbounded
 		// list overflowed the structured re-pack on the 27B AND the 4B seats
 		// (2026-08-30, "invalid json: unexpected end of JSON input") — the seat

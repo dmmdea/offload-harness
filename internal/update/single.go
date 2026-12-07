@@ -89,6 +89,7 @@ func (e *Env) drainAll(ctx context.Context, def *compDef) (note string, busy boo
 		e.logf("  a seat is not drainable yet (%v); waiting", truncate(err.Error(), 120))
 		select {
 		case <-ctx.Done():
+			return "", false, ctx.Err()
 		case <-time.After(15 * time.Second):
 		}
 	}

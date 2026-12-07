@@ -59,6 +59,8 @@ import importlib.metadata
 import json
 import os
 import re
+import signal
+import socket
 import sys
 import threading
 import time
@@ -69,6 +71,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIND = os.environ.get("RKNPU_BIND", "127.0.0.1")
 PORT = int(os.environ.get("RKNPU_PORT", "18815"))
 MAX_IDLE_SEC = 300
+MAX_BODY = 1 << 20  # 1 MiB JSON request body cap
 
 
 def _clamp_idle(sec: int) -> int:
@@ -592,8 +595,24 @@ def _health() -> dict:
             "uptime_sec": int(time.time() - _started), "idle_sec": IDLE_SEC}
 
 
+def _host_only(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0].lower()
+    return raw.lower()
+
+
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "rknpu-sidecar/1"
+    timeout = 60
 
     def log_message(self, fmt, *args):  # quiet by default; RKNPU_LOG=1 to see requests
         if os.environ.get("RKNPU_LOG") == "1":
@@ -606,6 +625,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _check_local_client(self) -> bool:
+        if self.headers.get("Origin") is not None:
+            return False
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            if _host_only(raw_host) not in LOOPBACK:
+                return False
+        elif self.request_version == "HTTP/1.1":
+            return False
+        raw_ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if raw_ct and raw_ct != "application/json":
+            return False
+        return True
 
     def do_GET(self):
         # Deliberately no _touch(): /health is how the harness (and offload_status) asks whether the
@@ -622,12 +655,18 @@ class Handler(BaseHTTPRequestHandler):
         fn = TOOLS.get(tool)
         if fn is None:
             return self._send(404, {"error": "unknown_tool", "tool": tool, "known": sorted(TOOLS)})
+        if not self._check_local_client():
+            return self._send(403, {"error": "forbidden", "detail": "loopback JSON clients only"})
         _touch()
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n < 0:
                 raise ValueError("negative Content-Length")
+            if n > MAX_BODY:
+                return self._send(413, {"error": "payload_too_large", "detail": f"body exceeds {MAX_BODY} bytes"})
             args = json.loads((self.rfile.read(n) if n else b"") or b"{}")
+        except (TimeoutError, socket.timeout):
+            return self._send(408, {"error": "request_timeout", "detail": "timed out reading request body"})
         except ValueError as e:  # a bad Content-Length or JSON that does not parse
             return self._send(400, {"error": "bad_request", "detail": str(e)})
         if not isinstance(args, dict):
@@ -675,7 +714,19 @@ def _prefer_as_oom_victim(path: str = OOM_SCORE_ADJ) -> None:
 
 def main():
     _prefer_as_oom_victim()
-    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    server_cls = _IPv6Server if ":" in BIND else ThreadingHTTPServer
+    srv = server_cls((BIND, PORT), Handler)
+    srv.daemon_threads = True
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, _stop)
+
     threading.Thread(target=_idle_watchdog, args=(srv,), daemon=True).start()
     print(f"rknpu sidecar: listening on http://{BIND}:{PORT} enabled={ENABLED} models_dir={MODELS_DIR} idle={IDLE_SEC}s",
           file=sys.stderr)
@@ -683,6 +734,8 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
+        with _lock:
+            _release()
 
 
 if __name__ == "__main__":

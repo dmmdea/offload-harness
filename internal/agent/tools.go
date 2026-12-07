@@ -49,9 +49,14 @@ func ReadOnlyToolsWithLanes(root string, offload OffloadFunc, npu NPUFunc, lanes
 // readOnlyTools is ReadOnlyToolsWithLanes with the read floor's gate (SF-07), which
 // Build supplies; every read tool in the set consults the same gate.
 func readOnlyTools(root string, offload OffloadFunc, npu NPUFunc, lanes []AccelLane, gate *readGate) ([]Tool, error) {
+	tools, _, err := readOnlyToolsScoped(root, offload, npu, lanes, gate)
+	return tools, err
+}
+
+func readOnlyToolsScoped(root string, offload OffloadFunc, npu NPUFunc, lanes []AccelLane, gate *readGate) ([]Tool, *scope, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s := &scope{root: absRoot, gate: gate}
 
@@ -76,23 +81,23 @@ func readOnlyTools(root string, offload OffloadFunc, npu NPUFunc, lanes []AccelL
 
 	searchTool, err := gatedSearchTool(absRoot, gate)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tools = append(tools, searchTool)
 
 	if offload != nil {
-		tools = append(tools, offloadTools(offload, npu, axeraOCRLane(lanes))...)
+		tools = append(tools, offloadTools(s, offload, npu, axeraOCRLane(lanes))...)
 		tools = append(tools, summarizeFileTool(s, offload))
 	}
 	// Accelerator tools (ADR 0024): registered ONLY when the box wires an
 	// NPUFunc, so the advertised tool list is byte-identical without the
 	// device — the same pin as the MCP surface's HasAccelerator gate.
 	if len(lanes) > 0 {
-		tools = append(tools, accelLaneTools(lanes, tools)...)
+		tools = append(tools, accelLaneToolsScoped(s, lanes, tools)...)
 	} else if npu != nil {
-		tools = append(tools, npuTools(npu)...)
+		tools = append(tools, npuToolsScoped(s, npu)...)
 	}
-	return tools, nil
+	return tools, s, nil
 }
 
 // axeraOCRLane is the Axera card's lane Call for offload_ocr engine:npu when the box has no Hailo:
@@ -191,6 +196,10 @@ type scope struct {
 	root string
 	// gate is the read floor every read tool consults (register SF-07); nil checks nothing.
 	gate *readGate
+	// writePol and writeRoot are bound by Build only when AllowWrite is enabled,
+	// gating file-writing accelerator tools (depth, enhance_low_light, segment, semantic_segment).
+	writePol  *Policy
+	writeRoot string
 }
 
 // open returns the root handle plus the validated relative name, or an error.
@@ -351,10 +360,13 @@ func (s *scope) readFile(_ context.Context, args string) (string, error) {
 	return out, nil
 }
 
-// offloadTools wraps the in-process offloader as four local tools. Each returns
+// offloadTools wraps the in-process offloader as local tools. Each returns
 // the offload Result JSON as the tool result; an offloader error propagates and
 // the loop feeds it back as an is_error tool result (defer-not-crash).
-func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
+// File-taking media tools (offload_vqa, offload_ocr, offload_transcribe) confine
+// their path through s (os.Root + read floor) so the agent cannot probe files
+// outside the workspace root.
+func offloadTools(s *scope, offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 	mk := func(name, task, desc, schema string, build func(json.RawMessage) (string, map[string]any, error)) Tool {
 		return Tool{
 			ToolSpec: ToolSpec{Name: name, Description: desc, Schema: json.RawMessage(schema)},
@@ -439,8 +451,8 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 		// closure, and a missing or unreadable file DEFERS there rather than
 		// returning a text answer about a file nobody opened.
 		mk("offload_vqa", "vqa",
-			"Ask a question about an IMAGE on a free local vision model, without the image entering the agent's context. path must be a real image file. Returns {answer} or a defer (e.g. no vision model configured, unreadable file).",
-			`{"type":"object","properties":{"path":{"type":"string","description":"path to the image file to look at"},"question":{"type":"string","description":"what to ask about the image"}},"required":["path","question"]}`,
+			"Ask a question about an IMAGE on a free local vision model, without the image entering the agent's context. path must be a real image file inside the workspace. Returns {answer} or a defer (e.g. no vision model configured, unreadable file).",
+			`{"type":"object","properties":{"path":{"type":"string","description":"path to the image file to look at (relative to workspace root)"},"question":{"type":"string","description":"what to ask about the image"}},"required":["path","question"]}`,
 			func(a json.RawMessage) (string, map[string]any, error) {
 				var in struct {
 					Path     string `json:"path"`
@@ -449,7 +461,11 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 				if err := json.Unmarshal(a, &in); err != nil {
 					return "", nil, err
 				}
-				return in.Question, map[string]any{"image": in.Path, "question": in.Question}, nil
+				confined, err := s.confineMediaRead(in.Path)
+				if err != nil {
+					return "", nil, err
+				}
+				return in.Question, map[string]any{"image": confined, "question": in.Question}, nil
 			}),
 		// offload_ocr is built by hand rather than via mk: the engine param can
 		// route to the NPU sidecar, which is a different executor than the
@@ -461,8 +477,8 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 		{
 			ToolSpec: ToolSpec{
 				Name:        "offload_ocr",
-				Description: "Transcribe the text in an IMAGE on a free local vision model, without the image entering the agent's context. path must be a real image file. Optional engine: gpu (default) = the local vision model; npu = the NPU OCR (Hailo-8L, or Axera AX650 PP-OCRv5) when this box has one. Returns {text} or a defer.",
-				Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"path to the image file to transcribe"},"engine":{"type":"string","enum":["gpu","npu"],"description":"gpu (default): the local vision model; npu: the NPU OCR (Hailo-8L, or Axera AX650 PP-OCRv5) when this box has one"}},"required":["path"]}`),
+				Description: "Transcribe the text in an IMAGE on a free local vision model, without the image entering the agent's context. path must be a real image file inside the workspace. Optional engine: gpu (default) = the local vision model; npu = the NPU OCR (Hailo-8L, or Axera AX650 PP-OCRv5) when this box has one. Returns {text} or a defer.",
+				Schema:      json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"path to the image file to transcribe (relative to workspace root)"},"engine":{"type":"string","enum":["gpu","npu"],"description":"gpu (default): the local vision model; npu: the NPU OCR (Hailo-8L, or Axera AX650 PP-OCRv5) when this box has one"}},"required":["path"]}`),
 			},
 			Exec: func(ctx context.Context, args string) (string, error) {
 				var in struct {
@@ -472,17 +488,21 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 				if err := json.Unmarshal([]byte(args), &in); err != nil {
 					return "", err
 				}
+				confined, err := s.confineMediaRead(in.Path)
+				if err != nil {
+					return "", err
+				}
 				switch in.Engine {
 				case "", "gpu":
-					return offload(ctx, "ocr", "", map[string]any{"image": in.Path})
+					return offload(ctx, "ocr", "", map[string]any{"image": confined})
 				case "npu":
 					// Hailo listed: its OCR, unchanged. Else the Axera card's PP-OCRv5 through its
 					// lane (this box's card, or the fleet node's). Neither: an honest defer.
 					if npu != nil {
-						return npu(ctx, "ocr", map[string]any{"image_path": in.Path})
+						return npu(ctx, "ocr", map[string]any{"image_path": confined})
 					}
 					if axeraOCR != nil {
-						return axeraOCR(ctx, "ocr", map[string]any{"image_path": in.Path})
+						return axeraOCR(ctx, "ocr", map[string]any{"image_path": confined})
 					}
 					return `{"deferred":true,"reason":"engine:npu requested but this box lists no NPU with OCR (hailo-8l, or axera-ax650 here or in fleet_accelerators); omit engine to use the vision model"}`, nil
 				default:
@@ -495,8 +515,8 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 			},
 		},
 		mk("offload_transcribe", "transcribe",
-			"Transcribe an AUDIO file on a free local speech model, without the audio entering the agent's context. path must be a real audio file. Returns the transcript or a defer.",
-			`{"type":"object","properties":{"path":{"type":"string","description":"path to the audio file to transcribe"},"language":{"type":"string","description":"optional ISO language hint, e.g. \"en\""}},"required":["path"]}`,
+			"Transcribe an AUDIO file on a free local speech model, without the audio entering the agent's context. path must be a real audio file inside the workspace. Returns the transcript or a defer.",
+			`{"type":"object","properties":{"path":{"type":"string","description":"path to the audio file to transcribe (relative to workspace root)"},"language":{"type":"string","description":"optional ISO language hint, e.g. \"en\""}},"required":["path"]}`,
 			func(a json.RawMessage) (string, map[string]any, error) {
 				var in struct {
 					Path     string `json:"path"`
@@ -505,7 +525,11 @@ func offloadTools(offload OffloadFunc, npu NPUFunc, axeraOCR NPUFunc) []Tool {
 				if err := json.Unmarshal(a, &in); err != nil {
 					return "", nil, err
 				}
-				p := map[string]any{"audio": in.Path}
+				confined, err := s.confineMediaRead(in.Path)
+				if err != nil {
+					return "", nil, err
+				}
+				p := map[string]any{"audio": confined}
 				if in.Language != "" {
 					p["language"] = in.Language
 				}

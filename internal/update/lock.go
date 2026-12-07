@@ -1,61 +1,64 @@
 package update
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// Lock is <home>/update.lock: one update at a time per node.
-type Lock struct{ path string }
+// Lock is <home>/update.lock: one update at a time per node, serialized via an
+// OS kernel advisory lock (LockFileEx on Windows, flock on Unix) so concurrent
+// runs cannot race on stale-lock breaks and crashed holders release immediately.
+type Lock struct {
+	path  string
+	file  *os.File
+	stamp string
+}
 
-// staleLockAfter is longer than the longest run (the gate's lease wait, two seat loads and the timed completions
-// come to about 70 minutes at the defaults).
-const staleLockAfter = 3 * time.Hour
+var errUpdateLockHeld = errors.New("update lock held by another process")
 
-// AcquireLock takes the lock; busy is true (with who holds it) when another live run has it. A lock left by a
-// process that is gone is taken over.
+// AcquireLock takes the per-node update lock. busy is true (with holder info)
+// when another live run currently holds it.
 func AcquireLock(home string) (l *Lock, busy bool, holder string, err error) {
 	p := filepath.Join(home, "update.lock")
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return nil, false, "", err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			fmt.Fprintf(f, "%d %s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
-			f.Close()
-			return &Lock{path: p}, false, "", nil
-		}
-		if !os.IsExist(err) {
-			return nil, false, "", err
-		}
-		b, _ := os.ReadFile(p)
-		fields := strings.Fields(string(b))
-		if len(fields) > 0 {
-			// A lock older than any run can last is stale even when its pid answers: after a crash or a reboot the
-			// pid may belong to an unrelated process, and honouring it would report "busy" forever.
-			old := false
-			if len(fields) > 1 {
-				if at, terr := time.Parse(time.RFC3339, fields[1]); terr == nil && time.Since(at) > staleLockAfter {
-					old = true
-				}
-			}
-			if pid, perr := strconv.Atoi(fields[0]); perr == nil && pidAlive(pid) && !old {
-				return nil, true, strings.TrimSpace(string(b)), nil
-			}
-		}
-		_ = os.Remove(p) // stale: its process is gone, or it is older than staleLockAfter
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, false, "", err
 	}
-	return nil, true, "unreadable lock", nil
+	if lerr := tryLockUpdateHandle(f); lerr != nil {
+		_ = f.Close()
+		if errors.Is(lerr, errUpdateLockHeld) {
+			b, _ := os.ReadFile(p)
+			h := strings.TrimSpace(string(b))
+			if h == "" {
+				h = "another update process"
+			}
+			return nil, true, h, nil
+		}
+		return nil, false, "", lerr
+	}
+	stamp := fmt.Sprintf("%d %s", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintln(f, stamp)
+	_ = f.Sync()
+	return &Lock{path: p, file: f, stamp: stamp}, false, "", nil
 }
 
-// Release removes the lock file.
+// Release drops the OS advisory lock owned by this Lock handle and clears its
+// holder line without unlinking a lock file another process may have opened.
 func (l *Lock) Release() {
-	if l != nil {
-		_ = os.Remove(l.path)
+	if l == nil || l.file == nil {
+		return
 	}
+	_ = l.file.Truncate(0)
+	unlockUpdateHandle(l.file)
+	_ = l.file.Close()
+	l.file = nil
 }

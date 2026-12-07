@@ -1,10 +1,8 @@
-//go:build !windows
+//go:build !windows && !linux && !darwin && !freebsd && !netbsd && !openbsd && !dragonfly
 
 package update
 
-import "syscall"
+import "os"
 
-func pidAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
-}
+func tryLockUpdateHandle(*os.File) error { return nil }
+func unlockUpdateHandle(*os.File)        {}

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -51,13 +52,25 @@ func LoadImageB64(pathOrDataURI string, maxBytes int) (string, error) {
 	if hasURLScheme(pathOrDataURI) {
 		return "", fmt.Errorf("imageio: remote URLs not allowed (%q)", pathOrDataURI)
 	}
+	if strings.HasPrefix(pathOrDataURI, `\\`) || strings.HasPrefix(pathOrDataURI, "//") {
+		return "", fmt.Errorf("imageio: UNC/network paths not allowed (%q)", pathOrDataURI)
+	}
 
-	data, err := os.ReadFile(pathOrDataURI)
+	f, err := os.Open(pathOrDataURI)
+	if err != nil {
+		return "", fmt.Errorf("imageio: read %q: %w", pathOrDataURI, err)
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, int64(maxBytes)+1)
+	}
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return "", fmt.Errorf("imageio: read %q: %w", pathOrDataURI, err)
 	}
 	if maxBytes > 0 && len(data) > maxBytes {
-		return "", fmt.Errorf("imageio: image %d bytes exceeds limit %d", len(data), maxBytes)
+		return "", fmt.Errorf("imageio: image exceeds limit %d bytes", maxBytes)
 	}
 	typ, ok := sniffImageType(data)
 	if !ok {

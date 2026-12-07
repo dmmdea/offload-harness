@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -141,12 +142,16 @@ func (s *scope) searchFiles(ctx context.Context, args string) (string, error) {
 				return true
 			}
 			if d.Type()&fs.ModeSymlink != 0 {
+				// Never follow symlinks escaping the workspace root.
+				if !IsPathInsideDir(realRoot, p) {
+					return true
+				}
 				return s.gate.refuses(realRoot, fromRoot) // resolves the link
 			}
 			_, _, caught := s.gate.hit("", fromRoot) // lexical: the walk sees real names
 			return caught
 		}
-		matches, capped, err := grepGoWalkSkip(realBase, re, in.Glob, skip)
+		matches, capped, err := grepGoWalkSkipCtx(ctx, realBase, re, in.Glob, skip)
 		if err != nil {
 			return "", err
 		}
@@ -185,14 +190,12 @@ func grepBackend(ctx context.Context, baseAbs string, re *regexp.Regexp, glob st
 		}
 		// rg failed for a non-match reason (e.g. exec error); fall through to Go.
 	}
-	return grepGoWalk(baseAbs, re, glob)
+	return grepGoWalkSkipCtx(ctx, baseAbs, re, glob, nil)
 }
 
-// grepRipgrep shells out to rg. ok=false means "couldn't use rg, fall back".
-// We pass the ORIGINAL regex source to rg and re-cap in Go so output is
-// identical to the Go path. --max-count per file plus an overall slice cap keep
-// it bounded. rg respects .gitignore by default.
 // ripgrepArgs is the rg command line for one search (a seam for the parity test).
+// Place `.git` exclusion globs AFTER any user-supplied `--glob` so a user glob
+// like `--glob .git/**` cannot re-include `.git` metadata.
 func ripgrepArgs(baseAbs string, re *regexp.Regexp, glob string) []string {
 	rgArgs := []string{
 		"--line-number",
@@ -200,23 +203,43 @@ func ripgrepArgs(baseAbs string, re *regexp.Regexp, glob string) []string {
 		"--with-filename",
 		"--color", "never",
 		"--max-count", strconv.Itoa(maxGrepMatches + 1), // per-file bound; global cap applied below
+		"--hidden",
 	}
-	// --hidden with .git excluded: the Go walk searches dotfiles, so without it the
-	// two backends answered differently for .env, .github and the like.
-	rgArgs = append(rgArgs, "--hidden", "--glob", "!.git")
 	if glob != "" {
 		rgArgs = append(rgArgs, "--glob", glob)
 	}
+	rgArgs = append(rgArgs, "--glob", "!.git", "--glob", "!.git/**")
 	return append(rgArgs, "--regexp", re.String(), baseAbs)
 }
+
+type cappedBuf struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuf) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+const maxRgCaptureBytes = 4 << 20
+const maxGrepFileBytes = 8 << 20
 
 func grepRipgrep(ctx context.Context, rgPath, baseAbs string, re *regexp.Regexp, glob string) ([]grepMatch, bool, bool) {
 	rgArgs := ripgrepArgs(baseAbs, re, glob)
 
 	cmd := winexec.CommandContext(ctx, rgPath, rgArgs...)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	out := &cappedBuf{max: maxRgCaptureBytes}
+	errBuf := &cappedBuf{max: 64 << 10}
+	cmd.Stdout = out
+	cmd.Stderr = errBuf
 	err := cmd.Run()
 	// rg exit codes: 0 = matches, 1 = no matches (clean), 2 = error.
 	if err != nil {
@@ -227,7 +250,7 @@ func grepRipgrep(ctx context.Context, rgPath, baseAbs string, re *regexp.Regexp,
 		}
 		return nil, false, false // real error → fall back to Go walk
 	}
-	matches, capped := parseRgOutput(out.String(), baseAbs)
+	matches, capped := parseRgOutput(out.buf.String(), baseAbs)
 	return matches, capped, true
 }
 
@@ -290,11 +313,23 @@ func grepGoWalk(baseAbs string, re *regexp.Regexp, glob string) ([]grepMatch, bo
 // it is read (the read floor's enforce mode, SF-07); a skipped directory is not
 // descended. nil skips nothing.
 func grepGoWalkSkip(baseAbs string, re *regexp.Regexp, glob string, skip func(p string, d fs.DirEntry) bool) ([]grepMatch, bool, error) {
+	return grepGoWalkSkipCtx(context.Background(), baseAbs, re, glob, skip)
+}
+
+func grepGoWalkSkipCtx(ctx context.Context, baseAbs string, re *regexp.Regexp, glob string, skip func(p string, d fs.DirEntry) bool) ([]grepMatch, bool, error) {
+	rootHandle, rerr := os.OpenRoot(baseAbs)
+	if rerr != nil {
+		return nil, false, rerr
+	}
+	defer rootHandle.Close()
 	ignore := loadGitignore(baseAbs)
 	var matches []grepMatch
 	capped := false
 
 	walkErr := filepath.WalkDir(baseAbs, func(p string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil // skip unreadable entries rather than aborting the whole search
 		}
@@ -314,6 +349,12 @@ func grepGoWalkSkip(baseAbs string, re *regexp.Regexp, glob string, skip func(p 
 			}
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			// Skip symlinks pointing outside baseAbs so search_files never reads external secrets.
+			if !IsPathInsideDir(baseAbs, p) {
+				return nil
+			}
+		}
 		if capped {
 			return fs.SkipAll
 		}
@@ -325,7 +366,11 @@ func grepGoWalkSkip(baseAbs string, re *regexp.Regexp, glob string, skip func(p 
 		if ignore.match(name, false) {
 			return nil
 		}
-		fileMatches, hitCap := grepFile(p, baseAbs, re, len(matches))
+		rel, rerr := filepath.Rel(baseAbs, p)
+		if rerr != nil || rel == "." {
+			return nil
+		}
+		fileMatches, hitCap := grepFileInRoot(rootHandle, rel, re, len(matches))
 		matches = append(matches, fileMatches...)
 		if hitCap || len(matches) >= maxGrepMatches {
 			capped = true
@@ -342,11 +387,10 @@ func grepGoWalkSkip(baseAbs string, re *regexp.Regexp, glob string, skip func(p 
 	return matches, capped, nil
 }
 
-// grepFile scans one file line-by-line for the regex, bounded by grepBytesCap.
-// already is how many global matches exist so far; hitCap reports whether adding
-// this file's matches reaches the global cap.
-func grepFile(p, baseAbs string, re *regexp.Regexp, already int) ([]grepMatch, bool) {
-	f, err := os.Open(p)
+// grepFileInRoot scans one file inside rootHandle line-by-line for the regex,
+// bounded by maxGrepFileBytes per file and grepBytesCap per line.
+func grepFileInRoot(root *os.Root, rel string, re *regexp.Regexp, already int) ([]grepMatch, bool) {
+	f, err := root.Open(rel)
 	if err != nil {
 		return nil, false
 	}
@@ -361,16 +405,16 @@ func grepFile(p, baseAbs string, re *regexp.Regexp, already int) ([]grepMatch, b
 		return nil, false
 	}
 
-	rel := relPath(baseAbs, p)
+	slashRel := filepath.ToSlash(rel)
 	var out []grepMatch
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(io.LimitReader(f, maxGrepFileBytes))
 	sc.Buffer(make([]byte, 0, 64*1024), grepBytesCap)
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
 		line := sc.Text()
 		if re.MatchString(line) {
-			out = append(out, grepMatch{path: rel, line: lineNo, text: strings.TrimRight(line, "\r")})
+			out = append(out, grepMatch{path: slashRel, line: lineNo, text: strings.TrimRight(line, "\r")})
 			if already+len(out) >= maxGrepMatches {
 				return out, true
 			}

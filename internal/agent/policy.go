@@ -143,17 +143,14 @@ func (p *Policy) classify(a Action) (Decision, string) {
 	// e.g. `find . -path */.git/*`); the shell's .git protection is enforced in the
 	// OS cage by masking <worktree>/.git, not by string-matching the command line.
 	if a.Kind == ActWrite || a.Kind == ActDelete {
-		// The broker is handed the MODEL's path string, but os.Root resolves it using
-		// FS semantics: Windows is case-insensitive and strips trailing dots/spaces, so
-		// ".GIT", ".git.", "sub/../.GIT" all land in the real .git. Normalize EACH
-		// segment (lowercase + strip trailing " .") and reject any .git component, so
-		// the broker's notion of the path matches what the filesystem will actually
-		// touch. (Regression: a fresh-context review wrote files into .git/hooks/.)
-		clean := filepath.ToSlash(filepath.Clean(a.Path))
-		for _, seg := range strings.Split(clean, "/") {
-			if strings.ToLower(strings.TrimRight(seg, " .")) == ".git" {
-				return Deny, "writes/deletes under .git are not allowed"
-			}
+		// Reject any `.git` component (case-folded, trailing dots/spaces stripped)
+		// and Windows 8.3 short-name aliases (`GIT~1`, `ENV~1`) so the broker's
+		// notion of the path matches what the filesystem will touch.
+		if isDotGitPath(a.Path) {
+			return Deny, "writes/deletes under .git are not allowed"
+		}
+		if hasShortNameSegment(a.Path) {
+			return Deny, "Windows 8.3 short-name paths are not allowed"
 		}
 	}
 	switch a.Kind {

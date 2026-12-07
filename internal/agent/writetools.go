@@ -23,6 +23,10 @@ func WriteTools(worktreeRoot string, pol *Policy) ([]Tool, error) {
 	return WriteToolsLimited(worktreeRoot, pol, nil)
 }
 
+// maxEditFileBytes caps how many bytes edit_file will load into memory so a
+// huge file in the worktree cannot OOM the agent process.
+const maxEditFileBytes = 16 << 20
+
 // WriteToolsLimited is WriteTools with a per-run byte/file ceiling (the D-06
 // delegation write door). A nil limit is exactly WriteTools — the operator own
 // CLI worktree keeps the uncapped behaviour it has always had.
@@ -70,7 +74,11 @@ func WriteToolsLimited(worktreeRoot string, pol *Policy, limit *WriteLimit) ([]T
 			// below uses O_EXCL — if the path turns out to exist (or escapes), the
 			// create fails and we re-broker / return the error. O_EXCL, not Stat, is
 			// the authoritative existence + containment guard.
-			if d, ref := pol.Explain(Action{Kind: ActWrite, Path: rel, Exists: exists}); d != Allow {
+			d, ref, berr := explainWritePath(s.root, pol, ActWrite, rel, exists)
+			if berr != nil {
+				return "", NotPerformed("NOT performed (path confinement): " + berr.Error())
+			}
+			if d != Allow {
 				return "", NotPerformed(ref.Text())
 			}
 			if why := limit.Admit(rel, len(in.Content)); why != "" {
@@ -86,8 +94,12 @@ func WriteToolsLimited(worktreeRoot string, pol *Policy, limit *WriteLimit) ([]T
 			// unattended runs) instead of silently truncating it.
 			f, err := r.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 			if errors.Is(err, fs.ErrExist) {
-				if d, ref := pol.Explain(Action{Kind: ActWrite, Path: rel, Exists: true}); d != Allow {
-					return "", NotPerformed(ref.Text())
+				d2, ref2, berr2 := explainWritePath(s.root, pol, ActWrite, rel, true)
+				if berr2 != nil {
+					return "", NotPerformed("NOT performed (path confinement): " + berr2.Error())
+				}
+				if d2 != Allow {
+					return "", NotPerformed(ref2.Text())
 				}
 				f, err = r.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644) // approved overwrite (attended only)
 			}
@@ -129,7 +141,11 @@ func WriteToolsLimited(worktreeRoot string, pol *Policy, limit *WriteLimit) ([]T
 			if _, e := r.Stat(rel); e == nil {
 				exists = true
 			}
-			if d, ref := pol.Explain(Action{Kind: ActDelete, Path: rel, Exists: exists}); d != Allow {
+			d, ref, berr := explainWritePath(s.root, pol, ActDelete, rel, exists)
+			if berr != nil {
+				return "", NotPerformed("NOT performed (path confinement): " + berr.Error())
+			}
+			if d != Allow {
 				return "", NotPerformed(ref.Text())
 			}
 			if err := r.Remove(rel); err != nil {
@@ -172,14 +188,26 @@ func WriteToolsLimited(worktreeRoot string, pol *Policy, limit *WriteLimit) ([]T
 				return "", err
 			}
 			defer r.Close()
+			// Broker the write BEFORE reading the file so denied/unattended paths
+			// cannot be probed as a content-existence oracle via old_string.
+			d, ref, berr := explainWritePath(s.root, pol, ActWrite, rel, true)
+			if berr != nil {
+				return "", NotPerformed("NOT performed (path confinement): " + berr.Error())
+			}
+			if d != Allow {
+				return "", NotPerformed(ref.Text())
+			}
 			rf, err := r.OpenFile(rel, os.O_RDONLY, 0)
 			if err != nil {
 				return fmt.Sprintf("NOT performed: cannot open %s (%v); use write_file to create it", filepath.ToSlash(rel), err), nil
 			}
-			cur, rerr := io.ReadAll(rf)
+			cur, rerr := io.ReadAll(io.LimitReader(rf, maxEditFileBytes+1))
 			rf.Close()
 			if rerr != nil {
 				return "", rerr
+			}
+			if len(cur) > maxEditFileBytes {
+				return "", NotPerformed(fmt.Sprintf("NOT performed: %s exceeds the %d MiB edit_file limit", filepath.ToSlash(rel), maxEditFileBytes>>20))
 			}
 			// EXACT match is primary. Weak local models frequently reproduce a
 			// snippet with slightly different per-line indentation than the file, so
@@ -205,9 +233,6 @@ func WriteToolsLimited(worktreeRoot string, pol *Policy, limit *WriteLimit) ([]T
 					break
 				}
 				return "", NotPerformed(fmt.Sprintf("NOT performed: old_string is not unique in %s — include more surrounding context", filepath.ToSlash(rel)))
-			}
-			if d, ref := pol.Explain(Action{Kind: ActWrite, Path: rel, Exists: true}); d != Allow {
-				return "", NotPerformed(ref.Text())
 			}
 			// The budget is charged the REPLACEMENT text, not the whole file: an edit
 			// rewrites the file on disk, but what the seat authored — and what a

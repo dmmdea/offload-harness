@@ -186,8 +186,12 @@ func (e *Env) applyDir(ctx context.Context, def *compDef, st *State, cand *Candi
 			_ = os.Remove(live)
 		}
 		_, _ = e.unloadHosted(ctx, def, live, "the previous build") // before the delete: a seat that loaded the new build holds its files
-		_ = os.RemoveAll(finalDir)
-		_ = os.Remove(filepath.Join(vroot, filepath.Base(finalDir)+".meta.json"))
+		// Preserve pre-staged installer builds on soft/inconclusive rollback so the
+		// next retry can promote them without re-downloading.
+		if !(pre != nil && soft) {
+			_ = os.RemoveAll(finalDir)
+			_ = os.Remove(filepath.Join(vroot, filepath.Base(finalDir)+".meta.json"))
+		}
 		if !soft {
 			e.reject(st, cand.ID, reason)
 		}

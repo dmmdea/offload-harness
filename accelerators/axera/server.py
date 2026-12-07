@@ -60,13 +60,17 @@ AXERA_ENABLED=0 runs the HTTP contract with the NPU stubbed; every inference the
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import importlib.metadata
 import json
 import math
 import os
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,6 +80,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIND = os.environ.get("AXERA_BIND", "127.0.0.1")
 PORT = int(os.environ.get("AXERA_PORT", "18816"))
 MAX_IDLE_SEC = 300
+MAX_BODY = 1 << 20  # 1 MiB JSON request body cap
 
 
 def _clamp_idle(sec: int) -> int:
@@ -180,6 +185,7 @@ class Refusal(Exception):
 
 
 _lock = threading.Lock()  # one in-flight NPU call, one load or eviction at a time
+_sessions_mu = threading.Lock()  # guards _sessions reads in /health without blocking behind an active NPU call
 _sessions: "collections.OrderedDict[str, object]" = collections.OrderedDict()  # FILES key -> session, LRU order
 _verified: dict[str, tuple[int, int]] = {}  # rel path -> (size, mtime_ns) whose digest matched its record
 _text_cache: "collections.OrderedDict[str, object]" = collections.OrderedDict()
@@ -266,13 +272,16 @@ def _drop(sess) -> None:
 
 
 def _evict(key: str) -> None:
-    s = _sessions.pop(key, None)
+    with _sessions_mu:
+        s = _sessions.pop(key, None)
     if s is not None:
         _drop(s)
 
 
 def _release() -> None:
-    for key in list(_sessions):
+    with _sessions_mu:
+        keys = list(_sessions)
+    for key in keys:
         _evict(key)
     _text_cache.clear()
     _aux.pop("rfdetr_head", None)
@@ -281,27 +290,35 @@ def _release() -> None:
 
 
 def _resident_mib() -> int:
-    return sum(CMM_MIB.get(k, 64) for k in _sessions)
+    with _sessions_mu:
+        return sum(CMM_MIB.get(k, 64) for k in _sessions)
 
 
 def _session(key: str):
     """The resident session for key, loading it (and evicting least-recently-used ones) as needed."""
     if not ENABLED:
         raise Refusal({"error": "npu_disabled"})
-    s = _sessions.get(key)
-    if s is not None:
-        _sessions.move_to_end(key)
-        return s
+    with _sessions_mu:
+        s = _sessions.get(key)
+        if s is not None:
+            _sessions.move_to_end(key)
+            return s
     path = _checked(key)
     need = CMM_MIB.get(key, 64)
-    while _sessions and _resident_mib() + need > CMM_BUDGET_MIB:
-        _evict(next(iter(_sessions)))  # least recently used first
+    while True:
+        with _sessions_mu:
+            if not _sessions or sum(CMM_MIB.get(k, 64) for k in _sessions) + need <= CMM_BUDGET_MIB:
+                break
+            victim = next(iter(_sessions))  # least recently used first
+        _evict(victim)
     import axengine
 
     try:
         s = axengine.InferenceSession(path)
     except Exception as first:  # noqa: BLE001 - the card refused: free every other session, retry once
-        if not _sessions:
+        with _sessions_mu:
+            has_sessions = bool(_sessions)
+        if not has_sessions:
             raise Refusal({"error": "model_load_failed", "file": _rel(key), "detail": str(first)[:300]}) from None
         _release()
         try:
@@ -309,7 +326,8 @@ def _session(key: str):
         except Exception as e:  # noqa: BLE001
             raise Refusal({"error": "model_load_failed", "file": _rel(key), "detail": str(e)[:300],
                            "hint": "the card's CMM pool may be held by another process; see /health telemetry"}) from None
-    _sessions[key] = s
+    with _sessions_mu:
+        _sessions[key] = s
     return s
 
 
@@ -398,13 +416,19 @@ def _resize(arr, w: int, h: int, nearest: bool = False):
 
 def _out_path(args: dict, image: str, suffix: str) -> str:
     out = args.get("out_path")
-    if out is not None and (not isinstance(out, str) or not out):
+    if out is not None and (not isinstance(out, str) or not out or "\x00" in out):
         raise Refusal({"error": "bad_request", "detail": "out_path must be a non-empty string"})
     if not out:
         out = os.path.splitext(image)[0] + suffix
+    parts = os.path.normpath(out).replace("\\", "/").split("/")
+    if ".git" in parts:
+        raise Refusal({"error": "out_path_unwritable", "out_path": out, "detail": "refusing to write inside .git"})
     d = os.path.dirname(os.path.abspath(out))
     if not os.path.isdir(d) or not os.access(d, os.W_OK):
         raise Refusal({"error": "out_path_unwritable", "out_path": out})
+    if os.path.realpath(out) == os.path.realpath(image):
+        raise Refusal({"error": "out_path_exists", "out_path": out,
+                       "detail": "out_path is the input image and is never replaced"})
     # Writing anywhere new is the caller's choice; replacing a file that is not already a PNG never is (a
     # config, a record or a script clobbered with mask bytes is data loss). An earlier output is replaced.
     if os.path.lexists(out):
@@ -422,9 +446,16 @@ def _out_path(args: dict, image: str, suffix: str) -> str:
 def _save_png(arr, out: str) -> None:
     from PIL import Image
 
-    tmp = out + ".part.png"
-    Image.fromarray(arr).save(tmp, format="PNG", optimize=False)
-    os.replace(tmp, out)
+    d = os.path.dirname(os.path.abspath(out))
+    fd, tmp = tempfile.mkstemp(prefix=".part-", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        Image.fromarray(arr).save(tmp, format="PNG", optimize=False)
+        os.replace(tmp, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 # ---------------------------------------------------------------- SigLIP2
@@ -463,7 +494,8 @@ def _imagenet_matrix():
         return m
     with open(os.path.join(HERE, "imagenet_classes.txt"), encoding="utf-8") as fh:
         names = [ln.strip() for ln in fh if ln.strip()]
-    digest = ((_record().get(_rel("siglip_text")) or {}).get("digest") or f"size{os.path.getsize(_path('siglip_text'))}")
+    siglip_text_path = _checked("siglip_text")
+    digest = ((_record().get(_rel("siglip_text")) or {}).get("digest") or f"size{os.path.getsize(siglip_text_path)}")
     tag = hashlib.sha256((digest + "|" + CLASSIFY_TEMPLATE + "|" + "\n".join(names)).encode()).hexdigest()[:16]
     cache = os.path.join(CACHE_DIR, f"siglip2-imagenet-{tag}.npy")
     mat = None
@@ -475,11 +507,17 @@ def _imagenet_matrix():
         except (OSError, ValueError):
             mat = None
     if mat is None:
-        mat = np.stack([_text_vec(CLASSIFY_TEMPLATE.format(n)) for n in names]).astype(np.float32)
+        mat = np.stack([_text_vec(CLASSIFY_TEMPLATE.replace("{}", n)) for n in names]).astype(np.float32)
         os.makedirs(CACHE_DIR, exist_ok=True)
-        tmp = cache + ".part.npy"
-        np.save(tmp, mat)
-        os.replace(tmp, cache)
+        fd, tmp = tempfile.mkstemp(prefix=".part-", suffix=".npy", dir=CACHE_DIR)
+        os.close(fd)
+        try:
+            np.save(tmp, mat)
+            os.replace(tmp, cache)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
         _evict("siglip_text")  # classify never needs the 466 MiB text tower again
         for k in [k for k in _text_cache if k.startswith("a photo of a ")]:
             _text_cache.pop(k, None)
@@ -528,12 +566,12 @@ def tool_zero_shot(args: dict) -> dict:
     if not isinstance(labels, list) or not labels or len(labels) > 256 or not all(isinstance(x, str) and x.strip() for x in labels):
         raise Refusal({"error": "bad_request", "detail": "labels must be 1..256 non-empty strings"})
     template = args.get("template", "a photo of {}.")
-    if not isinstance(template, str) or "{}" not in template:
-        raise Refusal({"error": "bad_request", "detail": "template must be a string containing {}"})
+    if not isinstance(template, str) or "{}" not in template or len(template) > 512:
+        raise Refusal({"error": "bad_request", "detail": "template must be a string (<=512 chars) containing {}"})
     iv = _image_vec(_rgb(image))
     out = []
     for lab in labels:
-        sim = float(_text_vec(template.format(lab.strip())) @ iv)
+        sim = float(_text_vec(template.replace("{}", lab.strip())) @ iv)
         logit = sim * SIGLIP_SCALE + SIGLIP_BIAS
         out.append({"label": lab, "similarity": round(sim, 5), "prob": round(1.0 / (1.0 + math.exp(-logit)), 5)})
     out.sort(key=lambda r: -r["similarity"])
@@ -1017,15 +1055,34 @@ def _health() -> dict:
         elif rel not in rec:
             unverified.add(rel)
     tools_ready = sorted(t for t, ks in TOOL_FILES.items() if not any(_rel(k) in missing for k in ks))
-    return {"enabled": ENABLED, "device": DEVICE, "runtime": _RUNTIME, "loaded": list(_sessions),
-            "cmm_resident_mib": _resident_mib(), "cmm_budget_mib": CMM_BUDGET_MIB,
+    with _sessions_mu:
+        loaded = list(_sessions)
+        cmm_resident = sum(CMM_MIB.get(k, 64) for k in loaded)
+    return {"enabled": ENABLED, "device": DEVICE, "runtime": _RUNTIME, "loaded": loaded,
+            "cmm_resident_mib": cmm_resident, "cmm_budget_mib": CMM_BUDGET_MIB,
             "models_missing": sorted(missing), "models_unverified": sorted(unverified), "tools": sorted(TOOLS),
             "tools_ready": tools_ready, "perf": _perf, "telemetry": _telemetry(wait=1.0) if ENABLED else None,
             "uptime_sec": int(time.time() - _started), "idle_sec": IDLE_SEC}
 
 
+def _host_only(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0].lower()
+    return raw.lower()
+
+
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "axera-sidecar/1"
+    timeout = 60
 
     def log_message(self, fmt, *args):  # quiet by default; AXERA_LOG=1 to see requests
         if os.environ.get("AXERA_LOG") == "1":
@@ -1054,17 +1111,21 @@ class Handler(BaseHTTPRequestHandler):
         if fn is None:
             return self._send(404, {"error": "unknown_tool", "tool": tool, "known": sorted(TOOLS)})
         # Only the harness's own client: JSON (a browser cannot send it cross-origin without a preflight this
-        # server never answers) to a loopback Host (a DNS-rebinding page carries its own name).
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        # server never answers) with no Origin header to a loopback Host (a DNS-rebinding page carries its own name).
+        host = _host_only(self.headers.get("Host") or "")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if host not in LOOPBACK or ctype != "application/json":
+        if self.headers.get("Origin") is not None or host not in LOOPBACK or ctype != "application/json":
             return self._send(403, {"error": "forbidden", "detail": "loopback JSON clients only"})
         _touch()
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n < 0:
                 raise ValueError("negative Content-Length")
+            if n > MAX_BODY:
+                return self._send(413, {"error": "payload_too_large", "detail": f"body exceeds {MAX_BODY} bytes"})
             args = json.loads((self.rfile.read(n) if n else b"") or b"{}")
+        except (TimeoutError, socket.timeout):
+            return self._send(408, {"error": "request_timeout", "detail": "timed out reading request body"})
         except ValueError as e:
             return self._send(400, {"error": "bad_request", "detail": str(e)})
         if not isinstance(args, dict):
@@ -1126,7 +1187,19 @@ def main():
     if ENABLED:
         _apply_perf()
         _telemetry()
-    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    server_cls = _IPv6Server if ":" in BIND else ThreadingHTTPServer
+    srv = server_cls((BIND, PORT), Handler)
+    srv.daemon_threads = True
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, _stop)
+
     threading.Thread(target=_idle_watchdog, args=(srv,), daemon=True).start()
     print(f"axera sidecar: listening on http://{BIND}:{PORT} enabled={ENABLED} models_dir={MODELS_DIR} "
           f"idle={IDLE_SEC}s cmm_budget={CMM_BUDGET_MIB}MiB perf={_perf}", file=sys.stderr, flush=True)
@@ -1134,6 +1207,8 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
+        with _lock:
+            _release()
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ func (p *Policy) validateURL(u *url.URL) error {
 	if port := u.Port(); port != "" && port != "80" && port != "443" {
 		return fmt.Errorf("port %q not allowed (80/443 only)", port)
 	}
-	host := u.Hostname()
+	host := normalizeHost(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("empty host")
 	}

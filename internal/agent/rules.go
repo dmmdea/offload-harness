@@ -108,7 +108,7 @@ func (r Rule) validate() error {
 // casing a redirect Location header.)
 func normalizeSubject(kind ActionKind, p string) string {
 	if kind == ActFetch || kind == ActBrowse {
-		return strings.ToLower(p) // a.Path is a host
+		return normalizeHost(p) // a.Path is a host; strip trailing DNS root dots
 	}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	segs := strings.Split(clean, "/")

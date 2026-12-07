@@ -156,9 +156,22 @@ type Client struct {
 // there. Self-hosted NIM bases on the LAN or the tailnet keep the plain
 // transport, since they are private by design and keyless.
 func New(base, apiKey string, timeout time.Duration) *Client {
-	hc := &http.Client{Timeout: timeout}
+	hc := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return fmt.Errorf("nimclient: HTTP redirects are not allowed")
+		},
+	}
 	if IsHostedNVIDIA(base) {
 		hc.Transport = netguard.PublicTransport(nil)
+	} else {
+		// Self-hosted NIM bases (loopback/LAN/tailnet) strip ambient HTTP_PROXY
+		// so proxy env vars cannot hijack inference traffic.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		tr.Dial = nil    //nolint:staticcheck
+		tr.DialTLS = nil //nolint:staticcheck
+		hc.Transport = tr
 	}
 	return &Client{
 		base:   strings.TrimRight(base, "/"),

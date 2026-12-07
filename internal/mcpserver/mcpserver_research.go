@@ -160,7 +160,7 @@ func (s *Server) handleResearch(ctx context.Context, req *mcp.CallToolRequest) (
 		Acceptance: in.Acceptance, TimeoutSec: in.TimeoutSec,
 	}, fetched)
 	if len(specs) == 0 {
-		return jsonResult(map[string]any{"deferred": true, "reason": "no usable source: every fetch failed or was refused (see sources)", "sources": sources})
+		return jsonResult(map[string]any{"deferred": true, "reason": "no usable source: every fetch failed or was refused (see sources)", "untrusted": researchUntrustedNotice, "sources": untrustedOrNote(sources)})
 	}
 	resultSources := research.ResultSources(sources)
 	// Per source, the rule agent_delegate follows per subtask (register D-111): a page whose contract
@@ -168,7 +168,7 @@ func (s *Server) handleResearch(ctx context.Context, req *mcp.CallToolRequest) (
 	// are digested. Only a call with no valid page keeps the flat defer, naming every page it lost.
 	batch := delegate.PrepareBatchWithCap(specs, "", core.AgentContextMaxBytes)
 	if batch.AllRejected() {
-		return jsonResult(map[string]any{"deferred": true, "reason": batch.FlatReason("source", resultSources), "sources": sources})
+		return jsonResult(map[string]any{"deferred": true, "reason": batch.FlatReason("source", resultSources), "untrusted": researchUntrustedNotice, "sources": untrustedOrNote(sources)})
 	}
 	contracts := batch.Contracts
 	lints := make([][]string, len(specs))

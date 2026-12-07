@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -136,7 +137,7 @@ func TestAccelLanesSharedNameRuleFollowsOrder(t *testing.T) {
 			}
 		}
 		// And the shared tool routes to the FIRST listed device.
-		_, _ = detect.Exec(context.Background(), `{"image_path":"/tmp/x.jpg"}`)
+		_, _ = detect.Exec(context.Background(), `{"image_path":"x.jpg"}`)
 		if len(seen) != 1 || !strings.HasPrefix(seen[0], order[0]+"/") {
 			t.Errorf("order %v: offload_object_detect routed to %v, want %s", order, seen, order[0])
 		}
@@ -170,14 +171,16 @@ func TestRknpuLaneRegistersItsToolsOnly(t *testing.T) {
 		}
 	}
 	var seen []string
-	with, err := ReadOnlyToolsWithLanes(t.TempDir(), nil, nil, []AccelLane{{ID: "rknpu", Call: fakeLane("rknpu", &seen)}})
+	dir := t.TempDir()
+	with, err := ReadOnlyToolsWithLanes(dir, nil, nil, []AccelLane{{ID: "rknpu", Call: fakeLane("rknpu", &seen)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(with) != len(without)+len(rknpuRoutes) {
 		t.Errorf("the rknpu lane added %d tools, want %d", len(with)-len(without), len(rknpuRoutes))
 	}
-	args := `{"image_path":"/tmp/x.jpg","top_k":3,"score_threshold":0.4}`
+	args := `{"image_path":"x.jpg","top_k":3,"score_threshold":0.4}`
+	wantImg := filepath.Join(dir, "x.jpg")
 	found := map[string]bool{}
 	for _, tl := range with {
 		route, ok := rknpuRoutes[tl.Name]
@@ -196,7 +199,7 @@ func TestRknpuLaneRegistersItsToolsOnly(t *testing.T) {
 		var got map[string]any
 		_ = json.Unmarshal([]byte(out), &got)
 		sent, _ := got["args"].(map[string]any)
-		if sent["image_path"] != "/tmp/x.jpg" || sent["top_k"] != float64(3) || sent["score_threshold"] != 0.4 {
+		if sent["image_path"] != wantImg || sent["top_k"] != float64(3) || sent["score_threshold"] != 0.4 {
 			t.Errorf("%s: arguments did not pass through: %v", tl.Name, got)
 		}
 	}
@@ -248,7 +251,7 @@ func TestAccelLanesSharedNameRuleOverThreeDevices(t *testing.T) {
 				continue
 			}
 			seen = nil
-			_, _ = byName[name].Exec(context.Background(), `{"image_path":"/tmp/x.jpg"}`)
+			_, _ = byName[name].Exec(context.Background(), `{"image_path":"x.jpg"}`)
 			if len(seen) != 1 || !strings.HasPrefix(seen[0], want+"/") {
 				t.Errorf("order %v: %s routed to %v, want %s", order, name, seen, want)
 			}
@@ -270,10 +273,14 @@ func TestAccelLaneClaimsTakeANameFirst(t *testing.T) {
 		{ID: "coral-edgetpu", Call: fakeLane("coral-edgetpu", &seen)},
 		{ID: "rknpu", Call: fakeLane("rknpu", &seen), Claims: []string{"offload_object_detect", "offload_semantic_segment", "read_file"}},
 	}
-	tools, err := ReadOnlyToolsWithLanes(t.TempDir(), nil, nil, lanes)
+	dir := t.TempDir()
+	pol := NewPolicy(true, nil)
+	tools, sc, err := readOnlyToolsScoped(dir, nil, nil, lanes, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sc.writePol = pol
+	sc.writeRoot = dir
 	count := map[string]int{}
 	byName := map[string]Tool{}
 	for _, tl := range tools {
@@ -286,7 +293,7 @@ func TestAccelLaneClaimsTakeANameFirst(t *testing.T) {
 			continue
 		}
 		seen = nil
-		_, _ = byName[name].Exec(context.Background(), `{"image_path":"/tmp/x.jpg"}`)
+		_, _ = byName[name].Exec(context.Background(), `{"image_path":"x.jpg"}`)
 		if len(seen) != 1 || !strings.HasPrefix(seen[0], want+"/") {
 			t.Errorf("%s routed to %v, want %s", name, seen, want)
 		}

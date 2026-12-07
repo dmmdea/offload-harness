@@ -274,6 +274,9 @@ func tailnetNameAllowedIn(zones []string, name string) bool {
 // against a v4 prefix, which would refuse legitimate mapped answers some
 // resolvers return.
 func tailnetAddrAllowed(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return false
+	}
 	a = a.Unmap()
 	return a.IsLoopback() || tailnetCGNAT.Contains(a)
 }
@@ -343,7 +346,12 @@ func SafeTransport(fallback http.RoundTripper) http.RoundTripper {
 	if next == nil {
 		next = (&net.Dialer{}).DialContext
 	}
+	tr.Dial = nil    //nolint:staticcheck // clear deprecated Dial so it cannot bypass DialContext
+	tr.DialTLS = nil //nolint:staticcheck // clear deprecated DialTLS so it cannot bypass DialTLSContext
 	tr.DialContext = SafeDialContext(next)
+	if tr.DialTLSContext != nil {
+		tr.DialTLSContext = SafeDialContext(tr.DialTLSContext)
+	}
 	tr.Proxy = nil
 	return tr
 }

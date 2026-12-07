@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/dmmdea/offload-harness/internal/winexec"
 )
 
 // The restart mechanism of the llama-swap daemon is probed before anything is drained or stopped: a daemon that is
@@ -101,6 +103,20 @@ func (e *Env) taskRunning(ctx context.Context, live string) string {
 	return names[0]
 }
 
+func safeSystemdToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == '@' || r == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // probeCommand checks a restart command without running it: `systemctl ... restart <unit>` by `systemctl cat <unit>`,
 // any other command by its first token resolving on PATH or as a path (on Windows also as a PowerShell command).
 func probeCommand(ctx context.Context, command string, run func(context.Context, time.Duration, string) (string, error)) string {
@@ -108,14 +124,25 @@ func probeCommand(ctx context.Context, command string, run func(context.Context,
 	if len(fields) >= 3 && fields[0] == "systemctl" {
 		for _, f := range fields[1 : len(fields)-1] {
 			if f == "restart" || f == "start" || f == "reload-or-restart" || f == "try-restart" {
-				cat := []string{"systemctl"}
+				catArgs := []string{}
 				for _, g := range fields[1 : len(fields)-1] {
 					if strings.HasPrefix(g, "-") {
-						cat = append(cat, g)
+						if !safeSystemdToken(g) {
+							return "systemd flag " + g
+						}
+						catArgs = append(catArgs, g)
 					}
 				}
 				unit := fields[len(fields)-1]
-				if _, err := run(ctx, 30*time.Second, strings.Join(append(cat, "cat", unit), " ")); err != nil {
+				if !safeSystemdToken(unit) {
+					return "systemd unit " + unit
+				}
+				catArgs = append(catArgs, "cat", unit)
+				// Execute systemctl directly with argv (no shell interpolation) so
+				// metacharacters can never inject commands.
+				pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				if err := winexec.CommandContext(pctx, "systemctl", catArgs...).Run(); err != nil {
 					return "systemd unit " + unit
 				}
 				return ""
@@ -136,8 +163,6 @@ func probeCommand(ctx context.Context, command string, run func(context.Context,
 		if _, err := run(ctx, 30*time.Second, fmt.Sprintf("Get-Command %s -ErrorAction Stop | Out-Null", psSingle(tok))); err == nil {
 			return ""
 		}
-	} else if _, err := run(ctx, 30*time.Second, "command -v '"+strings.ReplaceAll(tok, "'", `'\''`)+"'"); err == nil {
-		return ""
 	}
 	return "command " + tok
 }

@@ -1277,5 +1277,98 @@ class ActivationStopsAStaleLaneDaemonTests(unittest.TestCase):
         self.assertIn("RuntimeError", failures[0])
 
 
+class SecurityHardeningTests(unittest.TestCase):
+    """Earned security boundary tests for Wave 2C: pre-truncation redaction, SSRF, navigation & Enter-submit."""
+
+    def test_empty_allowlist_blocks_private_loopback_and_metadata_ssrf(self):
+        for bad in (
+            "http://127.0.0.1:18815/health",
+            "http://localhost:8080/",
+            "http://foo.localhost/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10." + "0.0.5/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64." + "0.1/",
+            "http://metadata.google.internal/",
+            "http://printer.local/",
+        ):
+            self.assertFalse(runner.host_allowed(bad, []), bad)
+        # Explicit allow_hosts still permits an explicitly named local host.
+        self.assertTrue(runner.host_allowed("http://127.0.0.1:8080/ok", ["127.0.0.1"]))
+
+    def test_redact_url_strips_userinfo_and_sensitive_fragment(self):
+        out = runner.redact_url("https://alice:topsecret@example.org/cb#access_token=tok999&state=ok")
+        self.assertNotIn("alice", out)
+        self.assertNotIn("topsecret", out)
+        self.assertNotIn("tok999", out)
+        self.assertIn("state=ok", out)
+        self.assertEqual(runner.redact_url("https://example.org/doc#section-2"), "https://example.org/doc#section-2")
+
+    def test_capture_redacts_oversized_json_before_truncation(self):
+        big_post = json.dumps({"token": "secret-post-xyz", "pad": "a" * (runner.POST_DATA_LIMIT + 1000)})
+        big_body = json.dumps({"api_key": "secret-body-xyz", "pad": "b" * (runner.BODY_LIMIT + 1000)})
+        cap = runner.Capture(["https://api.example.org/"], "", get_body=lambda rid: big_body)
+        ev_ = lambda method, **p: {"method": method, "params": p, "session_id": None}
+        cap.feed(ev_("Network.requestWillBeSent", requestId="1",
+                     request={"url": "https://api.example.org/v1", "method": "POST", "headers": {}, "postData": big_post}))
+        cap.feed(ev_("Network.responseReceived", requestId="1",
+                     response={"status": 200, "mimeType": "application/json", "headers": {}}))
+        cap.feed(ev_("Network.loadingFinished", requestId="1"))
+        rec = cap.records[0]
+        self.assertNotIn("secret-post-xyz", rec["post_data"])
+        self.assertNotIn("secret-body-xyz", rec["body"])
+        self.assertLessEqual(len(rec["post_data"]), runner.POST_DATA_LIMIT)
+        self.assertLessEqual(len(rec["body"]), runner.BODY_LIMIT)
+
+    def test_off_list_targets_blocks_dangerous_schemes_and_active_javascript(self):
+        hosts = ["example.com"]
+        for bad in ("file:///etc/passwd", "chrome://settings", "data:text/html,<script>", "javascript:location='https://evil.test'"):
+            self.assertEqual(runner.off_list_targets([bad], hosts), [bad], bad)
+        self.assertEqual(runner.off_list_targets(["javascript:void(0)", "javascript:;", "#top", "mailto:a@b.example"], hosts), [])
+
+    def test_page_navigate_and_enter_submit_are_gated_before_execution(self):
+        navigated = []
+        acted = []
+
+        class FakeStalePage(ValueError):
+            pass
+
+        class FakeBrowser:
+            session = "s1"
+            target = "t1"
+
+            def call(self, method, **params):
+                navigated.append((method, params))
+                return {}
+
+            def evaluate(self, expression):
+                if "querySelectorAll" in expression:
+                    return {"labels": ["Delete account"], "targets": ["https://example.org/delete"]}
+                return []
+
+            def observe(self, screenshot=True):
+                return {"url": "https://example.org/", "actions": []}
+
+            def act(self, action, page, text=None):
+                acted.append((action, text))
+                return {}
+
+        browser_mod = types.SimpleNamespace(
+            Browser=FakeBrowser, StalePage=FakeStalePage, browser_operation=lambda req: {}, cdp=lambda m, **p: {})
+        run = runner.Run({"url": "https://example.org/", "allow_hosts": ["example.org"], "unattended": True},
+                         types.SimpleNamespace(send=lambda obj: None))
+        runner._install_patches(run, types.SimpleNamespace(), types.SimpleNamespace(), browser_mod)
+        b = FakeBrowser()
+        with self.assertRaises(runner.HostNotAllowed):
+            b.call("Page.navigate", url="https://evil.test/steal")
+        self.assertEqual(navigated, [])
+        with self.assertRaises(runner.ActionDenied):
+            b.act({"id": "k1", "kind": "press", "label": "Enter", "node": 3}, {"url": "https://example.org/"})
+        self.assertEqual(acted, [])
+
+
 if __name__ == "__main__":
     unittest.main()
