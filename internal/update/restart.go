@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/dmmdea/offload-harness/internal/winexec"
 )
 
 // The restart mechanism of the llama-swap daemon is probed before anything is drained or stopped: a daemon that is
@@ -140,7 +142,7 @@ func probeCommand(ctx context.Context, command string, run func(context.Context,
 				// metacharacters can never inject commands.
 				pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel()
-				if err := exec.CommandContext(pctx, "systemctl", catArgs...).Run(); err != nil {
+				if err := winexec.CommandContext(pctx, "systemctl", catArgs...).Run(); err != nil {
 					return "systemd unit " + unit
 				}
 				return ""

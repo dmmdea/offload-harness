@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -187,10 +189,23 @@ func TestToolOwnersLoopMatchesMCP(t *testing.T) {
 				return `{}`, nil
 			}
 		}
-		tools, err := agent.ReadOnlyToolsWithLanes(t.TempDir(), nil, nil, lanes)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "x.jpg"), []byte("img"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		built, err := agent.Build(agent.BuildConfig{
+			PlannerBase:    "http://127.0.0.1:1",
+			Model:          "m",
+			ReadRoot:       dir,
+			Worktree:       dir,
+			AllowWrite:     true,
+			AllowOverwrite: true,
+			Accel:          lanes,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		tools := built.Tools
 		count := map[string]int{}
 		for _, tl := range tools {
 			count[tl.Name]++
@@ -204,7 +219,7 @@ func TestToolOwnersLoopMatchesMCP(t *testing.T) {
 				continue
 			}
 			seen = nil
-			_, _ = tl.Exec(context.Background(), `{"image_path":"/tmp/x.jpg","text":"x"}`)
+			_, _ = tl.Exec(context.Background(), `{"image_path":"x.jpg","text":"x"}`)
 			if len(seen) != 1 || seen[0] != want {
 				t.Errorf("%+v: the loop's %s routed to %v, the MCP plan says %s", sh, tl.Name, seen, want)
 			}
