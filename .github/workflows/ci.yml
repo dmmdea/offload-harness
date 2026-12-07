@@ -98,6 +98,77 @@ jobs:
       - name: Test render runners
         run: node --test render/*.test.mjs
 
+  # Race-detector coverage across concurrency-critical packages (leases, seat proxies,
+  # fleet daemon, local-agent HTTP server, placement, sandbox, self-updater). Runs in
+  # parallel with `build` so it adds zero latency to the critical path.
+  go-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Go test -race (concurrency-critical packages)
+        run: |
+          go test -race -count=1 \
+            ./cmd/local-agent \
+            ./internal/agent \
+            ./internal/displaywatch \
+            ./internal/fleetnode \
+            ./internal/gpulease \
+            ./internal/llamaclient \
+            ./internal/mcpserver \
+            ./internal/netguard \
+            ./internal/nodeswap \
+            ./internal/pairworkloads \
+            ./internal/placement \
+            ./internal/sandbox \
+            ./internal/seatguard \
+            ./internal/seatinflight \
+            ./internal/seatproxy \
+            ./internal/seatwait \
+            ./internal/update
+
+  # Python and Linux shell self-tests (browse runner, accelerator servers, ComfyUI idle
+  # extension, Linux installer, vLLM seat launch guards). render/comfyui-ext/test_offload_multicard.py
+  # requires PyTorch/safetensors and is invoked by render/comfyui-ext.test.mjs when installed.
+  python-and-shell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: setup/browse runner unit tests
+        run: python3 -B -m unittest discover -s setup/browse -p test_runner.py
+
+      - name: accelerators/rknpu RKLLM server unit tests
+        run: python3 -B -m unittest accelerators/rknpu/test_rkllm_server.py
+
+      - name: accelerators/rknpu server and launcher tests
+        run: python3 -B -m unittest accelerators/rknpu/test_server.py
+
+      - name: accelerators/coral server and launcher tests
+        run: python3 -B accelerators/coral/test_server.py
+
+      - name: render/comfyui-ext offload_idle unit tests
+        run: python3 -B -m unittest render/comfyui-ext/test_offload_idle.py
+
+      - name: setup/install.sh dry-run self-test
+        run: bash ./setup/install.tests.sh
+
+      - name: vllm-seat kv-and-store launcher tests
+        run: bash ./setup/templates/vllm-seat/seat_fg.kv-and-store.tests.sh
+
+      - name: vllm-seat stale-mp launcher tests
+        run: bash ./setup/templates/vllm-seat/seat_fg.stale-mp.tests.sh
+
   # The installer's own suites drifted silently for two releases (0.36.0 moved the
   # templates to `matrix:` and three render.tests.ps1 assertions kept asserting
   # `groups:`) because nothing ran them. They are pure/synthetic — detect.tests.ps1
@@ -141,6 +212,10 @@ jobs:
           done
           exit "$missing"
 
+      - name: Windows Go packages (sandbox, winexec, gpulease, proctree, update, netguard)
+        shell: bash
+        run: go test -count=1 -timeout 5m ./internal/sandbox ./internal/winexec ./internal/gpulease ./internal/proctree ./internal/update ./internal/netguard
+
       - name: detect.ps1 classifier self-test
         shell: powershell
         run: .\setup\detect.tests.ps1
@@ -177,6 +252,35 @@ jobs:
       - name: windows-node-swap-launch.ps1 argv-quoting self-test
         shell: powershell
         run: .\setup\windows-node-swap-launch.tests.ps1
+
+      - name: install.ps1 CUDA build selection self-test
+        shell: powershell
+        run: .\setup\tests\install-cuda-build.test.ps1
+
+      - name: install.ps1 run-graph deps self-test
+        shell: powershell
+        run: .\setup\tests\install-rungraph-deps.test.ps1
+
+      - name: selftest.ps1 canary helpers self-test
+        shell: powershell
+        run: .\setup\tests\selftest-canaries.test.ps1
+
+      - name: selftest.ps1 no-cpu-moe self-test
+        shell: powershell
+        run: .\setup\tests\selftest-no-cpumoe.test.ps1
+
+      - name: selftest.ps1 profile_measure self-test
+        shell: powershell
+        run: .\setup\tests\selftest-profile-measure.test.ps1
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: current
+
+      - name: Test render runners (Windows)
+        shell: powershell
+        run: node --test render/*.test.mjs
 
   # Printed CLIs under tools/ are SEPARATE Go modules (docs/systems/printed-clis.md),
   # so the `build` job's `./...` does not reach them — Go excludes nested modules from a

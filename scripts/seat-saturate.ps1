@@ -1,4 +1,4 @@
-# seat-saturate.ps1 — hold a llama-swap seat SATURATED for a measurement window.
+﻿# seat-saturate.ps1 — hold a llama-swap seat SATURATED for a measurement window.
 #
 # scripts/seat-contention-probe.ps1 sends max_tokens=1 requests: they finish in
 # milliseconds and can never keep a seat's in-flight count up. The composite-tier
@@ -19,7 +19,7 @@ param(
   [int]$N = 32,
   [int]$MaxTokens = 1500,
   [string]$Prompt = "Write a long, detailed essay about the history of graphics processing units, from the first fixed-function rasterizers to modern tensor cores. Do not stop early.",
-  [string]$Out = "$PSScriptRoot\..\seat-saturate.json"
+  [string]$Out = (Join-Path $env:TEMP "seat-saturate.json")
 )
 
 $body = @{

@@ -1,4 +1,4 @@
-# offload-dream.ps1 - nightly self-learning loop for the local-offload harness.
+﻿# offload-dream.ps1 - nightly self-learning loop for the local-offload harness.
 # Mirrors agentic-memory-stack dream-consolidate.ps1: phased, codex-reasoned,
 # codex-lock-coordinated, gated adoption. Runs the INFERENCE-FREE stats jobs
 # (calibrate/health/train-router/optimize) directly, uses CODEX (not Opus) only
@@ -239,18 +239,24 @@ try {
         $liveH = @{}; $liveT.PSObject.Properties | ForEach-Object { $liveH[$_.Name] = $_.Value }
         $clamped = Clamp-Thresholds -New $newH -Live $liveH -MaxDelta $MaxThresholdDelta
         if ($AutoAdoptStats -and -not $DryRun) {
-          ($clamped | ConvertTo-Json) | Set-Content -Path $j.live
+          $liveTmp = "$($j.live).tmp.$PID"
+          [System.IO.File]::WriteAllText($liveTmp, ($clamped | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+          Move-Item -LiteralPath $liveTmp -Destination $j.live -Force
           Log ('auto-adopted calibrate thresholds (trust-region clamped, delta<=' + $MaxThresholdDelta + '; effective on next MCP restart)')
         } else {
           Log ('dry-run: calibrate thresholds trust-region clamped (delta<=' + $MaxThresholdDelta + '); not written')
         }
       } elseif ($AutoAdoptStats -and -not $DryRun) {
-        Copy-Item $j.out $j.live -Force
+        $liveTmp = "$($j.live).tmp.$PID"
+        Copy-Item -LiteralPath $j.out -Destination $liveTmp -Force
+        Move-Item -LiteralPath $liveTmp -Destination $j.live -Force
         Log ('auto-adopted ' + $j.name + ' (stats, backed up; effective on next MCP restart)')
       }
     }
   }
-  Set-Content -Path $marker -Value ($report -join "`n")
+  $markerTmp = "$marker.tmp.$PID"
+  [System.IO.File]::WriteAllText($markerTmp, ($report -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $markerTmp -Destination $marker -Force
   Log ('proposal written -> ' + $marker + ' (adopt stats: copy staging JSON over ' + $DataDir + ', then restart the MCP). Backups in ' + $backup)
 }
 finally {
