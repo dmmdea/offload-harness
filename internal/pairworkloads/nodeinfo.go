@@ -59,38 +59,37 @@ func loopbackHTTPURL(raw string) bool {
 	return netguard.LoopbackAddr(net.JoinHostPort(u.Hostname(), "0"))
 }
 
-// fallbackIdentityLocked is this node's PAIR UUID when node-id.json cannot give it: node-info's
-// hostUuid, accepted only while the configured ingress answers HTTP. "" = no fallback identity (the
-// emitter stays disabled). readErr is why the primary read failed, for the one log line. Caller holds
-// idMu.
-func (e *Emitter) fallbackIdentityLocked(readErr error) string {
+// fallbackIdentity resolves this node's PAIR UUID when node-id.json cannot give it: node-info's
+// hostUuid, accepted only while the configured ingress answers HTTP. Runs outside idMu so loopback
+// HTTP probes never block concurrent readers. Returns the resolved id plus updated cache values.
+func (e *Emitter) fallbackIdentity(readErr error, fbUUID string, fbUUIDAt time.Time, fbIngress bool, fbIngressAt time.Time) (string, string, time.Time, bool, time.Time) {
 	raw := strings.TrimSpace(e.cfg.NodeInfoURL)
 	if raw == "" {
-		return ""
+		return "", fbUUID, fbUUIDAt, fbIngress, fbIngressAt
 	}
 	if !loopbackHTTPURL(raw) {
 		e.nodeInfoWarn.Do(func() {
 			log.Printf("pairworkloads: node-info URL %q is not a loopback address; the identity fallback is off", raw)
 		})
-		return ""
+		return "", fbUUID, fbUUIDAt, fbIngress, fbIngressAt
 	}
 	now := time.Now()
-	if e.fbUUID == "" || now.Sub(e.fbUUIDAt) >= fallbackTTL {
-		e.fbUUID, e.fbUUIDAt = probeHostUUID(raw), now
+	if fbUUID == "" || now.Sub(fbUUIDAt) >= fallbackTTL {
+		fbUUID, fbUUIDAt = probeHostUUID(raw), now
 	}
-	if e.fbUUID == "" {
-		return ""
+	if fbUUID == "" {
+		return "", fbUUID, fbUUIDAt, fbIngress, fbIngressAt
 	}
-	if !e.fbIngress || now.Sub(e.fbIngressAt) >= fallbackTTL {
-		e.fbIngress, e.fbIngressAt = probeIngress(e.cfg.Endpoint), now
+	if !fbIngress || now.Sub(fbIngressAt) >= fallbackTTL {
+		fbIngress, fbIngressAt = probeIngress(e.cfg.Endpoint), now
 	}
-	if !e.fbIngress {
-		return ""
+	if !fbIngress {
+		return "", fbUUID, fbUUIDAt, fbIngress, fbIngressAt
 	}
 	e.nodeInfoLog.Do(func() {
 		log.Printf("pairworkloads: PAIR's node-id.json is not readable here (%v); this node's identity comes from PAIR's node-info at %s", readErr, raw)
 	})
-	return e.fbUUID
+	return fbUUID, fbUUID, fbUUIDAt, fbIngress, fbIngressAt
 }
 
 // probeClient dials only the loopback endpoints it is given and follows no redirect, so a loopback
@@ -98,6 +97,7 @@ func (e *Emitter) fallbackIdentityLocked(readErr error) string {
 func probeClient() *http.Client {
 	return &http.Client{
 		Timeout:       nodeInfoTimeout,
+		Transport:     netguard.SafeTransport(nil),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

@@ -21,6 +21,7 @@
 //
 // Dependency-free (Node 18+ built-ins only).
 import { spawn, spawnSync } from "node:child_process";
+import { leaseBeat } from "./lease-progress.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, renameSync, writeFileSync, accessSync, constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
@@ -981,6 +982,7 @@ export function runEngine({ bin, args, env, timeoutMs = 0, guard, label = "engin
     };
     const onLine = (line) => {
       if (settled || aborted) return;
+      leaseBeat(`${label}: ${line.slice(0, 120)}`);
       if (headChunks.length < LOG_HEAD_MAX) headChunks.push(line);
       else {
         tailChunks.push(line);

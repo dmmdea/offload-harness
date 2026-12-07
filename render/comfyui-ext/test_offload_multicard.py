@@ -255,5 +255,64 @@ class FreeNode(unittest.TestCase):
         self.pack.OffloadFreeForDecode().free(self.samples, vae=vae)
 
 
+class Wave4Hardening(unittest.TestCase):
+    def test_transactional_rollback_restores_prior_patches_when_eviction_guard_fails(self):
+        os.environ["OFFLOAD_RO_LOAD"] = "1"
+        self.addCleanup(os.environ.pop, "OFFLOAD_RO_LOAD", None)
+        utils, orig_load = stub_comfy()
+        orig_diff = sys.modules["comfy.sd"].load_diffusion_model_state_dict
+        mm = sys.modules["comfy.model_management"]
+        mm.args = types.SimpleNamespace(gpu_only=True)
+        mm.LoadedModel = type("LoadedModel", (), {})  # missing model_unload -> fails third patch
+        with self.assertRaises(RuntimeError):
+            load_pack("offload_multicard_rollback_test")
+        self.assertIs(utils.load_torch_file, orig_load, "load_torch_file must be rolled back on partial install failure")
+        self.assertIs(sys.modules["comfy.sd"].load_diffusion_model_state_dict, orig_diff, "load_diffusion_model_state_dict must be rolled back")
+
+    def test_vae_replica_clones_weights_and_restores_patcher(self):
+        os.environ.pop("OFFLOAD_RO_LOAD", None)
+        stub_comfy()
+        pack = load_pack("offload_multicard_vae_test")
+        model = torch.nn.Linear(4, 3)
+        sentinel = object()
+        model.current_patcher = sentinel
+        vae = types.SimpleNamespace(first_stage_model=model, device=torch.device("cpu"), output_device=torch.device("cpu"), patcher=sentinel)
+        rep = pack._vae_replica(vae, torch.device("cpu"))
+        self.assertIs(model.current_patcher, sentinel)
+        self.assertIsNone(rep.patcher)
+        self.assertIsNot(rep.first_stage_model, model)
+        self.assertIsNot(rep.first_stage_model.weight, model.weight)
+        self.assertTrue(torch.equal(rep.first_stage_model.weight, model.weight))
+
+    def test_layer_router_clears_memo_on_exception(self):
+        os.environ.pop("OFFLOAD_RO_LOAD", None)
+        stub_comfy()
+        pack = load_pack("offload_multicard_router_test")
+        layers = [torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)]
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("mid-pass failure")
+
+        layers[1].forward = boom
+        router = pack._LayerRouter(layers)
+        router.memo[("k", 0)] = (torch.zeros(1), torch.zeros(1))
+        with self.assertRaises(RuntimeError):
+            layers[1].forward(torch.zeros(1, 2))
+        self.assertEqual(router.memo, {})
+
+    def test_on_card_walks_inherited_and_string_slots_and_dict(self):
+        os.environ.pop("OFFLOAD_RO_LOAD", None)
+        stub_comfy()
+        pack = load_pack("offload_multicard_slots_test")
+
+        class Base:
+            __slots__ = "a"
+
+        class Child(Base):
+            __slots__ = ("b",)
+
+        self.assertEqual(pack._all_slot_names(Child), ["b", "a"])
+
+
 if __name__ == "__main__":
     unittest.main()

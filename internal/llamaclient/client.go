@@ -15,10 +15,12 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/callscope"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatwait"
 )
 
@@ -58,13 +60,17 @@ type Client struct {
 	// c.path with no Authorization header, exactly as before node lanes
 	// existed.
 	laneRoute func(base string) (path, token string)
+	// laneResolve combines residency and route resolution from ONE cached probe
+	// reading so a 30 s TTL expiry between laneResident and laneRoute can never
+	// leave a node lane routed to /v1/chat/completions without a bearer token.
+	laneResolve func(base, model string) (resident bool, path, token string)
 }
 
 // New builds a client. path is the generation route (default
 // /v1/chat/completions); model is the llama-swap alias ("" = dedicated server).
 // The HTTP budget is SPLIT: connect gets connectTimeout, the whole request
-// keeps `timeout`. The transport clones http.DefaultTransport so proxy/TLS
-// defaults are preserved.
+// keeps `timeout`. Clients share one process-wide split-budget transport pool
+// (preserving keep-alive reuse and avoiding per-client idle-goroutine leaks).
 func New(base, path, model string, timeout time.Duration) *Client {
 	if path == "" {
 		path = "/v1/chat/completions"
@@ -73,18 +79,36 @@ func New(base, path, model string, timeout time.Duration) *Client {
 		base:  strings.TrimRight(base, "/"),
 		path:  path,
 		model: model,
-		http:  &http.Client{Timeout: timeout, Transport: newTransport()},
+		http:  &http.Client{Timeout: timeout, Transport: sharedTransport()},
 	}
 }
 
-// newTransport builds the split-budget transport New has always used: connect
-// gets connectTimeout, everything else rides the client Timeout. Extracted so
-// WithSeatEndpoints wraps the SAME transport shape in the tailnet dial gate
-// rather than drifting a second hand-rolled copy.
-func newTransport() *http.Transport {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
-	return tr
+var (
+	baseTransportOnce sync.Once
+	baseTransport     *http.Transport
+
+	safeTransportOnce sync.Once
+	safeTransport     http.RoundTripper
+)
+
+// sharedTransport returns the process-wide split-budget transport: connect
+// gets connectTimeout, everything else rides the client Timeout.
+func sharedTransport() *http.Transport {
+	baseTransportOnce.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+		baseTransport = tr
+	})
+	return baseTransport
+}
+
+// sharedSafeTransport returns the process-wide tailnet-guarded split-budget
+// transport shared by seat_endpoints overrides and cascade_remote_lanes.
+func sharedSafeTransport() http.RoundTripper {
+	safeTransportOnce.Do(func() {
+		safeTransport = netguard.SafeTransport(sharedTransport())
+	})
+	return safeTransport
 }
 
 // AltToken is one candidate at a generated position (raw, pre-grammar-mask).
@@ -404,77 +428,82 @@ func (c *Client) sendWithSeatWait(ctx context.Context, ep endpointChoice, model 
 	again, alone := seatwait.NewResend(hc.Timeout), !seatwait.Attached(ctx) && !o.once
 	caller := ctx
 	for {
-		ctx, done := again.Bound(caller)
-		defer done()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.base+ep.path, bytes.NewReader(buf))
-		if err != nil {
-			return GenResult{}, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		// A fleet-node lane is bearer-gated exactly like the agent and vision
-		// lanes (C-41b); every other target carries no credential at all, so
-		// a local or seat-pinned call stays byte-identical to before.
-		if ep.token != "" {
-			req.Header.Set("Authorization", "Bearer "+ep.token)
-			// A node lane is fleet work: it carries this process's caller scope like every other fleet request,
-			// so a node that admits only some callers (fleet_admit_scopes) can tell who is asking.
-			if s, ok := callscope.Process(); ok && s.Known() {
-				req.Header.Set(callscope.Header, s.Name)
+		res, retry, err := func() (GenResult, bool, error) {
+			ctx, done := again.Bound(caller)
+			defer done()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.base+ep.path, bytes.NewReader(buf))
+			if err != nil {
+				return GenResult{}, false, err
 			}
-		}
-		// The machine-wide GPU lease governs what loads into THIS box's VRAM. A
-		// request bound for another box (a cascade lane, a pinned remote seat)
-		// loads nothing here, so it keeps the in-process per-base queue and
-		// skips the card wait (register C-41c) — otherwise the lane fires and the
-		// send still sits out the whole lease bound at home.
-		admit := modelaffinity.Admit
-		if ep.offBox {
-			admit = modelaffinity.AdmitOffBox
-		}
-		tk, err := admit(ctx, ep.base, model, ep.client.Timeout)
-		if err != nil {
-			return GenResult{}, again.Err(err)
-		}
-		sentAt := time.Now()
-		resp, err := hc.Do(req)
-		if err != nil {
-			tk.Release()
-			return GenResult{}, again.Err(err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			retryAfter := resp.Header.Get("Retry-After")
-			resp.Body.Close()
-			tk.Release()
-			if seatwait.Retryable(resp.StatusCode, string(b)) {
-				if d, ok := budget.NextFor(resp.StatusCode, retryAfter); ok {
-					if serr := budget.Sleep(ctx, d); serr != nil {
-						return GenResult{}, serr
-					}
-					continue
+			req.Header.Set("Content-Type", "application/json")
+			// A fleet-node lane is bearer-gated exactly like the agent and vision
+			// lanes (C-41b); every other target carries no credential at all, so
+			// a local or seat-pinned call stays byte-identical to before.
+			if ep.token != "" {
+				req.Header.Set("Authorization", "Bearer "+ep.token)
+				// A node lane is fleet work: it carries this process's caller scope like every other fleet request,
+				// so a node that admits only some callers (fleet_admit_scopes) can tell who is asking.
+				if s, ok := callscope.Process(); ok && s.Known() {
+					req.Header.Set(callscope.Header, s.Name)
 				}
 			}
-			if alone && seatwait.TakenAway(resp.StatusCode, string(b)) && again.Again(caller, sentAt) {
-				log.Printf("llamaclient: %s (model %q) went away under a request (HTTP %d %s); sending it again", ep.base, model, resp.StatusCode, truncate(string(b), 120))
-				continue
+			// The machine-wide GPU lease governs what loads into THIS box's VRAM. A
+			// request bound for another box (a cascade lane, a pinned remote seat)
+			// loads nothing here, so it keeps the in-process per-base queue and
+			// skips the card wait (register C-41c) — otherwise the lane fires and the
+			// send still sits out the whole lease bound at home.
+			admit := modelaffinity.Admit
+			if ep.offBox {
+				admit = modelaffinity.AdmitOffBox
 			}
-			return GenResult{}, again.Err(&StatusError{StatusCode: resp.StatusCode, Body: truncate(string(b), 300)})
-		}
-		var res GenResult
-		var derr error
-		if o.progress != nil && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-			res, derr = decodeStreamResult(resp, start, o.progress)
-		} else {
-			// A JSON answer: the request did not stream, or the server answered JSON
-			// to one that did (a proxy that ignores `stream`). The whole answer
-			// arrived at once, which is one progress event.
-			res, derr = decodeGenResult(resp, start)
-			if derr == nil && o.progress != nil && res.TokensOut > 0 {
-				o.progress(res.TokensOut)
+			tk, err := admit(ctx, ep.base, model, ep.client.Timeout)
+			if err != nil {
+				return GenResult{}, false, again.Err(err)
 			}
+			sentAt := time.Now()
+			resp, err := hc.Do(req)
+			if err != nil {
+				tk.Release()
+				return GenResult{}, false, again.Err(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				retryAfter := resp.Header.Get("Retry-After")
+				resp.Body.Close()
+				tk.Release()
+				if seatwait.Retryable(resp.StatusCode, string(b)) {
+					if d, ok := budget.NextFor(resp.StatusCode, retryAfter); ok {
+						if serr := budget.Sleep(ctx, d); serr != nil {
+							return GenResult{}, false, serr
+						}
+						return GenResult{}, true, nil
+					}
+				}
+				if alone && seatwait.TakenAway(resp.StatusCode, string(b)) && again.Again(caller, sentAt) {
+					log.Printf("llamaclient: %s (model %q) went away under a request (HTTP %d %s); sending it again", ep.base, model, resp.StatusCode, truncate(string(b), 120))
+					return GenResult{}, true, nil
+				}
+				return GenResult{}, false, again.Err(&StatusError{StatusCode: resp.StatusCode, Body: truncate(string(b), 300)})
+			}
+			var res GenResult
+			var derr error
+			if o.progress != nil && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				res, derr = decodeStreamResult(resp, start, o.progress)
+			} else {
+				// A JSON answer: the request did not stream, or the server answered JSON
+				// to one that did (a proxy that ignores `stream`). The whole answer
+				// arrived at once, which is one progress event.
+				res, derr = decodeGenResult(resp, start)
+				if derr == nil && o.progress != nil && res.TokensOut > 0 {
+					o.progress(res.TokensOut)
+				}
+			}
+			tk.Release()
+			return res, false, derr
+		}()
+		if !retry {
+			return res, err
 		}
-		tk.Release()
-		return res, derr
 	}
 }
 
@@ -631,6 +660,11 @@ func (e *BodyError) Error() string { return "llama-server response body unusable
 // caller-side cancellation during the body read is still recognizable as one.
 func (e *BodyError) Unwrap() error { return e.Err }
 
+// maxGenResponseBytes caps a single JSON completion body so a misbehaving
+// upstream cannot OOM the caller. 64 MiB is far above any legitimate completion
+// (even with full top_logprobs).
+const maxGenResponseBytes = 64 << 20
+
 // decodeGenResult turns a llama-server chat response into a GenResult. It owns
 // status handling, body decode, and per-call telemetry (incl. raw logprobs), so
 // both Generate (text) and GenerateVision (multimodal) share one decode path.
@@ -638,11 +672,11 @@ func (e *BodyError) Unwrap() error { return e.Err }
 func decodeGenResult(resp *http.Response, start time.Time) (GenResult, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return GenResult{}, &StatusError{StatusCode: resp.StatusCode, Body: truncate(string(b), 300)}
 	}
 	var cr chatResp
-	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxGenResponseBytes)).Decode(&cr); err != nil {
 		// Wrapped, not returned bare: a bare *json.SyntaxError or io.ErrUnexpectedEOF
 		// carries no evidence of WHERE it came from, and callers were classing it
 		// as a model failure.

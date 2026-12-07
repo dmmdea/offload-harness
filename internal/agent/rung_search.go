@@ -720,13 +720,20 @@ func searchCallsByID(msgs []Msg) map[string]ToolCall {
 // call; a body with no matching call, or from any other tool, is left untouched,
 // because the same line shape is what a linter prints.
 func searchRung(out []Msg, from, to, budget int, pinned map[string]bool) {
+	searchRungTokens(out, from, to, budget, pinned, estimateTokens(out))
+}
+
+func searchRungTokens(out []Msg, from, to, budget int, pinned map[string]bool, curTokens int) int {
+	if curTokens <= budget {
+		return curTokens
+	}
 	task := searchRungTask(out, from)
 	if strings.TrimSpace(task) == "" {
-		return
+		return curTokens
 	}
 	query := searchQueryTerms(task)
 	calls := searchCallsByID(out)
-	for i := from; i < to && estimateTokens(out) > budget; i++ {
+	for i := from; i < to && curTokens > budget; i++ {
 		if out[i].Role != "tool" || out[i].IsError || pinned[out[i].ToolCallID] {
 			continue
 		}
@@ -739,7 +746,9 @@ func searchRung(out []Msg, from, to, budget int, pinned map[string]bool) {
 			continue
 		}
 		if r, ok := searchRungBodyForm(out[i].Content, query, form); ok {
+			curTokens += len(r)/bytesPerToken - len(out[i].Content)/bytesPerToken
 			out[i].Content = r
 		}
 	}
+	return curTokens
 }

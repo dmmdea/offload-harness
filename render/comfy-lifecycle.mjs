@@ -244,6 +244,64 @@ function defaultListGpus() {
   return listGpusWith();
 }
 
+// listGpusAsync: non-blocking twin of listGpusWith for ensureComfy under an active GPU lease
+// so slow nvidia-smi -L calls never stall /offload/hold or reclear timers.
+export async function listGpusAsync(spawnImpl = nodeSpawn, warn = (line) => console.error(line)) {
+  const ask = (timeout) => new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl("nvidia-smi", ["-L"], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    } catch {
+      return resolve(null);
+    }
+    let stdout = "";
+    let timedOut = false;
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    }, timeout);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (d) => { if (stdout.length < 256 * 1024) stdout += d; });
+    child.on("error", (err) => finish({ status: null, stdout, error: err }));
+    child.on("close", (code) => {
+      if (timedOut) {
+        const err = new Error("ETIMEDOUT");
+        err.code = "ETIMEDOUT";
+        return finish({ status: code, stdout, error: err });
+      }
+      finish({ status: code, stdout, error: null });
+    });
+  });
+  const ranOut = (r) => Boolean(r && r.error && r.error.code === "ETIMEDOUT");
+  let r = await ask(LIST_GPUS_TIMEOUT_MS);
+  if (ranOut(r)) {
+    warn(`COMFY-GPU-LIST-WARN: nvidia-smi -L did not answer within ${LIST_GPUS_TIMEOUT_MS / 1000} s; asking once more under ${LIST_GPUS_RETRY_TIMEOUT_MS / 1000} s`);
+    r = await ask(LIST_GPUS_RETRY_TIMEOUT_MS);
+    if (ranOut(r)) {
+      warn(`COMFY-GPU-LIST-WARN: nvidia-smi -L did not answer within ${LIST_GPUS_RETRY_TIMEOUT_MS / 1000} s either, so the card count is unknown and ComfyUI keeps the Windows default of card 0 only: a graph that names another card (a pool's donor) will fail validation. Setting CUDA_VISIBLE_DEVICES skips the listing`);
+    }
+  }
+  if (!r || r.status !== 0 || !r.stdout) return 0;
+  return (r.stdout.match(/GPU [0-9]+/g) || []).length;
+}
+
+export async function ensureMultiGpuEnvAsync(env = process.env, listGpus = listGpusAsync) {
+  if (process.platform !== "win32") return env;
+  if (env.CUDA_VISIBLE_DEVICES !== undefined) return env;
+  if ((env.COMFY_EXTRA_ARGS || "").includes("--cuda-device")) return env;
+  const n = await listGpus();
+  if (!(n > 1)) return env;
+  const all = Array.from({ length: n }, (_, i) => i).join(",");
+  return { ...env, CUDA_VISIBLE_DEVICES: all };
+}
+
 // comfyUp: is a ComfyUI HTTP server already answering on api?
 export async function comfyUp(api = process.env.COMFY_API || "http://127.0.0.1:8188") {
   try { const r = await fetch(api + "/system_stats", { signal: AbortSignal.timeout(8000) }); return r.ok; } catch { return false; }
@@ -1446,7 +1504,8 @@ export async function ensureComfy(opts = {}) {
   // is cuda:0 whatever its nvidia-smi index, and the graph's cuda:0 / cuda:1 are the cards the lease holds.
   const baseSpawnEnv = launch ? { ...env, CUDA_VISIBLE_DEVICES: launch.cudaVisibleDevices, ...(launch.env || {}) }
     : profile.cardUuid ? { ...env, CUDA_VISIBLE_DEVICES: profile.cardUuid }
-    : flags.includes("--cuda-device") ? env : envFor(env);
+    : flags.includes("--cuda-device") ? env
+    : opts.envFor ? await envFor(env) : await ensureMultiGpuEnvAsync(env);
   const spawnEnv = keepResident ? { ...baseSpawnEnv, OFFLOAD_KEEP_RESIDENT: "1" } : baseSpawnEnv;
   // A keyed instance with no card is not pinned to anything: it sees every card its
   // environment shows, the display card included. That is the operator's explicit choice

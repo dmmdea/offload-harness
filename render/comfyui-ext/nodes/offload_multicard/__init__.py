@@ -164,21 +164,34 @@ TOUCH_AHEAD_THREADS = 8
 TOUCH_AHEAD_CHUNK = 64 * 1024 * 1024
 
 
-def _touch_ahead(view, shown):
+class _TouchStopGuard:
+    """Cancels background touch-ahead threads when all tensors backed by a read-only map are released."""
+    __slots__ = ("stop",)
+
+    def __init__(self, stop):
+        self.stop = stop
+
+    def __del__(self):
+        self.stop.set()
+
+
+def _touch_ahead(view, shown, stop=None):
     """Reads one byte of every page of a mapped weight file from a few threads, in file order, while the caller goes on to build the model.
     The first read of a mapped page is a page fault even when the file is in the OS cache, and one thread copying a fresh mapping to a card
     pays them one by one: measured on a 16 GiB card over 8 PCIe lanes, 1.7 GiB/s from a fresh mapping against 6.1 GiB/s once its pages were
     touched (the card's own rate from pinned memory is 6.4), and eight threads touch 6.4 GiB/s. Nothing is copied: the pages are the OS
     cache's own, mapped read-only, so this adds no anonymous memory and no commit. OFFLOAD_RO_TOUCH=0 turns it off."""
+    if stop is None:
+        stop = threading.Event()
     size = len(view)
     if size < TOUCH_AHEAD_MIN_BYTES or os.environ.get("OFFLOAD_RO_TOUCH") == "0":
-        return
+        return stop
     try:
         import numpy
         pages = numpy.frombuffer(view, dtype=numpy.uint8)
     except Exception as err:  # noqa: BLE001 (the copy still works without it, at the slower rate)
         _say(f"read-only map of {shown}: not touched ahead ({type(err).__name__}: {err})")
-        return
+        return stop
     starts = iter(range(0, size, TOUCH_AHEAD_CHUNK))
     gate = threading.Lock()
     began = time.time()
@@ -186,10 +199,10 @@ def _touch_ahead(view, shown):
 
     def touch():
         try:
-            while True:
+            while not stop.is_set():
                 with gate:
                     start = next(starts, None)
-                if start is None:
+                if start is None or stop.is_set():
                     return
                 # numpy sums a strided view without the interpreter lock, so the threads fault their pages side by side
                 int(pages[start:start + TOUCH_AHEAD_CHUNK:4096].sum())
@@ -199,11 +212,12 @@ def _touch_ahead(view, shown):
             with gate:
                 left[0] -= 1
                 done = left[0] == 0
-            if done:
+            if done and not stop.is_set():
                 _say(f"read-only map of {shown}: {size / GIB:.2f} GiB touched ahead in {time.time() - began:.1f} s by {TOUCH_AHEAD_THREADS} threads")
 
     for n in range(TOUCH_AHEAD_THREADS):
         threading.Thread(target=touch, name=f"offload-touch-{n}", daemon=True).start()
+    return stop
 
 
 def _install_readonly_loader():
@@ -219,6 +233,7 @@ def _install_readonly_loader():
         with open(path, "rb") as handle:
             mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
         view = memoryview(mapped)
+        state = {}
         try:
             (header_len,) = struct.unpack("<Q", view[:8])
             header = json.loads(bytes(view[8:8 + header_len]).decode("utf-8"))
@@ -243,37 +258,44 @@ def _install_readonly_loader():
                         raise ValueError(f"{shown}: tensor {name!r} has shape {info['shape']} ({want} bytes as {info['dtype']}) "
                                          f"but its data_offsets cover {end - start} bytes: not a valid safetensors file")
                 plan.append((name, info, start, end, dtype))
+            stop = threading.Event()
+            touch_guard = _TouchStopGuard(stop)
+            for name, info, start, end, dtype in plan:
+                if start == end:
+                    state[name] = torch.empty(info["shape"], dtype=dtype)
+                    continue
+                with warnings.catch_warnings():
+                    # the map is read-only on purpose; nothing writes into a loaded weight in place
+                    warnings.filterwarnings("ignore", message="The given buffer is not writable")
+                    tensor = torch.frombuffer(view[base + start: base + end], dtype=dtype).view(info["shape"])
+                # the mapping lives exactly as long as any tensor cut from it
+                storage = tensor.untyped_storage()
+                setattr(storage, "_offload_ro_refs", (mapped, view))
+                setattr(storage, "_offload_ro_touch_guard", touch_guard)
+                state[name] = tensor
         except BaseException:
-            # nothing is cut from the map yet, so it can be closed here instead of waiting for the collector
-            view.release()
-            mapped.close()
+            # drop any partially constructed tensor views before releasing the memoryview and mmap
+            state.clear()
+            try:
+                view.release()
+            finally:
+                mapped.close()
             raise
-        state = {}
-        for name, info, start, end, dtype in plan:
-            if start == end:
-                state[name] = torch.empty(info["shape"], dtype=dtype)
-                continue
-            with warnings.catch_warnings():
-                # the map is read-only on purpose; nothing writes into a loaded weight in place
-                warnings.filterwarnings("ignore", message="The given buffer is not writable")
-                tensor = torch.frombuffer(view[base + start: base + end], dtype=dtype).view(info["shape"])
-            # the mapping lives exactly as long as any tensor cut from it
-            setattr(tensor.untyped_storage(), "_offload_ro_refs", (mapped, view))
-            state[name] = tensor
         _say(f"read-only map of {shown}: {len(state)} tensors, {len(mapped) / GIB:.2f} GiB")
-        _touch_ahead(view, shown)
+        _touch_ahead(view, shown, stop=stop)
         return state, metadata
 
-    def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
+    def load_torch_file(ckpt, *args, device=None, return_metadata=False, **kwargs):
         on_cpu = device is None or getattr(device, "type", "cpu") == "cpu"
         if on_cpu and str(ckpt).lower().endswith((".safetensors", ".sft")):
             state, metadata = read_only(ckpt)
             comfy.storage.annotate_state_dict(state, ckpt)
             return (state, metadata) if return_metadata else state
-        return original(ckpt, safe_load=safe_load, device=device, return_metadata=return_metadata)
+        return original(ckpt, *args, device=device, return_metadata=return_metadata, **kwargs)
 
     cu.load_torch_file = load_torch_file
     _say("read-only safetensors reader installed (a safetensors file is mapped read-only, not copy-on-write)")
+    return lambda: setattr(cu, "load_torch_file", original)
 
 
 def _install_lazy_diffusion_build():
@@ -295,16 +317,18 @@ def _install_lazy_diffusion_build():
             sizes[tensor.dtype] = sizes.get(tensor.dtype, 0) + tensor.numel() * tensor.element_size()
         return max(sizes, key=sizes.get) if sizes else None
 
-    def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable_dynamic=False):
-        if model_options.get("custom_operations") is None:
+    def load_diffusion_model_state_dict(sd, model_options=None, *args, metadata=None, **kwargs):
+        opts = {} if model_options is None else model_options
+        if opts.get("custom_operations") is None:
             dtype = weight_dtype(sd, metadata)
             if dtype is not None:
-                model_options = dict(model_options, custom_operations=comfy.ops.mixed_precision_ops({}, compute_dtype=dtype))
+                opts = dict(opts, custom_operations=comfy.ops.mixed_precision_ops({}, compute_dtype=dtype))
                 _say(f"diffusion model built empty and filled from the map ({len(sd)} tensors, {dtype}), not built on the offload card")
-        return original(sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic)
+        return original(sd, *args, model_options=opts, metadata=metadata, **kwargs)
 
     comfy.sd.load_diffusion_model_state_dict = load_diffusion_model_state_dict
     _say("lazy diffusion-model build installed (an unquantized DiT is built without weights and takes the read-only map's tensors)")
+    return lambda: setattr(comfy.sd, "load_diffusion_model_state_dict", original)
 
 
 def _spans_other_cards(patcher):
@@ -329,30 +353,44 @@ def _install_split_eviction_guard():
     import comfy.model_management as mm
     args = getattr(mm, "args", None)  # the parsed command line model_management imported (comfy.cli_args)
     if not getattr(args, "gpu_only", False):
-        return
+        return lambda: None
     stock = getattr(mm.LoadedModel, "model_unload", None)
     if stock is None:
         raise RuntimeError("offload_multicard: comfy.model_management.LoadedModel has no model_unload, so the split-model eviction guard cannot be installed")
     if getattr(stock, "_offload_split_guard", False):
-        return
+        return lambda: None
 
-    def model_unload(self, memory_to_free=None, unpatch_weights=True):
+    def model_unload(self, *args, **kwargs):
         patcher = self.model
         if patcher is not None and _spans_other_cards(patcher):
             _say(f"kept {type(patcher.model).__name__} on its cards: under --gpu-only its offload device is {patcher.offload_device}, so an unload "
                  f"would gather the whole split model onto that one card; it leaves the cards when its last reference goes")
             return False
-        return stock(self, memory_to_free, unpatch_weights)
+        return stock(self, *args, **kwargs)
 
     model_unload._offload_split_guard = True
     mm.LoadedModel.model_unload = model_unload
     _say("split-model eviction guard installed (a model placed across cards is never gathered onto its offload card)")
+    return lambda: setattr(mm.LoadedModel, "model_unload", stock)
+
+
+def _install_all_ro_patches():
+    """Install all three read-only / split-card patches transactionally: if any later patch fails, undo prior ones."""
+    restores = []
+    try:
+        for installer in (_install_readonly_loader, _install_lazy_diffusion_build, _install_split_eviction_guard):
+            restores.append(installer())
+    except BaseException:
+        for undo in reversed(restores):
+            try:
+                undo()
+            except Exception:
+                pass
+        raise
 
 
 if os.environ.get("OFFLOAD_RO_LOAD") == "1":
-    _install_readonly_loader()
-    _install_lazy_diffusion_build()
-    _install_split_eviction_guard()
+    _install_all_ro_patches()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -597,22 +635,27 @@ class _LayerRouter:
             import torch
             if index == 0:
                 self.memo.clear()
-            hidden = kwargs.get("x", args[0] if args else None)
-            here = getattr(hidden, "device", None)
-            if home is None or here is None or here.type != "cuda" or home == here:
-                out = stock(*args, **kwargs)
-            else:
-                # the hidden state is new at every layer, so it is not memoised; the mask, the positions and a shared key/value pair are the
-                # same objects at every layer and cross once per pass
-                moved_args = tuple(_on_card(item, home, None if item is hidden else self.memo) for item in args)
-                moved_kwargs = {name: _on_card(item, home, None if item is hidden else self.memo) for name, item in kwargs.items()}
-                # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the layer's card for the call
-                with torch.cuda.device(home.index):
-                    out = stock(*moved_args, **moved_kwargs)
-                out = _on_card(out, here, None)
-            if index == self.last:
+            try:
+                hidden = kwargs.get("x", args[0] if args else None)
+                here = getattr(hidden, "device", None)
+                if home is None or here is None or here.type != "cuda" or home == here:
+                    out = stock(*args, **kwargs)
+                else:
+                    # the hidden state is new at every layer, so it is not memoised; the mask, the positions and a shared key/value pair are the
+                    # same objects at every layer and cross once per pass
+                    moved_args = tuple(_on_card(item, home, None if item is hidden else self.memo) for item in args)
+                    moved_kwargs = {name: _on_card(item, home, None if item is hidden else self.memo) for name, item in kwargs.items()}
+                    # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the layer's card for the call
+                    with torch.cuda.device(home.index):
+                        out = stock(*moved_args, **moved_kwargs)
+                    out = _on_card(out, here, None)
+                return out
+            except BaseException:
                 self.memo.clear()
-            return out
+                raise
+            finally:
+                if index == self.last:
+                    self.memo.clear()
         return forward
 
 
@@ -850,12 +893,23 @@ def _vae_replica(vae, device):
     """A copy of a video VAE on another card, for one decode: the wrapper's fields with its own copy of the weights there. It is never registered with ComfyUI's
     model management (nothing else may load, move or free it) and it goes when the decode drops it."""
     import copy
+    import torch
     model = vae.first_stage_model
     patcher = getattr(model, "current_patcher", None)
+    # Pre-populate deepcopy's memo with parameters/buffers copied straight to `device`
+    # instead of cloning on `vae.device` first, avoiding doubling VAE VRAM on the primary card.
+    memo = {}
+    with torch.no_grad():
+        for p in model.parameters():
+            if id(p) not in memo:
+                memo[id(p)] = torch.nn.Parameter(p.detach().to(device=device, copy=True), requires_grad=p.requires_grad)
+        for b in model.buffers():
+            if id(b) not in memo:
+                memo[id(b)] = b.detach().to(device=device, copy=True)
     # the model points back at its patcher, which a deep copy would drag along
     model.current_patcher = None
     try:
-        twin = copy.deepcopy(model)
+        twin = copy.deepcopy(model, memo)
     finally:
         model.current_patcher = patcher
     twin = twin.to(device)
@@ -1095,6 +1149,22 @@ def _block_home(block):
     return torch.device("cuda", max(held, key=held.get))
 
 
+def _all_slot_names(cls):
+    names = []
+    seen = set()
+    for base in cls.__mro__:
+        raw = base.__dict__.get("__slots__")
+        if not raw:
+            continue
+        items = (raw,) if isinstance(raw, str) else raw
+        for name in items:
+            if name in ("__dict__", "__weakref__") or name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+    return names
+
+
 def _on_card(value, device, memo):
     """`value` with every tensor in it on `device`. Walks what an LTX block is handed: tensors, tuples and lists of them, and the small
     slotted holders (a compressed timestep, a guide mask). `memo`, when given, keeps one copy per source object and card, so an input every
@@ -1118,12 +1188,16 @@ def _on_card(value, device, memo):
         if all(a is b for a, b in zip(moved, value)):
             return value
         return type(value)(moved)
-    slots = getattr(type(value), "__slots__", None)
-    if slots:
+    slots = _all_slot_names(type(value))
+    has_dict = hasattr(value, "__dict__")
+    if slots or (has_dict and type(value).__module__ != "builtins"):
         hit = memo.get(key) if memo is not None else None
         if hit is not None and hit[0] is value:
             return hit[1]
         fields = {name: getattr(value, name) for name in slots if hasattr(value, name)}
+        if has_dict:
+            for name, item in value.__dict__.items():
+                fields.setdefault(name, item)
         moved = {name: _on_card(item, device, None) for name, item in fields.items()}
         if all(moved[name] is fields[name] for name in fields):
             return value
@@ -1158,27 +1232,33 @@ class _CardRouter:
                 self.homes = {}
                 self.memo.clear()
                 self.origin = here
-            if index not in self.homes:
-                # a block stored on a card that must not compute (the display card) has no home: it runs on the card the pass is on, and its weights cross to it
-                stored_on = _block_home(self.blocks[index])
-                self.homes[index] = None if stored_on is not None and str(stored_on) in self.skip else stored_on
-            home = self.homes[index] or here
-            if home.type == "cuda":
-                # transformer_options is handed on as it is (the block reads flags from it); the hidden states are new at every block, so they are not memoised
-                moved = {name: (item if name == "transformer_options" else _on_card(item, home, None if name == "img" else self.memo)) for name, item in args.items()}
-                # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the block's card for the call
-                with torch.cuda.device(home.index):
-                    out = extra["original_block"](moved)
-            else:
-                out = extra["original_block"](args)
-            if index == self.last:
-                if self.origin is not None and home != self.origin:
-                    out = {name: _on_card(item, self.origin, None) for name, item in out.items()}
+            try:
+                if index not in self.homes:
+                    # a block stored on a card that must not compute (the display card) has no home: it runs on the card the pass is on, and its weights cross to it
+                    stored_on = _block_home(self.blocks[index])
+                    self.homes[index] = None if stored_on is not None and str(stored_on) in self.skip else stored_on
+                home = self.homes[index] or here
+                if home.type == "cuda":
+                    # transformer_options is handed on as it is (the block reads flags from it); the hidden states are new at every block, so they are not memoised
+                    moved = {name: (item if name == "transformer_options" else _on_card(item, home, None if name == "img" else self.memo)) for name, item in args.items()}
+                    # comfy_kitchen's kernels run on torch's CURRENT CUDA device, so it is switched to the block's card for the call
+                    with torch.cuda.device(home.index):
+                        out = extra["original_block"](moved)
+                else:
+                    out = extra["original_block"](args)
+                if index == self.last:
+                    if self.origin is not None and home != self.origin:
+                        out = {name: _on_card(item, self.origin, None) for name, item in out.items()}
+                    if not self.said:
+                        self.said = True
+                        _say(f"blocks run where they are stored: {_home_runs(self.homes, self.last)}; the pass begins and ends on {self.origin}")
+                return out
+            except BaseException:
                 self.memo.clear()
-                if not self.said:
-                    self.said = True
-                    _say(f"blocks run where they are stored: {_home_runs(self.homes, self.last)}; the pass begins and ends on {self.origin}")
-            return out
+                raise
+            finally:
+                if index == self.last:
+                    self.memo.clear()
         return run
 
 

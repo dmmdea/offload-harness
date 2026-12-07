@@ -82,9 +82,12 @@ type runner struct {
 	// Both are per RUNNER, which is per Run: a snapshot must never outlive the
 	// call that took it, and a box that was down an hour ago must not be
 	// pre-judged by a Run starting now.
-	probeMu   sync.Mutex
-	probeMemo *probeSnapshot
-	probeDead map[string]deadProbe
+	probeMu         sync.Mutex
+	probeMemo       *probeSnapshot
+	probeFlight     chan struct{}
+	probeFlightAt   time.Time
+	probeDispatched []dispatchMark
+	probeDead       map[string]deadProbe
 	// cool is the run's per-node cooldown (ADR 0063): a node that refused a
 	// dispatch for CAPACITY is not asked again before the instant recorded here.
 	// Shared by every subtask of the run, because "node A is full" is a fact

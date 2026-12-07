@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/gpulease"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/winexec"
 )
 
@@ -157,7 +158,7 @@ func readHealth(ctx context.Context, url string) (HealthInfo, error) {
 	if err != nil {
 		return HealthInfo{}, err
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: netguard.SafeTransport(nil)}
 	resp, err := client.Do(req)
 	if err != nil {
 		return HealthInfo{}, err

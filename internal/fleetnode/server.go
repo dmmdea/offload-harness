@@ -379,8 +379,18 @@ type Server struct {
 	agentRes            agentResidency
 	// The slow, memoised reads of /fleet/health with the last value each returned (health_bounded.go).
 	healthRoutes       lastKnown[[]mediacap.Route]
+	healthRoutesGen    uint64
+	healthRoutesAt     time.Time
+	healthRoutesMu     sync.Mutex
 	healthImageRecipes lastKnown[[]ImageRecipeHealth]
+	healthEditRecipes  lastKnown[[]ImageRecipeHealth]
 	healthMediaRecipes lastKnown[[]MediaRecipeHealth]
+	// hostRAMMu caches the HostRAMBlock check for hostRAMBlockTTL so bursts of
+	// /fleet/health polls do not re-read system memory / layers per request.
+	hostRAMMu      sync.Mutex
+	hostRAMAt      time.Time
+	hostRAMBlocked bool
+	hostRAMReason  string
 	// backends / collectBackends: the cached per-lane and per-seat active_backend report
 	// (activebackend.go). collectBackends is a seam so tests drive the cache without a llama-swap;
 	// production always gets swapCollectBackends.
@@ -1820,7 +1830,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// at most healthReadBound and otherwise serves the last verdicts, labelled in stale_reads (health_bounded.go).
 	var stale staleReads
 	mv := s.mediaView()
-	routes, routesAge, routesStale := s.healthRoutes.read(healthReadBound, func() []mediacap.Route { return s.mediaView().get() })
+	routes, routesAge, routesStale := s.healthRoutes.readCached(healthReadBound, s.mediaRoutesFresh, func() []mediacap.Route {
+		r := s.mediaView().get()
+		s.healthRoutesMu.Lock()
+		s.healthRoutesAt = mediaClock()
+		s.healthRoutesGen = mediaCacheResetGen.Load()
+		s.healthRoutesMu.Unlock()
+		return r
+	})
 	mv.routes, mv.read = routes, true
 	if routesStale {
 		stale.note(staleMediaRoutes, routesAge)
@@ -1833,12 +1850,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if families == nil {
 		families = []string{}
 	}
-	// ONE walk of the job store feeds queue_depth and the split beside it, so
-	// the three numbers are consistent by construction rather than by luck —
-	// two separate reads could straddle a job's accepted→running transition and
-	// publish a queue_depth that is not jobs_queued + jobs_running.
-	queued, running := s.jobs.Counts()
-	withdrawn, reaped := s.jobs.TakenBack()
+	// ONE consistent snapshot of the job store under a single RLock feeds all
+	// queue, backlog, saturation, and recent-wall metrics.
+	js := s.jobs.healthSnapshot(recentAgentWallSamples)
+	queued, running := js.queued, js.running
+	withdrawn, reaped := js.withdrawn, js.reaped
 	// Admission holds are read ONCE per health request, before the payload is
 	// assembled: the published `jobs_admitting` and the saturation numerator
 	// that excludes it must be the same number, exactly as queue_depth and its
@@ -1853,19 +1869,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.visionCalls != nil && (s.opts.Cfg.VisionModel != "" || s.opts.Cfg.OCRModel != "") {
 		visionCalls = s.visionCalls()
 	}
-	// recentWall backs BOTH recent_agent_wall_sec (agent-lane only, below) and
-	// queue_wait_estimate_sec (published regardless of lane): one walk of the
-	// job store's finished rows feeds both fields, so they can never disagree
-	// about what "recent" means.
-	recentWall := medianSeconds(s.jobs.FinishedAgentWalls(recentAgentWallSamples))
-	maxConcurrentJobs := s.jobs.MaxConcurrent()
-	// The estimate's depth is the CAPPED backlog only (review round 1
-	// BLOCKER): max_concurrent_jobs bounds only jobs that count against it
-	// (Jobs.CountsCapped, the same set runningCappedLocked/IdleSlot measure),
-	// so mixing in an uncapped media/stt/pipeline job — which never waits
-	// behind that cap — would divide the wrong numerator by the right
-	// denominator and inflate the estimate for a fully idle agent lane.
-	cappedQueued, cappedRunning := s.jobs.CountsCapped()
+	recentWall := medianSeconds(js.finishedAgentWalls)
+	maxConcurrentJobs := js.maxConcurrent
+	cappedQueued, cappedRunning := js.cappedQueued, js.cappedRunning
 	payload := healthPayload{
 		NodeID:                s.opts.NodeID,
 		SchemaVersion:         1,
@@ -1913,7 +1919,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	for _, t := range tasks {
 		if t == "image-gen" {
 			payload.RefineHonoured = true
-			rows, age, isStale := s.healthImageRecipes.read(healthReadBound, s.imageRecipeRows)
+			rows, age, isStale := s.healthImageRecipes.readCached(healthReadBound, s.imageRecipesFresh, s.imageRecipeRows)
 			payload.ImageRecipes = rows
 			if isStale {
 				stale.note(staleImageRecipes, age)
@@ -1929,14 +1935,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, t := range tasks {
 		if t == ImageEditTask {
-			payload.EditRecipes = s.editRecipeRows()
+			rows, age, isStale := s.healthEditRecipes.readCached(healthReadBound, s.editRecipesFresh, s.editRecipeRows)
+			payload.EditRecipes = rows
+			if isStale {
+				stale.note(staleEditRecipes, age)
+			}
 			break
 		}
 	}
 	// The video, animation and audio family rows (ADR 0082 Amendment 3) come from a memo too. They are not gated on the tasks the node
 	// serves (a node whose weights are gone still lists them, with -1, so a refusal can name the files); a node with no ComfyUI
 	// install and no sd.cpp video family has none and the key is omitted (mediacap.LaneRows).
-	rows, age, isStale := s.healthMediaRecipes.read(healthReadBound, s.mediaRecipeRows)
+	rows, age, isStale := s.healthMediaRecipes.readCached(healthReadBound, s.mediaRecipesFresh, s.mediaRecipeRows)
 	payload.MediaRecipes = rows
 	if isStale {
 		stale.note(staleMediaRecipes, age)
@@ -2102,15 +2112,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// node still advertised an idle slot and sheddable work was dealt to it.
 	hostRAMBlocked := false
 	if s.agentLane && s.opts.HostRAMBlock != nil && payload.SeatLoaded != nil && !*payload.SeatLoaded && (payload.SeatStarting == nil || !*payload.SeatStarting) {
-		if blocked, why := s.opts.HostRAMBlock(); blocked {
+		if blocked, why := s.readHostRAMBlock(); blocked {
 			hostRAMBlocked = true
 			payload.HostRAMBlocked = true
 			payload.HostRAMBlockReason = why
 		}
 	}
-	refusing := s.jobs.Draining() || leaseClosed || hostRAMBlocked
-	sat := saturationOf(queued, running, s.jobs.RunningCapped(), admitting, payload.MaxConcurrentJobs, payload.MaxQueueDepth,
-		refusing, s.jobs.IdleSlot() && !refusing)
+	refusing := js.draining || leaseClosed || hostRAMBlocked
+	sat := saturationOf(queued, running, cappedRunning, admitting, payload.MaxConcurrentJobs, payload.MaxQueueDepth,
+		refusing, js.idleSlot && !refusing)
 	payload.Saturation = &sat
 	// Store steward: a cached status; Status() itself starts a background
 	// tick when the last scan read above the high mark, so a health poll is a

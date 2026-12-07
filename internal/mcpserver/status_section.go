@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -148,10 +149,20 @@ func parseStatusSection(raw json.RawMessage) (string, *mcp.CallToolResult) {
 func (s *Server) statusPayload(ctx context.Context, cfg config.Config, section string) map[string]any {
 	switch section {
 	case statusSectionAll:
-		payload := map[string]any{}
-		for _, b := range statusBlockTable {
-			if v := b.build(s, ctx, cfg); v != nil {
-				payload[b.key] = v
+		vals := make([]any, len(statusBlockTable))
+		var wg sync.WaitGroup
+		wg.Add(len(statusBlockTable))
+		for i, b := range statusBlockTable {
+			go func(idx int, blk statusBlock) {
+				defer wg.Done()
+				vals[idx] = blk.build(s, ctx, cfg)
+			}(i, b)
+		}
+		wg.Wait()
+		payload := make(map[string]any, len(statusBlockTable))
+		for i, b := range statusBlockTable {
+			if vals[i] != nil {
+				payload[b.key] = vals[i]
 			}
 		}
 		return payload
@@ -185,17 +196,45 @@ func (s *Server) statusPayload(ctx context.Context, cfg config.Config, section s
 // ride it; it is absent for a server that holds no startup identity, as in the full answer. The brief reads no driver
 // event (it returns none), so it asks the lease view for none.
 func (s *Server) statusBrief(ctx context.Context, cfg config.Config) map[string]any {
-	fleet := s.fleetView(ctx, cfg)
+	var (
+		fleet     map[string]any
+		leaseView map[string]any
+		act       gpuactivity.View
+	)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		fleet = s.fleetView(ctx, cfg)
+	}()
+	go func() {
+		defer wg.Done()
+		leaseView, act = localLeaseViewWithActivity(ctx, cfg, false)
+	}()
+	wg.Wait()
 	seat, _ := fleet["local_agent_seat"].(map[string]any)
-	leaseView, act := localLeaseViewWithActivity(ctx, cfg, false)
+	var (
+		cards        map[string]any
+		localVerdict string
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cards = gpuCardsSection(cfg, act)
+	}()
+	go func() {
+		defer wg.Done()
+		localVerdict = localVerdictLine(ctx, cfg, seat)
+	}()
+	wg.Wait()
 	brief := map[string]any{
 		"fleet":             fleet,
 		"gpu_lease_verdict": gpuLeaseVerdictLine(leaseView),
 		// The per-card table (plan P3): which card each lease holds, free VRAM, the
 		// display card, the per-lease device sets and the queue with its device sets.
 		// A NEW key beside the verdict line; the line itself is unchanged.
-		"gpu_cards":     gpuCardsSection(cfg, act),
-		"local_verdict": localVerdictLine(ctx, cfg, seat),
+		"gpu_cards":     cards,
+		"local_verdict": localVerdict,
 	}
 	if p := s.statusProcess(); p != nil {
 		brief["process"] = p

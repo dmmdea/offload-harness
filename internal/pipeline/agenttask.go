@@ -2475,12 +2475,12 @@ type repackGates struct {
 	busy     func() bool
 	busyFor  func(model string) (bool, string)
 	resident func(base, model string) bool
-	route    func(base string) (path, token string)
+	resolve  func(base, model string) (ok bool, path, token string)
 }
 
 // newRepackGates builds repackGates for one repackStructured call. The lease
 // check (busy) is free (a lock-file read) and always built; the network-probe
-// pair (busyFor/resident/route) is built only when a cascade lane is actually
+// pair (busyFor/resident/resolve) is built only when a cascade lane is actually
 // configured — mirroring repackClient's old guard exactly, so a box with no
 // cascade_remote_lanes pays nothing extra.
 func (p *Pipeline) newRepackGates() repackGates {
@@ -2488,11 +2488,9 @@ func (p *Pipeline) newRepackGates() repackGates {
 	g := repackGates{busy: func() bool { return delegate.LocalBusy(gpuLockPath, stateDir) }}
 	if len(p.cfg.CascadeRemoteLanes) > 0 {
 		g.busyFor = llamaclient.LocalSwapBusy(p.cfg.Endpoint)
-		// FleetLaneGates, not RosterResident alone: a lane base may be a
-		// plain llama-swap OR a fleet node whose own llama-swap binds
-		// loopback (C-41b). The pair shares one probe, so residency and the
-		// route can never disagree about which shape a base is.
-		g.resident, g.route = llamaclient.FleetLaneGates(p.cfg.FleetAuthToken)
+		// FleetLaneResolver returns residency + route from ONE probe snapshot so
+		// a TTL boundary cannot split them across a node lane (C-41b).
+		g.resident, g.resolve = llamaclient.FleetLaneResolver(p.cfg.FleetAuthToken)
 	}
 	return g
 }
@@ -2518,18 +2516,17 @@ func (p *Pipeline) repackClient(path string, timeout time.Duration, gates repack
 	c := llamaclient.New(p.cfg.Endpoint, path, p.cfg.Model, timeout).
 		WithSeatEndpoints(p.cfg.SeatEndpoints)
 	if len(p.cfg.CascadeRemoteLanes) > 0 {
-		c = c.WithRemoteLanes(p.cfg.CascadeRemoteLanes, gates.busy, gates.busyFor, gates.resident).WithLaneRoute(gates.route)
+		c = c.WithRemoteLanes(p.cfg.CascadeRemoteLanes, gates.busy, gates.busyFor, gates.resident).WithLaneResolve(gates.resolve)
 	}
 	return c
 }
 
 // streamRefusedNote says so when the seat refuses streamed requests (remembered
-// for half an hour, llamaclient.StreamRefusedFor): its re-pack then ran as one
-// non-streamed answer, bounded by its allowance alone. Nothing else on the wire
-// says the streaming fix (PR-12) did not apply to that seat.
+// for half an hour, llamaclient.StreamRefusedAt): its re-pack then ran as one
+// non-streamed answer, bounded by its allowance alone. Pure sync.Map lookup —
+// never constructs a Client or clones an HTTP transport.
 func (p *Pipeline) streamRefusedNote(seat string) string {
-	c := llamaclient.New(p.cfg.Endpoint, "", p.cfg.Model, 0).WithSeatEndpoints(p.cfg.SeatEndpoints)
-	if !c.StreamRefusedFor(seat) {
+	if !llamaclient.StreamRefusedAt(p.cfg.Endpoint, p.cfg.Model, p.cfg.SeatEndpoints, seat) {
 		return ""
 	}
 	return "streaming refused by this seat: the re-pack ran as one non-streamed answer, bounded by its allowance alone"

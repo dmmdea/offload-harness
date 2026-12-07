@@ -559,8 +559,8 @@ func (e *Emitter) Mode() ModeInfo {
 	if e == nil || !e.cfg.Enabled {
 		return ModeInfo{Mode: ModeOff, Reason: "pair_workloads_enabled is off"}
 	}
+	e.ensureIdentity()
 	e.idMu.Lock()
-	e.loadIdentityLocked()
 	self, src := e.selfUUID, e.idSource
 	e.idMu.Unlock()
 	if self != "" {

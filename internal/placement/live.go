@@ -11,6 +11,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/displaystate"
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatload"
 )
 
@@ -45,16 +46,27 @@ type Snapshot struct {
 	readPresence func(mode string, idle time.Duration) Presence
 	readSeat     func(ctx context.Context, endpoint, seat string) (seatload.Reading, error)
 
-	mu     sync.Mutex
-	gpuAt  time.Time
-	gpu    []gpuprobe.Device
-	gpuOK  bool
+	// Fine-grained per-subsystem locks + singleflight latches so a slow 5s
+	// nvidia-smi exec or 4s HTTP seat probe never blocks unrelated RAM,
+	// presence, or sibling-seat readers.
+	gpuMu     sync.Mutex
+	gpuFlight chan struct{}
+	gpuAt     time.Time
+	gpu       []gpuprobe.Device
+	gpuOK     bool
+
+	ramMu  sync.Mutex
 	ramAt  time.Time
 	ram    float64
 	ramOK  bool
+
+	presMu sync.Mutex
 	presAt time.Time
 	pres   Presence
-	seats  map[string]seatMemo
+
+	seatMu     sync.Mutex
+	seats      map[string]seatMemo
+	seatFlight map[string]chan struct{}
 }
 
 type seatMemo struct {
@@ -62,7 +74,7 @@ type seatMemo struct {
 	state SeatState
 }
 
-var seatClient = &http.Client{Timeout: seatProbeTimeout}
+var seatClient = &http.Client{Timeout: seatProbeTimeout, Transport: netguard.SafeTransport(nil)}
 
 // NewSnapshot builds the local box's memoised readers over its config: the
 // layers say which seats exist, Endpoint says where llama-swap answers for
@@ -83,7 +95,8 @@ func NewSnapshot(cfg config.Config, ttl time.Duration) *Snapshot {
 		readSeat: func(ctx context.Context, endpoint, seat string) (seatload.Reading, error) {
 			return seatload.Inflight(ctx, seatClient, endpoint, seat)
 		},
-		seats: map[string]seatMemo{},
+		seats:      map[string]seatMemo{},
+		seatFlight: map[string]chan struct{}{},
 	}
 }
 
@@ -196,18 +209,43 @@ func (s *Snapshot) fresh(at time.Time) bool {
 }
 
 // devices returns the memoised nvidia-smi reading; !ok on a failed probe.
+// Runs nvidia-smi outside gpuMu with singleflight so concurrent callers share
+// one exec and unrelated subsystems never stall.
 func (s *Snapshot) devices() ([]gpuprobe.Device, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fresh(s.gpuAt) {
-		return s.gpu, s.gpuOK
+	for {
+		s.gpuMu.Lock()
+		if s.fresh(s.gpuAt) {
+			devs, ok := s.gpu, s.gpuOK
+			s.gpuMu.Unlock()
+			return devs, ok
+		}
+		if ch := s.gpuFlight; ch != nil {
+			s.gpuMu.Unlock()
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		s.gpuFlight = ch
+		s.gpuMu.Unlock()
+
+		var devs []gpuprobe.Device
+		var ok bool
+		func() {
+			defer func() {
+				s.gpuMu.Lock()
+				s.gpuAt = s.now()
+				s.gpu, s.gpuOK = devs, ok
+				s.gpuFlight = nil
+				s.gpuMu.Unlock()
+				close(ch)
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), gpuProbeTimeout)
+			defer cancel()
+			d, err := s.readGPU(ctx)
+			devs, ok = d, err == nil && len(d) > 0
+		}()
+		return devs, ok
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), gpuProbeTimeout)
-	defer cancel()
-	devs, err := s.readGPU(ctx)
-	s.gpuAt = s.now()
-	s.gpu, s.gpuOK = devs, err == nil && len(devs) > 0
-	return s.gpu, s.gpuOK
 }
 
 // DeviceFree reads one card's free VRAM by index or UUID prefix from the
@@ -244,8 +282,8 @@ func (s *Snapshot) ScreenCards() []string {
 
 // HostFree reads free host RAM from the memoised reader.
 func (s *Snapshot) HostFree() (float64, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ramMu.Lock()
+	defer s.ramMu.Unlock()
 	if s.fresh(s.ramAt) {
 		return s.ram, s.ramOK
 	}
@@ -257,8 +295,8 @@ func (s *Snapshot) HostFree() (float64, bool) {
 // Presence reads the operator-presence state for the config's mode and idle
 // threshold, memoised.
 func (s *Snapshot) Presence() Presence {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.presMu.Lock()
+	defer s.presMu.Unlock()
 	if s.fresh(s.presAt) {
 		return s.pres
 	}
@@ -268,33 +306,59 @@ func (s *Snapshot) Presence() Presence {
 }
 
 // Seat reads a (layer, role) seat's occupancy through llama-swap, memoised
-// per seat. Known=false for an undeclared seat, the router role (its rungs
-// are the cascade's, not one seat), a read error, or an ambiguous reading
-// (the roster unreadable and /running holding entries this name cannot be
-// matched against) — "could not tell" is never "idle".
+// per seat with per-seat singleflight so probes run outside seatMu and one
+// slow seat never stalls another. Known=false for an undeclared seat, the
+// router role (its rungs are the cascade's, not one seat), a read error, or an
+// ambiguous reading (the roster unreadable and /running holding entries this
+// name cannot be matched against) — "could not tell" is never "idle".
 func (s *Snapshot) Seat(layer, role string) SeatState {
 	seat, ok := s.cfg.LayerSeat(layer, role)
 	if !ok || seat.Model == "" {
 		return SeatState{}
 	}
 	key := layer + "/" + role
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m, ok := s.seats[key]; ok && s.fresh(m.at) {
-		return m.state
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), seatProbeTimeout)
-	defer cancel()
-	rd, err := s.readSeat(ctx, s.cfg.Endpoint, seat.Model)
-	st := SeatState{}
-	if err == nil && !rd.Ambiguous {
-		st = SeatState{Known: true, Loaded: rd.Loaded, Inflight: rd.Inflight}
-		if !rd.Loaded {
-			st.Inflight = 0
+	for {
+		s.seatMu.Lock()
+		if m, hit := s.seats[key]; hit && s.fresh(m.at) {
+			s.seatMu.Unlock()
+			return m.state
 		}
+		if ch := s.seatFlight[key]; ch != nil {
+			s.seatMu.Unlock()
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		if s.seatFlight == nil {
+			s.seatFlight = map[string]chan struct{}{}
+		}
+		s.seatFlight[key] = ch
+		s.seatMu.Unlock()
+
+		var st SeatState
+		func() {
+			defer func() {
+				s.seatMu.Lock()
+				if s.seats == nil {
+					s.seats = map[string]seatMemo{}
+				}
+				s.seats[key] = seatMemo{at: s.now(), state: st}
+				delete(s.seatFlight, key)
+				s.seatMu.Unlock()
+				close(ch)
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), seatProbeTimeout)
+			defer cancel()
+			rd, err := s.readSeat(ctx, s.cfg.Endpoint, seat.Model)
+			if err == nil && !rd.Ambiguous {
+				st = SeatState{Known: true, Loaded: rd.Loaded, Inflight: rd.Inflight}
+				if !rd.Loaded {
+					st.Inflight = 0
+				}
+			}
+		}()
+		return st
 	}
-	s.seats[key] = seatMemo{at: s.now(), state: st}
-	return st
 }
 
 func lower(s string) string {

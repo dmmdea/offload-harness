@@ -18,7 +18,7 @@
 // decisions are tested against captured tool output without spawning anything.
 //
 // Dependency-free (Node 18+ built-ins only).
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync, readSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -93,10 +93,52 @@ export function assertRgbFrames(dir, { count, width, height }) {
   return names.length;
 }
 
+// defaultRunAsync: non-blocking twin of defaultRun for calls inside an active GPU lease
+// so ffmpeg / ffprobe never stall /offload/hold or reclear timers.
+export function defaultRunAsync(cmd, args, { timeoutMs = 0 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(res);
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { if (stdout.length < 4 * 1024 * 1024) stdout += d; });
+    child.stderr.on("data", (d) => { if (stderr.length < 4 * 1024 * 1024) stderr += d; });
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+    }, timeoutMs) : null;
+    child.on("error", (err) => finish({ status: null, stdout, stderr, error: err }));
+    child.on("close", (code) => {
+      if (timedOut) {
+        const err = new Error(`${cmd} timed out after ${timeoutMs}ms`);
+        err.code = "ETIMEDOUT";
+        return finish({ status: code, stdout, stderr, error: err });
+      }
+      finish({ status: code, stdout, stderr, error: null });
+    });
+  });
+}
+
 // convertDepthFrames: rgb24 W x H in outDir from the raw 1-channel depth PNGs in rawDir, then
 // verified by reading the headers back.
 export function convertDepthFrames({ ffmpeg, rawDir, outDir, width, height, count, timeoutMs = 0, run = defaultRun }) {
   const r = run(ffmpeg, buildDepthRgbArgs({ rawDir, outDir, width, height }), { timeoutMs });
+  if (r.error || r.status !== 0) throw runFailure("depth frame RGB conversion", r);
+  return assertRgbFrames(outDir, { count, width, height });
+}
+
+// convertDepthFramesAsync: non-blocking convertDepthFrames for use under an active GPU lease.
+export async function convertDepthFramesAsync({ ffmpeg, rawDir, outDir, width, height, count, timeoutMs = 0, run = defaultRunAsync }) {
+  const r = await run(ffmpeg, buildDepthRgbArgs({ rawDir, outDir, width, height }), { timeoutMs });
   if (r.error || r.status !== 0) throw runFailure("depth frame RGB conversion", r);
   return assertRgbFrames(outDir, { count, width, height });
 }

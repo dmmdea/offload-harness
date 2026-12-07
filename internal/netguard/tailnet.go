@@ -33,6 +33,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -328,14 +329,49 @@ func SafeDialContext(next DialFunc) DialFunc {
 	}
 }
 
+var (
+	defaultSafeTransportOnce sync.Once
+	defaultSafeTransport     http.RoundTripper
+
+	noProxyTransportOnce sync.Once
+	noProxyTransport     http.RoundTripper
+)
+
+// NoProxyTransport returns a shared process-wide *http.Transport cloned from
+// http.DefaultTransport with Proxy, Dial, and DialTLS cleared. Use it for
+// loopback or explicitly allowlisted self-hosted clients that must ignore
+// ambient HTTP_PROXY/ALL_PROXY without leaking a fresh connection pool per call.
+func NoProxyTransport() http.RoundTripper {
+	noProxyTransportOnce.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		tr.Dial = nil    //nolint:staticcheck
+		tr.DialTLS = nil //nolint:staticcheck
+		noProxyTransport = tr
+	})
+	return noProxyTransport
+}
+
 // SafeTransport returns a transport that carries fallback's settings with its
 // DialContext wrapped by SafeDialContext. fallback is cloned, never mutated;
-// nil (or any non-*http.Transport RoundTripper, whose dial path we cannot
-// reach) starts from http.DefaultTransport's defaults instead — the dial gate
-// is the one part that cannot be optional. Proxy is stripped for the same
-// reason ingress.go's client strips it: an env-configured proxy would be
-// handed the request and dial anywhere on our behalf, outside the gate.
+// nil returns a shared process-wide guarded transport singleton (preserving
+// keep-alive connection pooling and avoiding per-call idle-goroutine leaks),
+// while a non-nil fallback starts from a fresh clone of fallback (or of
+// http.DefaultTransport for non-*http.Transport RoundTrippers). Proxy is
+// stripped for the same reason ingress.go's client strips it: an env-configured
+// proxy would be handed the request and dial anywhere on our behalf, outside
+// the gate.
 func SafeTransport(fallback http.RoundTripper) http.RoundTripper {
+	if fallback == nil {
+		defaultSafeTransportOnce.Do(func() {
+			defaultSafeTransport = newSafeTransport(nil)
+		})
+		return defaultSafeTransport
+	}
+	return newSafeTransport(fallback)
+}
+
+func newSafeTransport(fallback http.RoundTripper) http.RoundTripper {
 	tr, ok := fallback.(*http.Transport)
 	if ok {
 		tr = tr.Clone()

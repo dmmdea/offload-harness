@@ -2827,7 +2827,9 @@ func load(path string) (Config, error) {
 	// SelectHeadlineDevice) — together these cover the two ways a manually
 	// copied UUID commonly fails to compare equal to the source.
 	c.PrimaryGPUUUID = strings.TrimSpace(c.PrimaryGPUUUID)
-	c.RetiredKeys = warnUnknownKeys(b)
+	var rawMap map[string]json.RawMessage
+	_ = json.Unmarshal(b, &rawMap)
+	c.RetiredKeys = warnUnknownKeysMap(rawMap)
 	warnBadEnumValues(c)
 	warnDeadThresholds(c)
 	warnImageGenBindingTraps(c)
@@ -2918,7 +2920,7 @@ func load(path string) (Config, error) {
 	// measured" — on a guarded seat that 0 is a fail-open guard. Unlike a
 	// top-level typo this REFUSES rather than warns, for the same reason
 	// ValidateLayers does: a layer is placement, not a preference.
-	if err := validateRawLayerKeys(b); err != nil {
+	if err := ValidateLayerKeys(rawMap["layers"]); err != nil {
 		return c, err
 	}
 	if err := c.ValidateLayers(); err != nil {
@@ -4455,20 +4457,40 @@ var retiredKeys = map[string]string{
 // raw bytes is also the one source of that list: Load parks it on
 // Config.RetiredKeys and `doctor` prints a row per entry, instead of the
 // startup note being the only place it was ever said (register S-42).
+var (
+	knownConfigKeysOnce sync.Once
+	knownConfigKeysMap  map[string]bool
+)
+
+func knownConfigKeys() map[string]bool {
+	knownConfigKeysOnce.Do(func() {
+		known := make(map[string]bool)
+		t := reflect.TypeOf(Config{})
+		for i := 0; i < t.NumField(); i++ {
+			name := strings.SplitN(t.Field(i).Tag.Get("json"), ",", 2)[0]
+			if name != "" && name != "-" {
+				known[name] = true
+			}
+		}
+		knownConfigKeysMap = known
+	})
+	return knownConfigKeysMap
+}
+
 func warnUnknownKeys(b []byte) []string {
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(b, &raw) != nil {
 		return nil
 	}
-	var retired []string
-	known := map[string]bool{}
-	t := reflect.TypeOf(Config{})
-	for i := 0; i < t.NumField(); i++ {
-		name := strings.SplitN(t.Field(i).Tag.Get("json"), ",", 2)[0]
-		if name != "" && name != "-" {
-			known[name] = true
-		}
+	return warnUnknownKeysMap(raw)
+}
+
+func warnUnknownKeysMap(raw map[string]json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
 	}
+	var retired []string
+	known := knownConfigKeys()
 	for k := range raw {
 		if known[k] {
 			continue

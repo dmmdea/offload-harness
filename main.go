@@ -960,6 +960,7 @@ func runFleetServe(args []string) error {
 	if cfg.FleetQueueHolder != "" && cfg.FleetQueueClaim {
 		go srv.StartClaimLoop(ctx, cfg)
 	}
+	startFleetLeaseObserver(ctx, cfg, leaseRead)
 	go func() { errCh <- srv.Serve(ln) }()
 	return fleetServeAwait(ctx, errCh, ln, jobs, nodePair, 30*time.Second)
 }

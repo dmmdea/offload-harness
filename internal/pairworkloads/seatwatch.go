@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatinflight"
 	"github.com/dmmdea/offload-harness/internal/seatload"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
@@ -118,7 +119,7 @@ func NewSeatWatcher(em *Emitter, cfg config.Config) *SeatWatcher {
 		swapBase:    swapclient.BaseURL(cfg.Endpoint),
 		vllmSeats:   append([]string(nil), cfg.VLLMSeats...),
 		interval:    seatPollInterval,
-		client:      &http.Client{Timeout: seatHTTPTimeout},
+		client:      &http.Client{Timeout: seatHTTPTimeout, Transport: netguard.SafeTransport(nil)},
 		harness:     seatinflight.CountLive,
 		fetchRoster: swapclient.FetchRoster,
 		now:         time.Now,
@@ -169,13 +170,26 @@ func (w *SeatWatcher) Poll(ctx context.Context) {
 		return
 	}
 	harness, harnessKnown := w.harnessBySeat(ctx)
+	// Read per-seat metrics OUTSIDE w.mu so a slow seat HTTP probe never blocks
+	// concurrent callers (closeAll, status) behind the state lock.
+	type loadSample struct {
+		total int
+		ok    bool
+	}
+	loads := make([]loadSample, len(running))
+	if harnessKnown {
+		for i, rs := range running {
+			total, ok := w.readLoad(ctx, rs.proxy)
+			loads[i] = loadSample{total: total, ok: ok}
+		}
+	}
 	now := w.now().UnixMilli()
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.swapDown = 0
 	seen := map[string]bool{}
-	for _, rs := range running {
+	for i, rs := range running {
 		seat := rs.model
 		seen[seat] = true
 		st := w.seats[seat]
@@ -204,7 +218,7 @@ func (w *SeatWatcher) Poll(ctx context.Context) {
 		if st.open != nil {
 			st.open.blind = 0
 		}
-		total, ok := w.readLoad(ctx, rs.proxy)
+		total, ok := loads[i].total, loads[i].ok
 		if !ok {
 			st.busyStreak = 0
 			if st.open != nil {

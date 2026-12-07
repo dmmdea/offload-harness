@@ -12,6 +12,7 @@ package main
 // judged by instead (a window and a progress file that must keep moving).
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -341,18 +342,52 @@ func fleetLeaseReader(cfg config.Config) func() gpulease.Info {
 	}
 }
 
-// fleetLeaseStanding is the standing reader a fleet node publishes its lease with: the
-// same lease directory every acquirer contends on, the operator's orphan grace, and the
-// worst standing across every live lease (a stalled lease never hides behind a healthy
-// sibling with a lower epoch).
+// fleetLeaseStanding is the read-only standing reader a fleet node publishes its
+// lease with: the same lease directory every acquirer contends on, the operator's
+// orphan grace, and the worst standing across every live lease, without taking
+// the epoch lock or writing orphan markers on GET /fleet/health. Orphan markers
+// are stamped in the background by startFleetLeaseObserver.
 func fleetLeaseStanding(cfg config.Config) func(gpulease.Info) gpulease.Standing {
 	return func(info gpulease.Info) gpulease.Standing {
 		dir, err := gpulease.LeaseDir(cfg.GPULockPath, cfg.StateDir)
 		if err != nil {
 			return gpulease.Standing{}
 		}
-		return gpulease.ObserverAt(dir).StandingAll(info, cfg.GPUOrphanGrace())
+		return gpulease.ObserverAt(dir).StandingAllReadOnly(info, cfg.GPUOrphanGrace())
 	}
+}
+
+// startFleetLeaseObserver stamps/clears GPU lease orphan markers on a background
+// ticker so GET /fleet/health stays strictly read-only and never blocks behind
+// the epoch lock.
+func startFleetLeaseObserver(ctx context.Context, cfg config.Config, read func() gpulease.Info) {
+	if read == nil {
+		return
+	}
+	go func() {
+		stamp := func() {
+			info := read()
+			if !info.Held {
+				return
+			}
+			dir, err := gpulease.LeaseDir(cfg.GPULockPath, cfg.StateDir)
+			if err != nil {
+				return
+			}
+			_ = gpulease.ObserverAt(dir).StandingAll(info, cfg.GPUOrphanGrace())
+		}
+		stamp()
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				stamp()
+			}
+		}
+	}()
 }
 
 // progressFileWarning is the line `gpu reserve` prints when the directory of the progress

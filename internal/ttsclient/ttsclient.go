@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/dmmdea/offload-harness/internal/netguard"
 )
 
 // DefaultModel is what an OpenAI-compatible server accepts when the box
@@ -35,6 +37,10 @@ const DefaultVoice = "default"
 // header alone is 44 bytes); anything shorter is an error page or an empty
 // render and is reported as such instead of being written as "audio".
 const minAudioBytes = 64
+
+// maxAudioBytes caps a single TTS response written to disk (256 MiB holds hours
+// of uncompressed WAV) so a runaway server cannot exhaust disk or RAM.
+const maxAudioBytes = 256 << 20
 
 // Request is one render.
 type Request struct {
@@ -102,7 +108,7 @@ func Speak(ctx context.Context, req Request) (Result, error) {
 	}
 	client := req.Client
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{Timeout: timeout, Transport: netguard.NoProxyTransport()}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -124,25 +130,31 @@ func Speak(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("ttsclient: %s answered %d: %s", base, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	ct := resp.Header.Get("Content-Type")
-	if strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "text/html") {
+	ctLower := strings.ToLower(strings.TrimSpace(ct))
+	if strings.HasPrefix(ctLower, "application/json") || strings.HasPrefix(ctLower, "text/html") {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return Result{}, fmt.Errorf("ttsclient: %s answered 200 with %s, not audio: %s", base, ct, strings.TrimSpace(string(msg)))
 	}
-	if err := os.MkdirAll(filepath.Dir(req.Out), 0o755); err != nil {
+	dir := filepath.Dir(req.Out)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("ttsclient: creating output dir: %w", err)
 	}
-	tmp := req.Out + ".part"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(dir, filepath.Base(req.Out)+".*.part")
 	if err != nil {
 		return Result{}, fmt.Errorf("ttsclient: creating output: %w", err)
 	}
-	n, cerr := io.Copy(f, resp.Body)
+	tmp := f.Name()
+	n, cerr := io.Copy(f, io.LimitReader(resp.Body, maxAudioBytes+1))
 	if closeErr := f.Close(); cerr == nil {
 		cerr = closeErr
 	}
 	if cerr != nil {
 		os.Remove(tmp)
 		return Result{}, fmt.Errorf("ttsclient: writing output: %w", cerr)
+	}
+	if n > maxAudioBytes {
+		os.Remove(tmp)
+		return Result{}, fmt.Errorf("ttsclient: %s response exceeded %d MiB cap", base, maxAudioBytes>>20)
 	}
 	if n < minAudioBytes {
 		os.Remove(tmp)

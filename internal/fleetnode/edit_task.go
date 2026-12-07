@@ -150,6 +150,16 @@ type editRecipeMemo struct {
 	gen  uint64
 }
 
+func (s *Server) editRecipesFresh() bool {
+	m := &s.editRecipes
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.read {
+		return false
+	}
+	return mediaClock().Sub(m.at) < mediaRoutesTTL && recipeFingerprints.Generation() == m.gen
+}
+
 func (s *Server) editRecipeRows() []ImageRecipeHealth {
 	m := &s.editRecipes
 	m.mu.Lock()

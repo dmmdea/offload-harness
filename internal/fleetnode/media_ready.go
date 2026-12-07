@@ -15,6 +15,7 @@ package fleetnode
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -37,8 +38,41 @@ var mediaCache = mediacap.NewCache(mediaRoutesTTL,
 	func() time.Time { return mediaClock() },
 	func(cfg config.Config) []mediacap.Route { return mediaRoutesFn(cfg) })
 
+// mediaCacheResetGen increments on ResetMediaRoutesCache so per-Server warm
+// fast-paths invalidate immediately when tests or callers reset the cache.
+var mediaCacheResetGen atomic.Uint64
+
 // ResetMediaRoutesCache drops every cached verdict, so the next read goes to the disk again.
-func ResetMediaRoutesCache() { mediaCache.Reset() }
+func ResetMediaRoutesCache() {
+	mediaCache.Reset()
+	mediaCacheResetGen.Add(1)
+}
+
+func (s *Server) mediaRoutesFresh() bool {
+	s.healthRoutesMu.Lock()
+	defer s.healthRoutesMu.Unlock()
+	if s.healthRoutesAt.IsZero() || s.healthRoutesGen != mediaCacheResetGen.Load() {
+		return false
+	}
+	return mediaClock().Sub(s.healthRoutesAt) < mediaRoutesTTL
+}
+
+const hostRAMBlockTTL = 5 * time.Second
+
+func (s *Server) readHostRAMBlock() (bool, string) {
+	s.hostRAMMu.Lock()
+	if !s.hostRAMAt.IsZero() && time.Since(s.hostRAMAt) < hostRAMBlockTTL {
+		b, why := s.hostRAMBlocked, s.hostRAMReason
+		s.hostRAMMu.Unlock()
+		return b, why
+	}
+	s.hostRAMMu.Unlock()
+	b, why := s.opts.HostRAMBlock()
+	s.hostRAMMu.Lock()
+	s.hostRAMBlocked, s.hostRAMReason, s.hostRAMAt = b, why, time.Now()
+	s.hostRAMMu.Unlock()
+	return b, why
+}
 
 // mediaView is ONE request's reading of the route verdicts: the first predicate that needs them takes the
 // reading and every later one of the same health request or admission reuses it, so a request asks the

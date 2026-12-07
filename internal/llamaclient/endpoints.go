@@ -11,8 +11,6 @@ package llamaclient
 import (
 	"net/http"
 	"strings"
-
-	"github.com/dmmdea/offload-harness/internal/netguard"
 )
 
 // WithSeatEndpoints installs per-model base overrides and returns the client
@@ -34,8 +32,30 @@ func (c *Client) WithSeatEndpoints(endpoints map[string]string) *Client {
 		m[model] = strings.TrimRight(base, "/") // same normalization New applies to base
 	}
 	c.seatEndpoints = m
-	c.safeHTTP = &http.Client{Timeout: c.http.Timeout, Transport: netguard.SafeTransport(newTransport())}
+	c.safeHTTP = &http.Client{Timeout: c.http.Timeout, Transport: sharedSafeTransport()}
 	return c
+}
+
+// ResolveBase returns the normalized base URL that a Client built with
+// (defaultBase, defaultModel, seatEndpoints) targets for model, without
+// allocating a Client or HTTP transport.
+func ResolveBase(defaultBase, defaultModel string, seatEndpoints map[string]string, model string) string {
+	if model == "" {
+		model = defaultModel
+	}
+	if base, ok := seatEndpoints[model]; ok {
+		return strings.TrimRight(base, "/")
+	}
+	return strings.TrimRight(defaultBase, "/")
+}
+
+// StreamRefusedAt reports whether the seat at (base, model) recently refused a
+// streamed completion, as a pure sync.Map lookup with zero client allocation.
+func StreamRefusedAt(defaultBase, defaultModel string, seatEndpoints map[string]string, model string) bool {
+	if model == "" {
+		model = defaultModel
+	}
+	return streamWasRefused(ResolveBase(defaultBase, defaultModel, seatEndpoints, model), model)
 }
 
 // BaseFor resolves the base URL a request for model targets: the seat

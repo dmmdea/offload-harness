@@ -113,11 +113,11 @@ func openPipelineWith(cfg config.Config, pairCfg pairworkloads.Config) (*pipelin
 		// plain llama-swap OR a fleet node whose own llama-swap binds
 		// loopback (C-41b). The pair shares one probe, so residency and the
 		// route can never disagree about which shape a base is.
-		laneResident, laneRoute := llamaclient.FleetLaneGates(cfg.FleetAuthToken)
+		laneResident, laneResolve := llamaclient.FleetLaneResolver(cfg.FleetAuthToken)
 		client = client.WithRemoteLanes(cfg.CascadeRemoteLanes,
 			func() bool { return delegate.LocalBusy(gpuLockPath, stateDir) },
 			llamaclient.LocalSwapBusy(cfg.Endpoint),
-			laneResident).WithLaneRoute(laneRoute)
+			laneResident).WithLaneResolve(laneResolve)
 	}
 	// Cache + ledger are bbolt (single-writer, exclusive file lock). When the
 	// long-running MCP server holds the lock, a CLI invocation degrades to

@@ -45,6 +45,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/displaystate"
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/placement"
 	"github.com/dmmdea/offload-harness/internal/seatload"
 	"github.com/dmmdea/offload-harness/internal/swapclient"
@@ -114,7 +115,7 @@ func (d Deps) withDefaults() Deps {
 // presence probe, and the device sample the caller already holds (fleet-serve's 2 s sampler), so the
 // check execs no nvidia-smi of its own.
 func Production(cfg config.Config, devices func() ([]gpuprobe.Device, time.Time, bool)) Deps {
-	client := &http.Client{Timeout: runningTimeout}
+	client := &http.Client{Timeout: runningTimeout, Transport: netguard.SafeTransport(nil)}
 	statePath, statePathErr := StatePath(cfg)
 	return Deps{
 		Running: func(ctx context.Context) ([]Model, error) {

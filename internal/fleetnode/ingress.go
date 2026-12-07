@@ -25,6 +25,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/dmmdea/offload-harness/internal/netguard"
 )
 
 // tailnetCGNAT is the Tailscale-assigned CGNAT block (100.64.0.0/10) every
@@ -54,12 +56,10 @@ var refKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // DefaultTransport keeps its other sane defaults (connection pooling, HTTP/2,
 // dial/TLS timeouts) and nils only the one field that matters here.
 func newIngressClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
 	return &http.Client{
 		Timeout:       ingressTimeout,
 		CheckRedirect: refuseRedirect,
-		Transport:     transport,
+		Transport:     netguard.NoProxyTransport(),
 	}
 }
 

@@ -41,6 +41,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { writeFileAtomic, partialSibling, commitPartial } from "./atomic-out.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
+import { leaseBeat } from "./lease-progress.mjs";
 import { rgbaPrompt } from "./wf-qwen-image-21.mjs";
 import { flattenToOpaqueRGB } from "./png-alpha.mjs";
 
@@ -251,6 +252,7 @@ function runSdCli(bin, args) {
       let rest = "";
       from.on("data", (b) => {
         to.write(b);
+        leaseBeat("sd-cli");
         const parts = (rest + b.toString("utf8")).split(/\r?\n/);
         rest = parts.pop();
         for (const p of parts) if (/^\s*\[(W|E)\]/.test(p) && kept.length < 400) kept.push(p);
