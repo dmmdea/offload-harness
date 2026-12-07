@@ -742,10 +742,12 @@ func pickNodeFor(ctx context.Context, cfg config.Config, bases []string, task, d
 		}
 		if why := n.releaseRefuses(v); why != "" {
 			misses = append(misses, fmt.Sprintf("%s: %s", who, why))
+			fixed++
 			continue
 		}
 		if why := n.refuses(v); why != "" {
 			misses = append(misses, fmt.Sprintf("%s: %s", who, why))
+			fixed++
 			continue
 		}
 		id := v.NodeID

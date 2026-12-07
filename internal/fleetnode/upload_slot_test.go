@@ -20,7 +20,7 @@ import (
 // cancelled while every slot is taken.
 func TestAnUploadWaiterWhoseRequestIsCancelledLeavesWithoutASlotOrAnAnswer(t *testing.T) {
 	s, _ := newTestServer(t, mediaJobCfg(t), &inputRunner{}, nil)
-	for name, slots := range map[string]chan struct{}{"media-job": s.mediaJobSlots, "stt upload": s.sttUploadSlots} {
+	for name, slots := range map[string]chan struct{}{"media-job": s.mediaJobSlots, "stt upload": s.sttUploadSlots, "compose-project": s.composeUploadSlots} {
 		t.Run(name, func(t *testing.T) {
 			for i := 0; i < cap(slots); i++ {
 				slots <- struct{}{}

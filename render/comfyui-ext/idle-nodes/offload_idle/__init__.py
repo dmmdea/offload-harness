@@ -194,12 +194,12 @@ class IdleBound:
     def hold_open(self):
         with self._holds_lock:
             self.holds += 1
-        self.last_activity = self.clock()
+            self.last_activity = self.clock()
 
     def hold_close(self):
         with self._holds_lock:
             self.holds = max(0, self.holds - 1)
-        self.last_activity = self.clock()  # the clock restarts when the last runner lets go
+            self.last_activity = self.clock()  # the clock restarts when the last runner lets go
 
     def _once(self, message):
         if message not in self._said:
@@ -237,13 +237,16 @@ class IdleBound:
             counter = queue.task_counter
         busy = remaining > 0 or counter != self.last_counter
         self.last_counter = counter
-        if busy or self.holds > 0:
-            self.last_activity = now
+        with self._holds_lock:
+            held = self.holds > 0
+            if busy or held:
+                self.last_activity = now
+            last_activity = self.last_activity
         if busy:
             self.last_busy = now
             self.armed = True
             return False
-        if self.exit_limit and now - self.last_activity >= self.exit_limit:
+        if self.exit_limit and now - last_activity >= self.exit_limit:
             self._leave(queue, counter)  # it returns only when the instance was woken during the grace
             return False
         if not self.limit or not self.armed or now - self.last_busy < self.limit:
@@ -269,11 +272,14 @@ class IdleBound:
         if self._stop.is_set():
             return
         with queue.mutex:
-            if queue.get_tasks_remaining() != 0 or queue.task_counter != counter or self.holds > 0:
-                self.last_activity = self.clock()
-                return
+            with self._holds_lock:
+                holds = self.holds
+                if queue.get_tasks_remaining() != 0 or queue.task_counter != counter or holds > 0:
+                    self.last_activity = self.clock()
+                    return
+                idle_sec = int(self.clock() - self.last_activity)
             self.say("process bound reached: %d s with no prompt queued or running and no runner holding the instance; exiting"
-                     % int(self.clock() - self.last_activity))
+                     % idle_sec)
             self.exit_fn(0)
 
     def tick(self):
@@ -288,9 +294,12 @@ class IdleBound:
 
     def status(self):
         idle = None if self.last_busy is None else max(0.0, self.clock() - self.last_busy)
+        with self._holds_lock:
+            holds = self.holds
+            last_activity = self.last_activity
         return {"limit_sec": self.limit, "idle_sec": idle, "armed": self.armed, "freed": self.freed,
                 "last_free_unix": self.last_free_unix, "error": self.error, "exit_limit_sec": self.exit_limit,
-                "exit_idle_sec": max(0.0, self.clock() - self.last_activity), "holds": self.holds}
+                "exit_idle_sec": max(0.0, self.clock() - last_activity), "holds": holds}
 
     def run(self):
         while not self._stop.is_set():
@@ -324,10 +333,11 @@ def register_status_route(bound):
     async def hold(request):
         # Open for as long as the runner keeps it: one byte every HOLD_BEAT_SEC, and the hold ends at the first write that fails
         # or the first look that finds the transport closing (the handler is not cancelled on a disconnect; see THE PROCESS BOUND).
+        # Register the hold BEFORE sending HTTP 200 (response.prepare) so the client cannot receive 200 while holds == 0.
         response = web.StreamResponse(headers={"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
-        await response.prepare(request)
         bound.hold_open()
         try:
+            await response.prepare(request)
             while True:
                 transport = request.transport
                 if transport is None or transport.is_closing():

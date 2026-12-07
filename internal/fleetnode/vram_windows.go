@@ -4,11 +4,13 @@ package fleetnode
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -28,8 +30,42 @@ var (
 
 const (
 	pdhFmtDouble      = 0x00000200
+	pdhMoreData       = 0x800007D2
 	th32csSnapProcess = 0x00000002
 )
+
+// pdhReadFormattedArray fetches a PDH formatted double counter array, retrying
+// on PDH_MORE_DATA when new counter instances appear between the sizing probe
+// and the read.
+func pdhReadFormattedArray(c uintptr, emptyMsg string) ([]byte, uint32, error) {
+	var bufLen, itemCount uint32
+	r, _, _ := pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), 0)
+	if r != 0 && r != pdhMoreData {
+		return nil, 0, fmt.Errorf("PdhGetFormattedCounterArray(size): 0x%x", r)
+	}
+	if bufLen == 0 {
+		return nil, 0, fmt.Errorf("%s", emptyMsg)
+	}
+	var buf []byte
+	for attempt := 0; attempt < 4; attempt++ {
+		buf = make([]byte, bufLen)
+		r, _, _ = pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), uintptr(unsafe.Pointer(&buf[0])))
+		if r == 0 {
+			break
+		}
+		if r == pdhMoreData && bufLen > 0 {
+			continue
+		}
+		return nil, 0, fmt.Errorf("PdhGetFormattedCounterArray: 0x%x", r)
+	}
+	if r != 0 {
+		return nil, 0, fmt.Errorf("PdhGetFormattedCounterArray: 0x%x", r)
+	}
+	if itemCount == 0 || itemCount > 1<<16 || uintptr(itemCount)*unsafe.Sizeof(pdhFmtCountervalueItemDouble{}) > uintptr(len(buf)) {
+		return nil, 0, fmt.Errorf("pdh: implausible item count %d (buf %d)", itemCount, len(buf))
+	}
+	return buf, itemCount, nil
+}
 
 // pdhFmtCountervalueItemDouble mirrors PDH_FMT_COUNTERVALUE_ITEM_W on amd64:
 // szName (LPWSTR, offset 0) is already 8-byte aligned, so FmtValue follows at
@@ -153,33 +189,33 @@ func AllProcessDedicatedMiB() ([]ProcessDedicated, error) {
 	if r, _, _ := pdhCollectQueryData.Call(q); r != 0 {
 		return nil, fmt.Errorf("PdhCollectQueryData: 0x%x", r)
 	}
-	var bufLen, itemCount uint32
-	pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), 0)
-	if bufLen == 0 {
-		return nil, fmt.Errorf("no GPU Process Memory instances")
-	}
-	buf := make([]byte, bufLen)
-	if r, _, _ := pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return nil, fmt.Errorf("PdhGetFormattedCounterArray: 0x%x", r)
-	}
-	// Same bound-check as treeCounterGiB, for the same reason: a garbage count
-	// would index past buf and panic in a status path that must never crash
-	// the caller (a lease acquire, `gpu status`).
-	if itemCount == 0 || itemCount > 1<<16 || uintptr(itemCount)*unsafe.Sizeof(pdhFmtCountervalueItemDouble{}) > uintptr(bufLen) {
-		return nil, fmt.Errorf("pdh: implausible item count %d (buf %d)", itemCount, bufLen)
+	buf, itemCount, err := pdhReadFormattedArray(c, "no GPU Process Memory instances")
+	if err != nil {
+		return nil, err
 	}
 	items := (*[1 << 16]pdhFmtCountervalueItemDouble)(unsafe.Pointer(&buf[0]))[:itemCount:itemCount]
-	out := make([]ProcessDedicated, 0, itemCount)
+	// Sum dedicated bytes per PID across all engines/LUIDs (a process touching
+	// multiple GPUs or adapters produces multiple PDH counter instances).
+	byPID := map[uint32]float64{}
 	for _, it := range items {
-		if it.Val.CStatus != 0 {
+		if it.Val.CStatus != 0 || it.Name == nil {
 			continue
 		}
-		name := syscall.UTF16ToString((*[256]uint16)(unsafe.Pointer(it.Name))[:])
+		name := windows.UTF16PtrToString(it.Name)
 		pid := pidFromInstance(name)
 		if pid == 0 {
 			continue
 		}
-		out = append(out, ProcessDedicated{PID: int(pid), MiB: int(it.Val.Double / (1 << 20))})
+		byPID[pid] += it.Val.Double
+	}
+	pids := make([]uint32, 0, len(byPID))
+	for pid := range byPID {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	out := make([]ProcessDedicated, 0, len(pids))
+	for _, pid := range pids {
+		out = append(out, ProcessDedicated{PID: int(pid), MiB: int(byPID[pid] / (1 << 20))})
 	}
 	return out, nil
 }
@@ -229,30 +265,20 @@ func treeCounterGiB(rootPid int, counterPath string) (float64, error) {
 	if r, _, _ := pdhCollectQueryData.Call(q); r != 0 {
 		return 0, fmt.Errorf("PdhCollectQueryData: 0x%x", r)
 	}
-	var bufLen, itemCount uint32
-	pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), 0)
-	if bufLen == 0 {
-		return 0, fmt.Errorf("no GPU Process Memory instances")
-	}
-	buf := make([]byte, bufLen)
-	if r, _, _ := pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return 0, fmt.Errorf("PdhGetFormattedCounterArray: 0x%x", r)
-	}
-	// Bound-check itemCount against the buffer PDH actually filled before the
-	// slice cast: a garbage count would index past buf and PANIC — and this
-	// runs in the always-on sampler goroutine, where a panic kills the whole
-	// harness mid-render. Implausible counts (0, > the cast's 1<<16 array
-	// bound, or more items than fit in bufLen) are an error, not a crash.
-	if itemCount == 0 || itemCount > 1<<16 || uintptr(itemCount)*unsafe.Sizeof(pdhFmtCountervalueItemDouble{}) > uintptr(bufLen) {
-		return 0, fmt.Errorf("pdh: implausible item count %d (buf %d)", itemCount, bufLen)
+	buf, itemCount, err := pdhReadFormattedArray(c, "no GPU Process Memory instances")
+	if err != nil {
+		return 0, err
 	}
 	tree := descendants(rootPid)
 	items := (*[1 << 16]pdhFmtCountervalueItemDouble)(unsafe.Pointer(&buf[0]))[:itemCount:itemCount]
 	var totalBytes float64
 	for _, it := range items {
-		name := syscall.UTF16ToString((*[256]uint16)(unsafe.Pointer(it.Name))[:])
+		if it.Val.CStatus != 0 || it.Name == nil {
+			continue
+		}
+		name := windows.UTF16PtrToString(it.Name)
 		pid := pidFromInstance(name)
-		if pid != 0 && tree[pid] && it.Val.CStatus == 0 {
+		if pid != 0 && tree[pid] {
 			totalBytes += it.Val.Double
 		}
 	}
@@ -276,17 +302,9 @@ func sumAdapterCounterGiB(counterPath string) (float64, error) {
 	if r, _, _ := pdhCollectQueryData.Call(q); r != 0 {
 		return 0, fmt.Errorf("PdhCollectQueryData: 0x%x", r)
 	}
-	var bufLen, itemCount uint32
-	pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), 0)
-	if bufLen == 0 {
-		return 0, fmt.Errorf("no GPU Adapter Memory instances")
-	}
-	buf := make([]byte, bufLen)
-	if r, _, _ := pdhGetFormattedCounterArr.Call(c, pdhFmtDouble, uintptr(unsafe.Pointer(&bufLen)), uintptr(unsafe.Pointer(&itemCount)), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return 0, fmt.Errorf("PdhGetFormattedCounterArray: 0x%x", r)
-	}
-	if itemCount == 0 || itemCount > 1<<16 || uintptr(itemCount)*unsafe.Sizeof(pdhFmtCountervalueItemDouble{}) > uintptr(bufLen) {
-		return 0, fmt.Errorf("pdh: implausible item count %d (buf %d)", itemCount, bufLen)
+	buf, itemCount, err := pdhReadFormattedArray(c, "no GPU Adapter Memory instances")
+	if err != nil {
+		return 0, err
 	}
 	items := (*[1 << 16]pdhFmtCountervalueItemDouble)(unsafe.Pointer(&buf[0]))[:itemCount:itemCount]
 	var totalBytes float64

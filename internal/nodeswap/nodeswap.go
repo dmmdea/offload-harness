@@ -612,6 +612,9 @@ func waitIdle(ctx context.Context, plan Plan, deps Deps, log *Logger) error {
 	var lastErr error
 	var lastRunning, lastQueued int
 	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("wait-idle cancelled: %w", err)
+		}
 		h, err := deps.ReadHealth(ctx, plan.HealthURL)
 		if err == nil && h.OK && h.RunningJobs == 0 && h.QueuedJobs == 0 {
 			return nil
@@ -628,7 +631,9 @@ func waitIdle(ctx context.Context, plan Plan, deps Deps, log *Logger) error {
 			return fmt.Errorf("node never went idle within %s: running=%d queued=%d", timeout, lastRunning, lastQueued)
 		}
 		log.Printf("wait-idle: not yet (running=%d queued=%d err=%v); retrying", lastRunning, lastQueued, lastErr)
-		deps.Sleep(interval)
+		if err := sleepCtx(ctx, deps.Sleep, interval); err != nil {
+			return fmt.Errorf("wait-idle cancelled: %w", err)
+		}
 	}
 }
 
@@ -661,6 +666,9 @@ func waitGPUFree(ctx context.Context, plan Plan, deps Deps, log *Logger) (leftAl
 	var lastErr error
 	var lastReason string
 	for {
+		if err := ctx.Err(); err != nil {
+			return leftAlone, fmt.Errorf("wait-gpu-free cancelled: %w", err)
+		}
 		info, ierr := deps.InspectGPULease(plan.GPULockPath, plan.GPUStateDir)
 		var holding []string
 		if ierr == nil {
@@ -694,7 +702,29 @@ func waitGPUFree(ctx context.Context, plan Plan, deps Deps, log *Logger) (leftAl
 			return leftAlone, fmt.Errorf("GPU lease never cleared within %s: held (%s)", timeout, lastReason)
 		}
 		log.Printf("wait-gpu-free: still held (%s) err=%v; retrying", lastReason, lastErr)
-		deps.Sleep(interval)
+		if err := sleepCtx(ctx, deps.Sleep, interval); err != nil {
+			return leftAlone, fmt.Errorf("wait-gpu-free cancelled: %w", err)
+		}
+	}
+}
+
+// sleepCtx honors context cancellation around deps.Sleep while preserving
+// injected fake clocks in unit tests.
+func sleepCtx(ctx context.Context, sleep func(time.Duration), d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sleep != nil {
+		sleep(d)
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -1130,6 +1160,9 @@ func verifyRunning(ctx context.Context, plan Plan, deps Deps, expectedHash strin
 	var lastErr error
 	var unreadable []string // the last poll's processes on the target's name that this process cannot read
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, "", "", fmt.Errorf("verify-running cancelled: %w", err)
+		}
 		procs, perr := find(plan.Target)
 		if perr != nil {
 			lastErr = perr
@@ -1142,7 +1175,11 @@ func verifyRunning(ctx context.Context, plan Plan, deps Deps, expectedHash strin
 			if !strings.Contains(p.CommandLine, match) {
 				continue
 			}
-			imgHash, herr := deps.Hash(plan.Target)
+			hashPath := p.ExecutablePath
+			if hashPath == "" {
+				hashPath = plan.Target
+			}
+			imgHash, herr := deps.Hash(hashPath)
 			if herr != nil {
 				lastErr = herr
 				continue
@@ -1171,7 +1208,9 @@ func verifyRunning(ctx context.Context, plan Plan, deps Deps, expectedHash strin
 			}
 			return 0, "", "", fmt.Errorf("no %q process appeared within %s", match, timeout)
 		}
-		deps.Sleep(interval)
+		if err := sleepCtx(ctx, deps.Sleep, interval); err != nil {
+			return 0, "", "", fmt.Errorf("verify-running cancelled: %w", err)
+		}
 	}
 }
 
@@ -1253,8 +1292,9 @@ func rollback(ctx context.Context, plan Plan, deps Deps, log *Logger, backupPath
 	}
 	step("restart-after-rollback", true, "")
 
-	oldHash, _ := deps.Hash(plan.Target)
-	if _, _, _, err := verifyRunning(ctx, plan.at(false), deps, oldHash); err != nil {
+	oldPlan := plan.at(false)
+	oldHash, _ := deps.Hash(oldPlan.Target)
+	if _, _, _, err := verifyRunning(ctx, oldPlan, deps, oldHash); err != nil {
 		step("verify-after-rollback", false, err.Error())
 		out.RollbackOK = false
 		return out

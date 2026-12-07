@@ -73,7 +73,7 @@ func Read(path string) (State, bool) {
 	if path == "" {
 		return State{}, false
 	}
-	b, err := os.ReadFile(path)
+	b, err := gpulease.ReadSharedFile(path)
 	if err != nil {
 		return State{}, false
 	}

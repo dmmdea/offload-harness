@@ -14,5 +14,4 @@ package agent
 func (l *Loop) ResetRunInstruments() {
 	l.pager.reset()
 	l.prefill.reset()
-	l.prefillSamples = nil
 }

@@ -80,6 +80,9 @@ type Model struct {
 type Deps struct {
 	// Running lists what llama-swap has loaded. An error means /running could not be read.
 	Running func(ctx context.Context) ([]Model, error)
+	// Canonical resolves a model alias to its canonical llama-swap id when available.
+	// Optional (nil skips alias canonicalization and matches configured names directly).
+	Canonical func(ctx context.Context, name string) (string, bool)
 	// Unload takes one model down through llama-swap's per-model route.
 	Unload func(ctx context.Context, model string) error
 	// Devices is the latest per-card reading; !ok = none, or too old to trust.
@@ -124,6 +127,13 @@ func Production(cfg config.Config, devices func() ([]gpuprobe.Device, time.Time,
 				out = append(out, Model{ID: r.Model, State: r.State})
 			}
 			return out, nil
+		},
+		Canonical: func(ctx context.Context, name string) (string, bool) {
+			roster, err := swapclient.FetchRosterWith(ctx, client, cfg.Endpoint, runningTimeout)
+			if err != nil {
+				return "", false
+			}
+			return roster.Canonical(name)
 		},
 		Unload: func(ctx context.Context, model string) error {
 			ls, err := swapclient.New(cfg.Endpoint, unloadTimeout)
@@ -336,7 +346,7 @@ func (w *Watcher) Check(ctx context.Context) Outcome {
 		w.readErr, w.blindSince = "", time.Time{}
 	}
 	var out Outcome
-	pending := w.loadedByLayer(rows)
+	pending := w.loadedByLayer(ctx, rows)
 	if len(pending) == 0 {
 		w.persist(now, recovered)
 		return out
@@ -383,18 +393,36 @@ func (w *Watcher) live() placement.Live {
 // loadedByLayer maps each watched layer to the models of it that llama-swap holds: any state but one
 // that is already leaving. Models compare lower-cased (the harness's own rule); the ID kept is
 // llama-swap's, which is what the unload names.
-func (w *Watcher) loadedByLayer(rows []Model) map[string][]string {
+func (w *Watcher) loadedByLayer(ctx context.Context, rows []Model) map[string][]string {
 	byModel := map[string]string{}
 	for _, l := range w.layers {
 		for _, m := range l.models {
 			byModel[strings.ToLower(m)] = l.spec.Name
 		}
 	}
-	out := map[string][]string{}
+	// Resolve aliases against llama-swap only when something is loaded and not already matched directly.
+	var active []Model
+	needResolve := false
 	for _, r := range rows {
 		if leaving(r.State) {
 			continue
 		}
+		active = append(active, r)
+		if _, ok := byModel[strings.ToLower(strings.TrimSpace(r.ID))]; !ok {
+			needResolve = true
+		}
+	}
+	if needResolve && w.deps.Canonical != nil {
+		for _, l := range w.layers {
+			for _, m := range l.models {
+				if canon, ok := w.deps.Canonical(ctx, m); ok && canon != "" {
+					byModel[strings.ToLower(strings.TrimSpace(canon))] = l.spec.Name
+				}
+			}
+		}
+	}
+	out := map[string][]string{}
+	for _, r := range active {
 		if name, ok := byModel[strings.ToLower(strings.TrimSpace(r.ID))]; ok {
 			out[name] = append(out[name], r.ID)
 		}

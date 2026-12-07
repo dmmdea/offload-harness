@@ -193,6 +193,7 @@ func fetchMaxModelLen(ctx context.Context, client *http.Client, u, model string)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return 0, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -243,6 +244,7 @@ func fetchNCtxStatus(ctx context.Context, client *http.Client, u string) (int, b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return 0, false, resp.StatusCode == http.StatusNotFound
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

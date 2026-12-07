@@ -9,7 +9,6 @@ import "testing"
 func TestResetRunInstrumentsStartsTheNextRunAtZero(t *testing.T) {
 	l := NewLoop(&fakeClient{}, nil, 1)
 	l.prefill.Observe(&ServeStats{CacheN: 5, PromptN: 9})
-	l.prefillSamples = append(l.prefillSamples, PrefillSample{Tokens: 9, MS: 1})
 	body := pagerBody("reset", 2000)
 	l.pager.NoteCompaction([]Msg{{Role: "tool", Content: body}}, nil)
 	l.pager.NoteFetched(body)
@@ -19,9 +18,6 @@ func TestResetRunInstrumentsStartsTheNextRunAtZero(t *testing.T) {
 	pf := l.prefill.Report()
 	if pf.Basis != "insufficient_data" || pf.ObservedSteps != 0 || pf.PrefillTokens != 0 {
 		t.Errorf("prefill after reset = %+v, want unmeasured", pf)
-	}
-	if len(l.prefillSamples) != 0 {
-		t.Errorf("prefill samples survived the reset: %v", l.prefillSamples)
 	}
 	pg := l.pager.Report()
 	if pg.Basis != "insufficient_data" || pg.Evictions != 0 || pg.Refetched != 0 {

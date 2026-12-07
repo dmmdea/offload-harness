@@ -326,7 +326,7 @@ func Inflight(ctx context.Context, client *http.Client, endpoint, seat string) (
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		rd.Inflight, rd.Source = ParseInflight(resp.Body), "metrics"
+		rd.Inflight, rd.Source = ParseInflight(io.LimitReader(resp.Body, 8<<20)), "metrics"
 		return rd, nil
 	case http.StatusNotImplemented, http.StatusNotFound:
 		// llama-server answers 501 (older builds 404) when it runs WITHOUT
@@ -535,6 +535,8 @@ func ParseSlotsInflight(r io.Reader) (int, error) {
 
 // ParseInflight sums the in-flight gauges of a Prometheus exposition. A
 // `_total` counter that merely shares a gauge's prefix is not counted.
+// Handles optional `{label="val"}` blocks (including spaces/escapes inside
+// quoted label values) and optional trailing sample timestamps.
 func ParseInflight(r io.Reader) int {
 	total := 0
 	sc := bufio.NewScanner(r)
@@ -549,17 +551,47 @@ func ParseInflight(r io.Reader) int {
 				continue
 			}
 			rest := line[len(g):]
-			if rest == "" || (rest[0] != '{' && rest[0] != ' ') {
+			if rest == "" || (rest[0] != '{' && rest[0] != ' ' && rest[0] != '\t') {
 				continue // a different gauge sharing the prefix
 			}
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
+			after := rest
+			if rest[0] == '{' {
+				end := -1
+				inQuote := false
+				escaped := false
+				for i := 1; i < len(rest); i++ {
+					ch := rest[i]
+					if inQuote {
+						if escaped {
+							escaped = false
+						} else if ch == '\\' {
+							escaped = true
+						} else if ch == '"' {
+							inQuote = false
+						}
+						continue
+					}
+					if ch == '"' {
+						inQuote = true
+					} else if ch == '}' {
+						end = i
+						break
+					}
+				}
+				if end < 0 {
+					break
+				}
+				after = rest[end+1:]
 			}
-			v, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+			fields := strings.Fields(after)
+			if len(fields) == 0 {
+				break
+			}
+			v, err := strconv.ParseFloat(fields[0], 64)
 			if err == nil && v > 0 {
 				total += int(v + 0.5)
 			}
+			break
 		}
 	}
 	return total

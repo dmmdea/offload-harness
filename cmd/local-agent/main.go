@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -169,13 +170,7 @@ func main() {
 	serve := fs.Bool("serve", false, "run as an OpenAI-compatible HTTP server (for OpenWebUI etc.) instead of a single objective; each chat request runs the full agent loop")
 	listen := fs.String("listen", "127.0.0.1:18800", "address for --serve")
 	listenTrusted := fs.Bool("listen-trusted-network", false, "allow --listen to bind beyond loopback. The --serve endpoint is UNAUTHENTICATED and drives the agent's write/GitHub tools, so it is loopback-only by default; set this ONLY on a network you fully trust.")
-	objective, flags := splitObjective(os.Args[1:], map[string]bool{
-		"config": true, "root": true, "model": true, "base": true, "max-steps": true, "max-tokens": true, "ctx-tokens": true, "max-same-tool": true, "timeout": true,
-		"mem-base": true, "mem-user": true, "worktree": true, "audit": true, "egress-host": true,
-		"queue": true, "ask-queue": true, "rules": true, "traces": true, "goal-timeout": true, "total-timeout": true, "checkpoint": true,
-		"listen": true, "profile": true,
-		"architect-model": true, "editor-model": true,
-	})
+	objective, flags := splitObjective(os.Args[1:], flagValueMap(fs))
 	_ = fs.Parse(flags)
 
 	if objective == "" && *queuePath == "" && !*serve {
@@ -389,10 +384,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(2)
 	}
-	// Ctrl-C cancels cleanly — created HERE (before the served-window probe,
+	// Ctrl-C / SIGTERM cancels cleanly — created HERE (before the served-window probe,
 	// which may cold-start a model) so every network step below is cancellable.
 	// The loop checks ctx.Err() each iteration.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Durable working memory (Task C5): AGENT.md workspace facts + .agent/plan.md
 	// scratchpad, rooted at the resolved worktree. built.Worktree is "" when no
@@ -777,5 +772,21 @@ func splitHostList(vals []string) []string {
 			}
 		}
 	}
+	return out
+}
+
+// flagValueMap derives the value-taking flag set dynamically from fs so adding a
+// new flag never silently drifts out of sync with splitObjective.
+func flagValueMap(fs *flag.FlagSet) map[string]bool {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	out := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			return
+		}
+		out[f.Name] = true
+	})
 	return out
 }

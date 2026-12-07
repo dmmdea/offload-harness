@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -132,7 +133,7 @@ func runFleetUI(args []string) error {
 	if len(bases) == 0 {
 		return fmt.Errorf("fleet-ui: no nodes to poll — set delegate_remotes in the config or pass --remote")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	p := fleetview.NewPoller(cfg, bases, *interval, *history)
 	go p.Run(ctx)
@@ -145,7 +146,12 @@ func runFleetUI(args []string) error {
 	// SF-16: the page re-serves data the poller fetched with the fleet bearer, so it takes the
 	// ingress guard too: the Host rule against DNS rebinding, its own page's Origin allowed.
 	srv := newFleetUIServer(fleetview.NewHandler(p), cfg.FleetIngressGuardMode())
-	go func() { <-ctx.Done(); _ = srv.Close() }()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
@@ -154,7 +160,13 @@ func runFleetUI(args []string) error {
 
 // newFleetUIServer is the server runFleetUI runs: the page behind the ingress guard.
 func newFleetUIServer(h http.Handler, mode string) *http.Server {
-	return &http.Server{Handler: fleetUIHandler(h, mode), ReadHeaderTimeout: 5 * time.Second}
+	return &http.Server{
+		Handler:           fleetUIHandler(h, mode),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // fleetUIHandler puts the SF-16 ingress guard in front of the fleet-ui page: a browser UI, so

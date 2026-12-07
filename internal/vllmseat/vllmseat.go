@@ -55,6 +55,10 @@ import (
 // document outright.
 var safeID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+// unsubstitutedTokenRe matches our uppercase __TOKEN_NAME__ template placeholders
+// without falsely triggering on Python dunder names (e.g. __init__) or literal "__".
+var unsubstitutedTokenRe = regexp.MustCompile(`__[A-Z][A-Z0-9_]*__`)
+
 // Spec is a tier's persistent vLLM agent seat. Every field that carries a number is
 // a MEASURED operating point, not a preference — the comments name what measured it.
 type Spec struct {
@@ -1293,8 +1297,12 @@ func (s Spec) entry(r Runtime, base string) string {
 // is not the operator's — a bare "powershell" resolved to a different host once and
 // the seat never started.
 func winStub(seatDir, script, seat string) string {
+	p := filepath.ToSlash(filepath.Join(seatDir, script))
+	if strings.ContainsAny(p, " \t") {
+		p = `"` + p + `"`
+	}
 	return `C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File ` +
-		filepath.ToSlash(filepath.Join(seatDir, script)) + ` ` + seat
+		p + ` ` + seat
 }
 
 // TemplatesDir is the reference-template directory for this seat's launch shape.
@@ -1400,6 +1408,11 @@ func (s Spec) ArtifactsWith(templatesDir string, r Runtime, seats []Spec) (map[s
 	if table != "" {
 		tok["__SEAT_MAP__"] = table
 	}
+	tokKeys := make([]string, 0, len(tok))
+	for k := range tok {
+		tokKeys = append(tokKeys, k)
+	}
+	sort.Strings(tokKeys)
 	out := map[string]string{}
 	for src, dst := range s.artifactFiles() {
 		raw, err := os.ReadFile(filepath.Join(templatesDir, src))
@@ -1416,10 +1429,11 @@ func (s Spec) ArtifactsWith(templatesDir string, r Runtime, seats []Spec) (map[s
 			// Windows scripts keep their endings: PowerShell and WSH read either.
 			body = strings.ReplaceAll(body, "\r\n", "\n")
 		}
-		for k, v := range tok {
-			body = strings.ReplaceAll(body, k, v)
+		for _, k := range tokKeys {
+			body = strings.ReplaceAll(body, k, tok[k])
 		}
-		if i := strings.Index(body, "__"); i >= 0 {
+		if loc := unsubstitutedTokenRe.FindStringIndex(body); loc != nil {
+			i := loc[0]
 			line := 1 + strings.Count(body[:i], "\n")
 			return nil, fmt.Errorf("vllm seat %s: %s still holds an unsubstituted token at line %d (%.40s) — "+
 				"a half-rendered unit starts and misbehaves instead of failing", s.ID, src, line, body[i:])

@@ -115,14 +115,22 @@ export function durationSec(ffprobePath, file, { timeoutMs = 0 } = {}) {
 
 // parseSilences: pairs ffmpeg silencedetect's "silence_start: X" / "silence_end: Y |
 // silence_duration: Z" lines (stderr) into [{start,end,duration}, ...], in order.
+// When silence runs to EOF, ffmpeg emits an unclosed trailing silence_start with no
+// silence_end; passing `duration` closes that trailing span at EOF.
 // Exported for unit testing against captured ffmpeg output without spawning it.
-export function parseSilences(stderrText) {
+export function parseSilences(stderrText, duration = null) {
   const starts = [...stderrText.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
   const ends = [...stderrText.matchAll(/silence_end:\s*(-?[\d.]+)\s*\|\s*silence_duration:\s*(-?[\d.]+)/g)]
     .map((m) => ({ end: Number(m[1]), duration: Number(m[2]) }));
   const n = Math.min(starts.length, ends.length);
   const out = [];
   for (let i = 0; i < n; i++) out.push({ start: starts[i], end: ends[i].end, duration: ends[i].duration });
+  if (starts.length > ends.length && Number.isFinite(duration) && duration > 0) {
+    const start = starts[starts.length - 1];
+    if (Number.isFinite(start) && start <= duration) {
+      out.push({ start, end: duration, duration: Math.max(0, duration - start) });
+    }
+  }
   return out;
 }
 
@@ -164,13 +172,13 @@ export function measure(ffmpegPath, ffprobePath, file, { noiseDB = -45, minSilen
     "-hide_banner", "-nostats", "-i", file,
     "-af", `silencedetect=noise=${noiseDB}dB:d=${minSilenceSec},ebur128=peak=true`,
     "-f", "null", "-",
-  ], { encoding: "utf8", ...boundedBy(left), windowsHide: true });
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, ...boundedBy(left), windowsHide: true });
   if (r.error) {
     if (r.error.code === "ETIMEDOUT") throw new Error(`ffmpeg loudness/silence measurement timeout (killed): ${r.error.message}`);
     return null;
   }
   const text = String(r.stderr || "");
-  const silences = parseSilences(text);
+  const silences = parseSilences(text, duration);
   const { integratedLUFS, truePeakDBFS } = parseLoudness(text);
   return { duration, silences, integratedLUFS, truePeakDBFS, exitStatus: r.status, exitSignal: r.signal || null };
 }
@@ -235,7 +243,7 @@ export function normalizeLoudness(ffmpegPath, file, tmpOut) {
     "-af", `loudnorm=I=${LOUDNESS_TARGET_LUFS}:TP=${TRUE_PEAK_TARGET_DBTP}:LRA=${LOUDNESS_RANGE_TARGET_LU}`,
     ...(rate ? ["-ar", String(rate)] : []),
     tmpOut,
-  ], { encoding: "utf8", windowsHide: true });
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true });
   return !r.error && r.status === 0 && existsSync(tmpOut);
 }
 
@@ -268,7 +276,7 @@ export function trimToSeconds(ffmpegPath, file, seconds, tmpOut, { fadeSec = 1.0
     "-t", String(seconds),
     "-af", `afade=t=out:st=${fadeStart}:d=${fadeSec}`,
     tmpOut,
-  ], { encoding: "utf8", windowsHide: true });
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true });
   return !r.error && r.status === 0 && existsSync(tmpOut);
 }
 

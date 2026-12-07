@@ -202,7 +202,14 @@ export function resolveOptions(raw?: Record<string, unknown>, diag?: Diagnostics
   const s = process.env.OPENCODE_LOCAL_OFFLOAD_OPTIONS;
   if (s) {
     try {
-      env = JSON.parse(s);
+      const parsed: unknown = JSON.parse(s);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        env = parsed as Record<string, unknown>;
+      } else {
+        const msg = "OPENCODE_LOCAL_OFFLOAD_OPTIONS ignored: expected a JSON object";
+        if (diag) diag.envOptionsError = msg;
+        warn("resolveOptions", msg);
+      }
     } catch (e) {
       const msg = `OPENCODE_LOCAL_OFFLOAD_OPTIONS ignored: ${(e as Error)?.message ?? e}`;
       if (diag) diag.envOptionsError = msg;
@@ -210,7 +217,12 @@ export function resolveOptions(raw?: Record<string, unknown>, diag?: Diagnostics
     }
   }
   const merged = { ...DEFAULTS, ...env, ...(raw ?? {}) } as Options;
-  if (!Array.isArray(merged.readNudgeTiers) || merged.readNudgeTiers.length === 0) merged.readNudgeTiers = DEFAULTS.readNudgeTiers;
+  if (!Array.isArray(merged.readNudgeTiers)) {
+    merged.readNudgeTiers = DEFAULTS.readNudgeTiers;
+  } else {
+    const tiers = merged.readNudgeTiers.filter((t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0).sort((a, b) => a - b);
+    merged.readNudgeTiers = tiers.length > 0 ? tiers : DEFAULTS.readNudgeTiers;
+  }
   if (merged.primaryTools !== "all" && merged.primaryTools !== "tier1") merged.primaryTools = DEFAULTS.primaryTools;
   if (merged.offloadTools !== "all" && merged.offloadTools !== "recon") merged.offloadTools = DEFAULTS.offloadTools;
   return merged;
@@ -569,7 +581,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
         }
         if (!o.systemProtocol) return;
         const text = protocolText(o.mcp, o.offloadAgent, o.primaryTools, o.offloadTools);
-        if (system.some((s) => s.includes(PROTOCOL_MARKER))) return;
+        if (system.some((s) => typeof s === "string" && s.includes(PROTOCOL_MARKER))) return;
         // APPEND to the last existing system element, never push a new one. opencode folds
         // the system array into one message only when it holds MORE than two elements, so a
         // pushed element next to the usual single base prompt went out as TWO leading
@@ -621,7 +633,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
 
     "tool.definition": async (input, output) => {
       try {
-        if (input.toolID === "task" && !output.description.includes("OFFLOAD ROUTE:")) {
+        if (input?.toolID === "task" && typeof output?.description === "string" && !output.description.includes("OFFLOAD ROUTE:")) {
           output.description += taskDescriptionAddendum(o.offloadAgent, o.mcp, o.primaryTools, o.offloadTools);
         }
       } catch (e) {
@@ -687,14 +699,14 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
           const where = confirmed ? ` on the "${o.offloadAgent}" seat` : "";
           if (taskFailed(text)) {
             // Never stamp a failure with a success banner: say what happened and what to do.
-            output.output += `\n\n[local-offload] The rerouted leg FAILED${where} (see the error above). Re-run it on the default agent, or check that agent "${o.offloadAgent}" exists and its model is served.`;
+            output.output = `${text}\n\n[local-offload] The rerouted leg FAILED${where} (see the error above). Re-run it on the default agent, or check that agent "${o.offloadAgent}" exists and its model is served.`;
             log({ event: "task_reroute_failed", sid: input.sessionID, desc: String(input.args?.description ?? "").slice(0, 80) });
           } else if (taskEscalated(text)) {
-            output.output += confirmed
-              ? `\n\n[local-offload] This leg ran on the free local "${o.offloadAgent}" seat and reports it needs the primary agent for part of the work (web, writes, or a judgment call) — see its note above.`
-              : `\n\n[local-offload] This rerouted leg reports it needs the primary agent for part of the work (web, writes, or a judgment call) — see its note above.`;
+            output.output = confirmed
+              ? `${text}\n\n[local-offload] This leg ran on the free local "${o.offloadAgent}" seat and reports it needs the primary agent for part of the work (web, writes, or a judgment call) — see its note above.`
+              : `${text}\n\n[local-offload] This rerouted leg reports it needs the primary agent for part of the work (web, writes, or a judgment call) — see its note above.`;
           } else if (confirmed) {
-            output.output += `\n\n[local-offload] This leg ran on the free local "${o.offloadAgent}" seat (rerouted: read-only over local files).`;
+            output.output = `${text}\n\n[local-offload] This leg ran on the free local "${o.offloadAgent}" seat (rerouted: read-only over local files).`;
           }
           return;
         }
@@ -710,7 +722,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
           const note = delegateDigest(raw) ?? "[local-offload] could not verify placement: the delegate output did not parse as the harness result JSON — read results[].placement and summary.infrastructure yourself before trusting the answers.";
           // FIRST, not last: opencode head-truncates tool output past tool_output.max_bytes.
           if (parts) parts.unshift({ type: "text", text: note });
-          else output.output += `\n\n${note}`;
+          else output.output = `${String(output.output ?? "")}\n\n${note}`;
           return;
         }
         if (children.has(input.sessionID)) return; // subagent context: no meter, no nudge
@@ -727,7 +739,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
             o.primaryTools === "tier1"
               ? `hand them to task subagent_type "${o.offloadAgent}" with the NAMED files and one bounded question`
               : `${o.mcp}_offload_ask (cheapest — just a question plus the paths you were about to open), ${o.mcp}_agent_run for one leg that must find its own files, ${o.mcp}_agent_delegate route:"spread" for 2+, or task subagent_type "${o.offloadAgent}"`;
-          output.output += `\n\n[offload] ${s.reads} file reads this session, local-offload unused. Bounded read-and-reason legs (repo recon, doc sweep, log scan, classify/extract/OCR) run for free on the local seat: ${route}. Ignore if every read feeds your own judgment.`;
+          output.output = `${String(output.output ?? "")}\n\n[offload] ${s.reads} file reads this session, local-offload unused. Bounded read-and-reason legs (repo recon, doc sweep, log scan, classify/extract/OCR) run for free on the local seat: ${route}. Ignore if every read feeds your own judgment.`;
         }
       } catch (e) {
         warn("tool.execute.after hook", e);

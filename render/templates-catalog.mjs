@@ -966,8 +966,13 @@ export function gateFor({ kind, license, flux }) {
 
 function readWorkflow(templatesDir, name, io) {
   const file = `${name}.json`;
+  const root = normalizePath(templatesDir);
+  const target = joinPath(root, file);
+  if (!name || isAbsPath(name) || target === root || !target.startsWith(root.endsWith("/") ? root : `${root}/`)) {
+    return { workflow: null, error: `${file}: invalid template path (escapes templates directory)` };
+  }
   try {
-    return { workflow: JSON.parse(io.readText(joinPath(templatesDir, file))), error: null };
+    return { workflow: JSON.parse(io.readText(target)), error: null };
   } catch (e) {
     if (e instanceof SyntaxError) return { workflow: null, error: `${file}: invalid JSON (${e.message})` };
     return { workflow: null, error: `${file}: cannot read (${e?.code ?? e?.message ?? "unknown error"})` };
@@ -1259,8 +1264,23 @@ const OUTPUT_MODEL_DIRS = ["checkpoints", "clip", "vae", "diffusion_models", "lo
 
 function stripYamlComment(v) {
   const s = v.trim();
-  if (s.startsWith('"') || s.startsWith("'")) {
-    const end = s.indexOf(s[0], 1);
+  if (s.startsWith('"')) {
+    let end = -1;
+    for (let i = 1; i < s.length; i++) {
+      if (s[i] === "\\") { i++; continue; }
+      if (s[i] === '"') { end = i; break; }
+    }
+    return end < 0 ? s : s.slice(0, end + 1) + s.slice(end + 1).replace(/\s+#.*$/, "");
+  }
+  if (s.startsWith("'")) {
+    let end = -1;
+    for (let i = 1; i < s.length; i++) {
+      if (s[i] === "'") {
+        if (s[i + 1] === "'") { i++; continue; }
+        end = i;
+        break;
+      }
+    }
     return end < 0 ? s : s.slice(0, end + 1) + s.slice(end + 1).replace(/\s+#.*$/, "");
   }
   return s.replace(/(^|\s)#.*$/, "").trim();

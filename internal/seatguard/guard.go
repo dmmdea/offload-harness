@@ -265,7 +265,6 @@ func (g *Guard) residency(now time.Time) (Residency, error) {
 	if stamp == g.resStamp {
 		return g.res, g.resErr
 	}
-	g.resStamp = stamp
 	b, err := g.readConfig()
 	if err == nil {
 		g.res, err = ParseResidency(b)
@@ -275,6 +274,7 @@ func (g *Guard) residency(now time.Time) (Residency, error) {
 		g.warn(now, "config", "cascade seat guard: %v; while a vLLM seat is loaded every other model is treated as evicting it", g.resErr)
 		return g.res, g.resErr
 	}
+	g.resStamp = stamp
 	g.resErr = nil
 	return g.res, nil
 }

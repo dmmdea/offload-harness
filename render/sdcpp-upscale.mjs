@@ -68,7 +68,7 @@ export function targetSize(src, { width, height, scale }) {
 // buildResampleArgs: ffmpeg argv that writes ONE picture of exactly width x height (or, with no size,
 // a plain re-encode to the destination's format). Pure.
 export function buildResampleArgs({ input, dst, size, method = "lanczos" }) {
-  const flags = METHOD_TO_FFMPEG[method];
+  const flags = Object.hasOwn(METHOD_TO_FFMPEG, method) ? METHOD_TO_FFMPEG[method] : undefined;
   if (!flags) throw new Error(`--method must be one of ${Object.keys(METHOD_TO_FFMPEG).join("|")}, got ${JSON.stringify(method)}`);
   const vf = size ? ["-vf", `scale=${size.width}:${size.height}:flags=${flags}`] : [];
   return ["-hide_banner", "-loglevel", "error", "-y", "-i", input, ...vf, "-frames:v", "1", "-update", "1", dst];
@@ -110,7 +110,7 @@ async function main() {
     }
   }
   const method = flags.method || "lanczos";
-  if (!METHOD_TO_FFMPEG[method]) throw new Error(`--method must be one of ${Object.keys(METHOD_TO_FFMPEG).join("|")}, got ${JSON.stringify(method)}`);
+  if (!Object.hasOwn(METHOD_TO_FFMPEG, method)) throw new Error(`--method must be one of ${Object.keys(METHOD_TO_FFMPEG).join("|")}, got ${JSON.stringify(method)}`);
   const src = imageSize(readFileSync(input));
   if (!(src.width > 0 && src.height > 0)) throw new Error(`cannot read the size of ${input} (PNG, JPEG and WebP are read)`);
   const target = targetSize(src, { width: flags.width, height: flags.height, scale: flags.scale });

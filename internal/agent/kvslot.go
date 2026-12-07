@@ -257,13 +257,14 @@ func (l *Loop) kvAfterStep(ctx context.Context, bs *budgetState, comp Completion
 // kvToolWait is a save running beside one tool call.
 type kvToolWait struct {
 	done   chan KVSlotResult
+	sctx   context.Context
 	cancel context.CancelFunc
 }
 
 // kvToolWaitBegin starts the save around a tool call whose cap reaches the policy's floor, when the last prompt was big
 // enough to be worth a file. The save runs concurrently with the tool and is joined by kvToolWaitEnd.
 func (l *Loop) kvToolWaitBegin(ctx context.Context, bs *budgetState, call ToolCall, lastPrompt int) *kvToolWait {
-	if l.kvStore == nil || lastPrompt < l.kvPolicy.MinTokens {
+	if l.kvStore == nil || bs == nil || lastPrompt < l.kvPolicy.MinTokens {
 		return nil
 	}
 	t, ok := l.tools[call.Name]
@@ -286,7 +287,7 @@ func (l *Loop) kvToolWaitBegin(ctx context.Context, bs *budgetState, call ToolCa
 		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, kvToolWaitTimeout)
-	w := &kvToolWait{done: make(chan KVSlotResult, 1), cancel: cancel}
+	w := &kvToolWait{done: make(chan KVSlotResult, 1), sctx: sctx, cancel: cancel}
 	key, store := k.runKey, l.kvStore
 	go func() { w.done <- store.Save(sctx, key) }()
 	return w
@@ -298,8 +299,15 @@ func (l *Loop) kvToolWaitEnd(ctx context.Context, bs *budgetState, w *kvToolWait
 	if w == nil {
 		return
 	}
-	r := <-w.done // bounded by the save's own timeout
-	w.cancel()
+	defer w.cancel()
+	var r KVSlotResult
+	select {
+	case r = <-w.done: // bounded by the save's own timeout
+	case <-ctx.Done():
+		return
+	case <-w.sctx.Done():
+		return
+	}
 	k := &bs.kv
 	if !r.OK {
 		return

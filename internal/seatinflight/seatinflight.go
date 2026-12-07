@@ -177,12 +177,15 @@ func Count(d string, now time.Time, alive func(pid int) bool) map[string]int {
 			continue
 		}
 		path := filepath.Join(d, e.Name())
-		raw, err := os.ReadFile(path)
+		raw, err := gpulease.ReadSharedFile(path)
 		if err != nil {
 			continue
 		}
 		var m marker
 		if json.Unmarshal(raw, &m) != nil || m.Model == "" {
+			if info, serr := e.Info(); serr == nil && now.Sub(info.ModTime()) > MaxAge {
+				_ = os.Remove(path)
+			}
 			continue
 		}
 		if now.Sub(time.UnixMilli(m.Started)) > MaxAge || (alive != nil && !alive(m.PID)) {

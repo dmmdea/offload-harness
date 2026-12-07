@@ -3,6 +3,7 @@ package agent
 import (
 	"math"
 	"sort"
+	"sync"
 )
 
 // tokencal.go — online calibration of the compaction budget against the
@@ -86,6 +87,7 @@ const (
 type calObs struct{ est, real float64 }
 
 type TokenCalibrator struct {
+	mu   sync.Mutex
 	obs  []calObs // sliding window, oldest first
 	seen int
 }
@@ -97,15 +99,22 @@ func (c *TokenCalibrator) Observe(est, real int) {
 	if est <= 0 || real <= 0 {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.seen++
 	c.obs = append(c.obs, calObs{float64(est), float64(real)})
 	if len(c.obs) > calKeep {
-		c.obs = c.obs[len(c.obs)-calKeep:]
+		copy(c.obs, c.obs[len(c.obs)-calKeep:])
+		c.obs = c.obs[:calKeep]
 	}
 }
 
 // Observations reports how many usable samples the calibrator currently holds.
-func (c *TokenCalibrator) Observations() int { return len(c.obs) }
+func (c *TokenCalibrator) Observations() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.obs)
+}
 
 // Fit returns the current (slope, intercept, ok) using a ROBUST median fit
 // (Theil–Sen): the slope is the median of pairwise slopes, the intercept the
@@ -122,13 +131,17 @@ func (c *TokenCalibrator) Observations() int { return len(c.obs) }
 // ok is false until the data can actually support a two-term fit; callers then
 // leave the budget untouched rather than acting on a guess.
 func (c *TokenCalibrator) Fit() (slope, intercept float64, ok bool) {
+	c.mu.Lock()
 	if len(c.obs) < calMinObs {
+		c.mu.Unlock()
 		return 0, 0, false
 	}
+	obs := append([]calObs(nil), c.obs...)
+	c.mu.Unlock()
 	var slopes []float64
-	for i := 0; i < len(c.obs); i++ {
-		for j := i + 1; j < len(c.obs); j++ {
-			a, b := c.obs[i], c.obs[j]
+	for i := 0; i < len(obs); i++ {
+		for j := i + 1; j < len(obs); j++ {
+			a, b := obs[i], obs[j]
 			spread := b.est - a.est
 			if spread < 0 {
 				spread = -spread
@@ -157,8 +170,8 @@ func (c *TokenCalibrator) Fit() (slope, intercept float64, ok bool) {
 	if slope > calMaxSlope {
 		slope = calMaxSlope
 	}
-	residuals := make([]float64, 0, len(c.obs))
-	for _, o := range c.obs {
+	residuals := make([]float64, 0, len(obs))
+	for _, o := range obs {
 		residuals = append(residuals, o.real-slope*o.est)
 	}
 	intercept = medianOf(residuals)

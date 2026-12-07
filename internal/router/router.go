@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/dmmdea/offload-harness/internal/core"
@@ -40,8 +41,21 @@ type Model struct {
 	tasks map[string]taskWeights
 }
 
-// Load reads router-weights.json from path. Returns nil if the file is absent
-// or cannot be parsed (caller should treat nil as "no routing preference").
+func validTaskWeights(tw taskWeights) bool {
+	if len(tw.Weights) != len(tw.Features)+1 {
+		return false
+	}
+	for _, w := range tw.Weights {
+		if math.IsNaN(w) || math.IsInf(w, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// Load reads router-weights.json from path. Returns nil if the file is absent,
+// cannot be parsed, or contains no valid task weights (caller treats nil as
+// "no routing preference").
 func Load(path string) *Model {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -51,7 +65,13 @@ func Load(path string) *Model {
 	if json.Unmarshal(data, &wf) != nil {
 		return nil
 	}
-	return &Model{tasks: wf.Tasks}
+	valid := make(map[string]taskWeights, len(wf.Tasks))
+	for k, tw := range wf.Tasks {
+		if validTaskWeights(tw) {
+			valid[k] = tw
+		}
+	}
+	return &Model{tasks: valid}
 }
 
 // PreferLargerEntry returns true when the model predicts that P(accept at
@@ -83,6 +103,9 @@ func (m *Model) HasTask(task string) bool {
 
 // predict returns P(accept at E2B) for one feature vector.
 func predict(tw taskWeights, feat map[string]float64) float64 {
+	if !validTaskWeights(tw) {
+		return 0.5
+	}
 	z := 0.0
 	for i, name := range tw.Features {
 		v := feat[name]
@@ -165,8 +188,8 @@ func Train(ledgerPath, labelsPath, outPath, entryTier string) (string, error) {
 			continue
 		}
 
-		// Collect ordered feature names from the first row that has data.
-		featNames := featOrder(rows[0].feat)
+		// Collect deterministic ordered feature names across all rows for this task.
+		featNames := featOrderRows(rows)
 
 		// Compute per-feature mean and std.
 		means, stds := computeStats(rows, featNames)
@@ -256,10 +279,21 @@ func readLedger(path string) ([]ledger.Entry, error) {
 	return kept, nil
 }
 
+// featOrderRows returns a deterministic sorted list of feature names across all rows.
+func featOrderRows(rows []row) []string {
+	union := make(map[string]float64)
+	for _, r := range rows {
+		for k := range r.feat {
+			union[k] = 0
+		}
+	}
+	return featOrder(union)
+}
+
 // featOrder returns a deterministic sorted list of feature names.
 func featOrder(feat map[string]float64) []string {
 	known := []string{"len_chars", "n_words", "n_numbers", "n_caps", "has_code", "has_url"}
-	// Include only keys that exist in the sample feat map; append any extras.
+	// Include only keys that exist in the sample feat map; append any extras sorted.
 	present := map[string]bool{}
 	for k := range feat {
 		present[k] = true
@@ -272,6 +306,7 @@ func featOrder(feat map[string]float64) []string {
 	}
 	// Any additional keys not in the canonical list, except the ledger markers (recorded
 	// conditions that featurize never emits at inference; a weight on one would read 0 live).
+	var extras []string
 	for k := range feat {
 		if core.IsLedgerMarker(k) {
 			continue
@@ -284,10 +319,11 @@ func featOrder(feat map[string]float64) []string {
 			}
 		}
 		if !inKnown {
-			out = append(out, k)
+			extras = append(extras, k)
 		}
 	}
-	return out
+	sort.Strings(extras)
+	return append(out, extras...)
 }
 
 func computeStats(rows []row, names []string) (means, stds map[string]float64) {

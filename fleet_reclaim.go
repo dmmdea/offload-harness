@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -42,7 +43,11 @@ import (
 // `gpu reserve --unload-seat` and render/gpu-lock.mjs keep resident: the memory
 // authority never yields. Reclaim keeps the same set (memoryStackMember).
 func oursLoaded(cfg config.Config) (loaded bool, ok bool) {
-	swapLoaded, swapOK := llamaSwapHasSwappable(cfg.Endpoint, memoryStackMember(cfg))
+	return oursLoadedWith(cfg, nil)
+}
+
+func oursLoadedWith(cfg config.Config, client *llamaswap.Client) (loaded bool, ok bool) {
+	swapLoaded, swapOK := llamaSwapHasSwappableWith(client, cfg.Endpoint, memoryStackMember(cfg))
 	leaseHeld := gpuLeaseHeld(cfg)
 	switch {
 	case leaseHeld:
@@ -72,9 +77,16 @@ func oursLoaded(cfg config.Config) (loaded bool, ok bool) {
 // Matching is by the canonical id, which is exactly what /running reports and what
 // the YAML keys each seat by.
 func llamaSwapHasSwappable(endpoint string, inStack func(string) bool) (bool, bool) {
-	c, err := swapclient.New(endpoint, 3*time.Second)
-	if err != nil {
-		return false, false
+	return llamaSwapHasSwappableWith(nil, endpoint, inStack)
+}
+
+func llamaSwapHasSwappableWith(c *llamaswap.Client, endpoint string, inStack func(string) bool) (bool, bool) {
+	if c == nil {
+		var err error
+		c, err = swapclient.New(endpoint, 3*time.Second)
+		if err != nil {
+			return false, false
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -155,15 +167,24 @@ func gpuLeaseHeld(cfg config.Config) bool {
 // purpose: the handler must never block on an HTTP call to llama-swap.
 func startReclaimTracking(ctx context.Context, cfg config.Config, snapshot func() (fleetnode.Snapshot, bool), every time.Duration) func(freeGiB, totalGiB float64) fleetnode.ReclaimVerdict {
 	tracker := &fleetnode.BaselineTracker{}
+	var mu sync.Mutex
 	var lastLoaded, lastOK = false, false
+	// Reuse one llama-swap client across ticks instead of allocating a fresh HTTP
+	// client/transport every 5 s.
+	swapClient, _ := swapclient.New(cfg.Endpoint, 3*time.Second)
 
 	observe := func() {
 		snap, have := snapshot()
 		if !have {
 			return
 		}
-		loaded, ok := oursLoaded(cfg)
+		if swapClient == nil {
+			swapClient, _ = swapclient.New(cfg.Endpoint, 3*time.Second)
+		}
+		loaded, ok := oursLoadedWith(cfg, swapClient)
+		mu.Lock()
 		lastLoaded, lastOK = loaded, ok
+		mu.Unlock()
 		if !ok {
 			return // cannot tell: never record a baseline on a guess
 		}
@@ -184,11 +205,14 @@ func startReclaimTracking(ctx context.Context, cfg config.Config, snapshot func(
 	}()
 
 	return func(freeGiB, totalGiB float64) fleetnode.ReclaimVerdict {
-		if !lastOK {
+		mu.Lock()
+		loaded, ok := lastLoaded, lastOK
+		mu.Unlock()
+		if !ok {
 			return fleetnode.ReclaimVerdict{
 				Source: "unknown: could not determine whether this harness holds GPU memory (llama-swap unreachable and no lease readable)",
 			}
 		}
-		return tracker.Verdict(totalGiB-freeGiB, lastLoaded)
+		return tracker.Verdict(totalGiB-freeGiB, loaded)
 	}
 }

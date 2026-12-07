@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	seccomp "github.com/elastic/go-seccomp-bpf"
@@ -120,10 +121,13 @@ func probeUserNamespaces() string {
 			if fi, err := os.Stat(bin); err != nil || !fi.Mode().IsRegular() {
 				continue
 			}
-			cmd := exec.Command(bin)
+			pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(pctx, bin)
 			cmd.Env = []string{}
 			cmd.SysProcAttr = cageSysProcAttr()
-			if err := cmd.Run(); err != nil {
+			err := cmd.Run()
+			cancel()
+			if err != nil {
 				why := fmt.Sprintf("the cage's namespaces cannot be created here (%v)", err)
 				if b, e := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); e == nil && strings.TrimSpace(string(b)) == "1" {
 					why += "; kernel.apparmor_restrict_unprivileged_userns=1 refuses a user namespace to a binary no AppArmor profile allows"
