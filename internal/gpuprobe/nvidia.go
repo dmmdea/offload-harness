@@ -708,6 +708,11 @@ func smiArgs(withAttached bool) []string {
 	return smiQueryArgsNoAttached
 }
 
+// NvidiaSmiPath resolves the nvidia-smi executable from PATH first and, on
+// Windows, falls back to C:\Windows\System32\nvidia-smi.exe for service/task
+// principals whose PATH omits the driver drop.
+func NvidiaSmiPath() (string, error) { return nvidiaSmiPath() }
+
 // nvidiaSmiPath resolves the binary: PATH, then the Windows driver drop.
 func nvidiaSmiPath() (string, error) {
 	if p, err := exec.LookPath("nvidia-smi"); err == nil {

@@ -45,8 +45,9 @@
 // told about, a widget layout that does not add up, an input type it has no rule for, a bypassed node whose outputs cannot be
 // paired with its inputs: each is a refusal with a code, the details that locate it, and no graph. What it cannot check it says
 // so: a ComfyUI version given with no minimum to compare it with is a warning (version_check_skipped), never a silent pass.
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Refusals
@@ -910,7 +911,22 @@ export function main(argv) {
 }
 
 // Run as a program: `node render/template-to-graph.mjs ...`. Merely importing this file runs nothing.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+// Self-contained entrypoint guard (this module imports only node: builtins).
+function isDirectEntry() {
+  if (!process.argv[1] || process.argv[1] === "-") return false;
+  try {
+    const canon = (p) => {
+      const abs = resolve(p);
+      let r = abs;
+      try { r = realpathSync(abs); } catch { r = abs; }
+      return process.platform === "win32" ? r.toLowerCase() : r;
+    };
+    return canon(fileURLToPath(import.meta.url)) === canon(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+if (isDirectEntry()) {
   const { code, out } = main(process.argv.slice(2));
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   process.exitCode = code;

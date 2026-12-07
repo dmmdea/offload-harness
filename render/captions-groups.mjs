@@ -37,7 +37,7 @@
 // and the pace, the word count and the break rules below all count those merged words. A segment without
 // words is spread over its span by character weight.
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { writeFileAtomic } from "./atomic-out.mjs";
 
 export const PACES = Object.freeze({
@@ -327,6 +327,6 @@ export function main(argv = process.argv.slice(2), { stdout = process.stdout, st
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   process.exitCode = main();
 }

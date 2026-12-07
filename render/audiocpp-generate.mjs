@@ -48,7 +48,7 @@
 // required up front (FFMPEG_UNAVAILABLE, before the lease): audio nobody can verify is not a usable result.
 import { existsSync, copyFileSync, rmSync } from "node:fs";
 import { join, extname } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
 import {
   resolveFfmpeg, resolveFfprobe, measure, assessDeadAir, durationSec, LOUDNESS_TARGET_LUFS, TRUE_PEAK_TARGET_DBTP,
@@ -309,7 +309,7 @@ async function main() {
 }
 
 // Run only as the main module — importing this file (tests) has no side effects.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   main().catch((e) => {
     failAndExit("AUDIOCPP", e);
   });

@@ -38,7 +38,7 @@
 // qwen-image-2.1 family before this script ever runs, so no family check happens here.
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { writeFileAtomic, partialSibling, commitPartial } from "./atomic-out.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
 import { leaseBeat } from "./lease-progress.mjs";
@@ -316,7 +316,7 @@ async function main() {
 }
 
 // Run only as the main module — importing this file (tests) has no side effects.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   main().catch((e) => {
     console.error("SDCPP FAILED:", e.message);
     process.exit(1);

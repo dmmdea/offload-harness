@@ -52,9 +52,9 @@ import (
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
 	"github.com/dmmdea/offload-harness/internal/delegate"
+	"github.com/dmmdea/offload-harness/internal/fleetclient"
 	"github.com/dmmdea/offload-harness/internal/lanehold"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
-	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
 	"github.com/dmmdea/offload-harness/internal/rosterprobe"
 	"github.com/dmmdea/offload-harness/internal/sttclient"
@@ -102,7 +102,7 @@ const (
 // (never-cloud, ADR 0001), enforced at dial time. It carries no client-level Timeout on purpose: a
 // transcription is waited on for up to stt_request_timeout_sec, so every request bounds itself with
 // its own context.
-var HTTPClient = &http.Client{Transport: netguard.SafeTransport(nil), CheckRedirect: rosterprobe.NoRedirect}
+var HTTPClient = fleetclient.NewHTTPClient(0)
 
 // localBusy is the auto route's trigger: would the local whisper request be held at the upstream fence
 // right now. It reads the same thing the request itself will meet (modelaffinity.WouldBlockUpstream),
@@ -841,7 +841,11 @@ func checkSegments(segs []sttclient.Segment) string {
 func fetchSegments(ctx context.Context, cfg config.Config, base, name string) ([]sttclient.Segment, error) {
 	fctx, cancel := context.WithTimeout(ctx, pollTimeout*3)
 	defer cancel()
-	req, err := http.NewRequestWithContext(fctx, http.MethodGet, base+"/fleet/media/"+name, nil)
+	u, err := fleetclient.MediaURL(base, name)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -866,10 +870,15 @@ func fetchSegments(ctx context.Context, cfg config.Config, base, name string) ([
 }
 
 // nodeFileBase is the bare file name of a path on the node, whatever separators its OS spells ("" when
-// the path ends in one). Only this ever reaches the node's media route.
+// the path ends in one or is "." / ".."). Only this ever reaches the node's media route (which also
+// validates and URL-escapes it via fleetclient.MediaURL).
 func nodeFileBase(p string) string {
 	i := strings.LastIndexAny(p, `/\`)
-	return p[i+1:]
+	base := p[i+1:]
+	if base == "." || base == ".." {
+		return ""
+	}
+	return base
 }
 
 // outputBase is <media_dir>/<sanitized source stem>-<8 hex of the recording's content and model>, the
@@ -924,41 +933,13 @@ func paramStr(p map[string]any, k string) string {
 }
 
 func getJSON[T any](ctx context.Context, cfg config.Config, url string) (T, error) {
-	var zero T
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return zero, err
-	}
-	auth(cfg, req)
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return zero, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if err != nil {
-		return zero, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("GET %s: status %d: %s", url, resp.StatusCode, truncate(body))
-	}
-	var v T
-	if err := json.Unmarshal(body, &v); err != nil {
-		return zero, fmt.Errorf("GET %s: not JSON: %w", url, err)
-	}
-	return v, nil
+	return fleetclient.GetJSON[T](ctx, HTTPClient, cfg.FleetAuthToken, url, maxBody)
 }
 
 func auth(cfg config.Config, req *http.Request) {
-	if cfg.FleetAuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.FleetAuthToken)
-	}
+	fleetclient.ApplyAuth(cfg.FleetAuthToken, req)
 }
 
 func truncate(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 256 {
-		return s[:256] + "…"
-	}
-	return s
+	return fleetclient.TruncateBody(b, 256)
 }

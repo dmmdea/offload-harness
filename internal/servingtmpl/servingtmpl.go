@@ -645,7 +645,8 @@ func Render(tmpl string, p Params) (string, error) {
 		return "", fmt.Errorf("heavy/utility card set (%q/%q) but the target serving template pins no card roles "+
 			"(it carries neither %s nor %s): only a two-card pinned template takes them", p.HeavyCard, p.UtilityCard, tokenHeavyCard, tokenUtilityCard)
 	}
-	for from, to := range map[string]string{
+	// Apply token replacements in deterministic sorted key order.
+	repls := map[string]string{
 		"__E4B_LEAD__":             e4bLead,
 		"__E4B_AND__":              e4bAnd,
 		"__EG2_AND__":              eg2and,
@@ -676,8 +677,24 @@ func Render(tmpl string, p Params) (string, error) {
 		"__SLOT_SAVE__":            p.slotSaveFlag(),
 		tokenHeavyCard:             heavyCard,
 		tokenUtilityCard:           utilityCard,
-	} {
-		out = strings.ReplaceAll(out, from, to)
+	}
+	// Remember tokens that existed in the template before substituting user paths so a
+	// legitimate user path containing "__UPPER__" is not misread as an unresolved token.
+	userPathTokens := map[string]bool{}
+	for _, userVal := range []string{p.LlamaBin, p.AltCPULlamaBin, p.EG2LlamaBin, p.ModelsDir, p.Home, p.RknpuHome} {
+		for _, tok := range tokenRe.FindAllString(userVal, -1) {
+			if !strings.Contains(tmpl, tok) {
+				userPathTokens[tok] = true
+			}
+		}
+	}
+	replKeys := make([]string, 0, len(repls))
+	for k := range repls {
+		replKeys = append(replKeys, k)
+	}
+	sort.Strings(replKeys)
+	for _, from := range replKeys {
+		out = strings.ReplaceAll(out, from, repls[from])
 	}
 	// A set made only of seats (a template with no model of its own, like rk3588's)
 	// renders as `" | seat"`: the seat fragment carries its own leading operator because
@@ -689,8 +706,14 @@ func Render(tmpl string, p Params) (string, error) {
 	}
 	// A leftover token would start a server with a literal "__CTX__" argument, which
 	// fails looking like a model problem. Refuse instead, naming what is unresolved.
-	if left := uniqueTokens(out); len(left) > 0 {
-		return "", fmt.Errorf("unresolved template token(s) after rendering: %s", strings.Join(left, ", "))
+	var unresolved []string
+	for _, tok := range uniqueTokens(out) {
+		if !userPathTokens[tok] {
+			unresolved = append(unresolved, tok)
+		}
+	}
+	if len(unresolved) > 0 {
+		return "", fmt.Errorf("unresolved template token(s) after rendering: %s", strings.Join(unresolved, ", "))
 	}
 	// A template may leave every model to the tier's seats (rk3588's does); a render that
 	// still serves nothing would start a node that answers no model, so refuse it.

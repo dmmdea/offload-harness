@@ -51,7 +51,7 @@
 // and remove the temp dir (installLifecycle).
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
 import { resolveFfmpeg } from "./audio-qa.mjs";
 import {
@@ -193,7 +193,7 @@ async function main() {
 }
 
 // Run only as the main module — importing this file (tests) has no side effects.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   main().catch((e) => {
     failAndExit("SDCPP VIDEO", e);
   });

@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 )
 
 // Violation is one broken rule in one place of a serving config.
@@ -38,8 +39,9 @@ func (v Violation) String() string { return fmt.Sprintf("%s (%s): %s", v.Rule, v
 const TTLRequired = 300
 
 var (
-	nglZeroRe = regexp.MustCompile(`(?:^|\s)(?:-ngl|--n-gpu-layers|--gpu-layers)\s+0(?:\s|$)`)
-	cvdEmpty  = regexp.MustCompile(`(?m)CUDA_VISIBLE_DEVICES=(?:\s*$|["']\s*["'])`)
+	nglZeroRe    = regexp.MustCompile(`(?:^|\s)(?:-ngl|--n-gpu-layers|--gpu-layers)(?:\s+|=)0(?:\s|$)`)
+	nglZeroEnvRe = regexp.MustCompile(`(?:^|[\s,\["'])LLAMA_ARG_N_GPU_LAYERS=["']?0["']?(?:$|[\s,\]])`)
+	cvdEmpty     = regexp.MustCompile(`(?m)CUDA_VISIBLE_DEVICES=(?:\s*$|["']\s*["'])`)
 )
 
 // Audit checks one llama-swap config (a template or a live file) against the
@@ -47,10 +49,17 @@ var (
 // does not parse is a single violation of rule "yaml".
 func Audit(text string) []Violation {
 	var doc struct {
-		Models map[string]map[string]any `yaml:"models"`
-		Groups map[string]map[string]any `yaml:"groups"`
-		Hooks  map[string]any            `yaml:"hooks"`
-		Macros any                       `yaml:"macros"`
+		Models  map[string]map[string]any `yaml:"models"`
+		Groups  map[string]map[string]any `yaml:"groups"`
+		Hooks   map[string]any            `yaml:"hooks"`
+		Macros  any                       `yaml:"macros"`
+		Routing struct {
+			Router struct {
+				Settings struct {
+					Groups map[string]map[string]any `yaml:"groups"`
+				} `yaml:"settings"`
+			} `yaml:"router"`
+		} `yaml:"routing"`
 	}
 	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
 		return []Violation{{Rule: "yaml", Where: "top-level", Text: "not parseable YAML: " + err.Error()}}
@@ -78,10 +87,11 @@ func Audit(text string) []Violation {
 		// the rules read: a flag placed in `macros:` is run by every entry that references it.
 		cmd, _ := m["cmd"].(string)
 		cmd = expandMacros(cmd, macros)
-		if cmd != "" && nglZeroRe.MatchString(cmd) {
-			add("ngl0", name, "cmd runs the model on the CPU (-ngl 0 / --n-gpu-layers 0): INV-1, the cards do the inference")
+		env := expandMacros(flatEnv(m["env"]), macros)
+		if (cmd != "" && (nglZeroRe.MatchString(cmd) || nglZeroEnvRe.MatchString(cmd))) || nglZeroEnvRe.MatchString(env) {
+			add("ngl0", name, "cmd runs the model on the CPU (-ngl 0 / --n-gpu-layers 0 / LLAMA_ARG_N_GPU_LAYERS=0): INV-1, the cards do the inference")
 		}
-		if cvdEmpty.MatchString(expandMacros(flatEnv(m["env"]), macros)) {
+		if cvdEmpty.MatchString(env) {
 			add("cvd-empty", name, "env sets CUDA_VISIBLE_DEVICES to nothing — a CPU-only process (INV-1)")
 		}
 		if cmd != "" && cvdEmpty.MatchString(cmd) {
@@ -89,6 +99,11 @@ func Audit(text string) []Violation {
 		}
 	}
 	for name, g := range doc.Groups {
+		if p, ok := g["persistent"].(bool); ok && p {
+			add("persistent", name, "group is persistent — its members never unload (INV-2)")
+		}
+	}
+	for name, g := range doc.Routing.Router.Settings.Groups {
 		if p, ok := g["persistent"].(bool); ok && p {
 			add("persistent", name, "group is persistent — its members never unload (INV-2)")
 		}
@@ -388,14 +403,6 @@ func AuditCPUMoE(text string) []Violation {
 	return out
 }
 
-var (
-	// cvdValueRe matches a CUDA_VISIBLE_DEVICES assignment and captures its value, bare or quoted.
-	cvdValueRe = regexp.MustCompile(`(?:^|[\s,\["'])CUDA_VISIBLE_DEVICES=(?:"([^"]*)"|'([^']*)'|([^\s"']*))`)
-	// cudaOrderPCIRe matches CUDA_DEVICE_ORDER=PCI_BUS_ID, the setting that makes a CUDA index the
-	// nvidia-smi index (CUDA's own default order is fastest-first).
-	cudaOrderPCIRe = regexp.MustCompile(`(?:^|[\s,\["'])CUDA_DEVICE_ORDER=["']?PCI_BUS_ID\b`)
-)
-
 // entryPin is the device pin in force for one entry: its CUDA_VISIBLE_DEVICES value, and whether the
 // entry orders CUDA's devices by PCI bus id.
 type entryPin struct {
@@ -408,22 +415,21 @@ type entryPin struct {
 func pinOf(m map[string]any, macros map[string]string) (entryPin, bool) {
 	cmd, _ := m["cmd"].(string)
 	cmd = expandMacros(cmd, macros)
-	env := expandMacros(flatEnv(m["env"]), macros)
-	last := func(s string) (string, bool) {
-		v, found := "", false
-		for _, mm := range cvdValueRe.FindAllStringSubmatch(s, -1) {
-			v, found = mm[1]+mm[2]+mm[3], true
+	var envList []string
+	switch e := m["env"].(type) {
+	case []any:
+		envList = make([]string, 0, len(e))
+		for _, x := range e {
+			envList = append(envList, expandMacros(fmt.Sprint(x), macros))
 		}
-		return v, found
+	case string:
+		envList = []string{expandMacros(e, macros)}
 	}
-	v, ok := last(cmd)
-	if !ok {
-		v, ok = last(env)
-	}
+	v, ok, pci := servingcfg.ExtractCUDAVisibleDevices(envList, cmd)
 	if !ok {
 		return entryPin{}, false
 	}
-	return entryPin{value: v, pci: cudaOrderPCIRe.MatchString(env) || cudaOrderPCIRe.MatchString(cmd)}, true
+	return entryPin{value: v, pci: pci}, true
 }
 
 // pinTokens splits a CUDA_VISIBLE_DEVICES value into its plain indices, its GPU UUIDs, and the tokens

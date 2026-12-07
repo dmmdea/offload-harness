@@ -51,7 +51,8 @@
 // skipped. Read-only on the templates; `record` writes only the manifest.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { writeFileAtomic } from "./atomic-out.mjs";
 import { joinPath, locateTemplates, nodeIo, readPackageVersions } from "./templates-catalog.mjs";
 import { BUILDER_SPECS, NOT_TEMPLATE_DERIVED } from "./builder-drift-specs.mjs";
@@ -635,6 +636,6 @@ export async function main(argv, { out = (s) => process.stdout.write(s), err = (
   return 2;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 2; });
 }

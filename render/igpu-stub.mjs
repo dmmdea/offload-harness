@@ -34,7 +34,8 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL, fileURLToPath } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { deflateSync } from "node:zlib";
 
 const self = fileURLToPath(import.meta.url);
@@ -296,4 +297,4 @@ function runAsEngine() {
   process.exitCode = spec.exit ?? 0;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) runAsEngine();
+if (isMainModule(import.meta.url)) runAsEngine();
