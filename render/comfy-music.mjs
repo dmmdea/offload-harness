@@ -31,6 +31,7 @@
 //                                      # (render/multicard-recipes.json row acestep/xl-turbo-bf16; docs/systems/media-generation.md, "Card-only music"); flags spelled `--flag value`
 import { readFileSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { writeFileAtomic, commitPartial, discardPartial } from "./atomic-out.mjs";
 import { withGpuSlot } from "./gpu-lock.mjs";
 import { assertGraphClasses } from "./refused-node-classes.mjs";
@@ -288,6 +289,6 @@ async function main() {
 }
 
 // Run only as the CLI entrypoint (argv[1] is this file); a test `import` skips this.
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   main().catch((e) => { console.error("MUSIC GEN FAILED:", e.message); const cl = comfyUnusableClassLine(e); if (cl) console.error(cl); process.exit(1); });
 }

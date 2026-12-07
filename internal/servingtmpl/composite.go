@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/dmmdea/offload-harness/internal/config"
+	"github.com/dmmdea/offload-harness/internal/servingcfg"
 )
 
 // CompositeDecl is what the tier DECLARES: its id, the tiers it composes, the
@@ -186,27 +187,17 @@ func CheckComposite(rendered string, decl CompositeDecl, composed []ComposedTier
 		decl.Tier, strings.Join(decl.Composes, ", "), strings.Join(problems, "\n  - "))
 }
 
-// cudaDevicesRe captures the value of a CUDA_VISIBLE_DEVICES assignment: CUDA indices ("0,2") or
-// GPU UUIDs ("GPU-…,GPU-…", the form a box that pins by UUID renders, and the one the template's
-// own header tells an operator to substitute when the cards move). Reading only digits made a
-// UUID-pinned entry read as one that pins nothing.
-var cudaDevicesRe = regexp.MustCompile(`CUDA_VISIBLE_DEVICES=([0-9A-Za-z,_-]*)`)
-
-// cudaDevicesOf reads a rendered entry's device pin from its env list first and
-// its cmd second (a seat wrapper may export the variable inline). "" = the
+// cudaDevicesOf reads a rendered entry's device pin using the canonical quote-aware,
+// last-wins CUDA_VISIBLE_DEVICES parser (servingcfg.ExtractCUDAVisibleDevices). "" = the
 // entry pins nothing, which for a layer seat is itself a finding: an unpinned
 // seat runs wherever CUDA orders the cards that boot, and this board reorders
 // them on power loss.
 func cudaDevicesOf(env []string, cmd string) string {
-	for _, e := range env {
-		if m := cudaDevicesRe.FindStringSubmatch(e); m != nil {
-			return m[1]
-		}
+	v, ok, _ := servingcfg.ExtractCUDAVisibleDevices(env, cmd)
+	if !ok {
+		return ""
 	}
-	if m := cudaDevicesRe.FindStringSubmatch(cmd); m != nil {
-		return m[1]
-	}
-	return ""
+	return v
 }
 
 // comparePins compares a rendered CUDA_VISIBLE_DEVICES list with a declared seat pin.

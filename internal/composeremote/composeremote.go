@@ -29,9 +29,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -40,7 +38,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/composebundle"
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
-	"github.com/dmmdea/offload-harness/internal/netguard"
+	"github.com/dmmdea/offload-harness/internal/fleetclient"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
 	"github.com/dmmdea/offload-harness/internal/rosterprobe"
 )
@@ -74,7 +72,7 @@ const (
 
 // HTTPClient is the transport every request uses; tests swap it. netguard.SafeTransport limits the lane to
 // loopback and the operator's tailnet at dial time (never cloud, ADR 0001).
-var HTTPClient = &http.Client{Transport: netguard.SafeTransport(nil), CheckRedirect: rosterprobe.NoRedirect}
+var HTTPClient = fleetclient.NewHTTPClient(0)
 
 // Runner runs one request in-process; *pipeline.Pipeline satisfies it.
 type Runner interface {
@@ -495,83 +493,27 @@ func fetchOutputs(ctx context.Context, cfg config.Config, base string, data json
 // node's, but the name becomes a file in this machine's media dir, so it must be a plain name: never
 // ".", "..", a root, or a name with a colon (a drive or an NTFS stream).
 func nodeName(p string) (string, error) {
-	n := path.Base(strings.ReplaceAll(p, `\`, "/"))
-	if n == "." || n == ".." || n == "/" || strings.ContainsAny(n, ":\x00") {
-		return "", fmt.Errorf("the node named an output %q that is not a plain file name", p)
-	}
-	return n, nil
+	return fleetclient.CleanMediaName(p)
 }
 
 func download(ctx context.Context, cfg config.Config, base, name, dst string) error {
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(fctx, http.MethodGet, base+"/fleet/media/"+url.PathEscape(name), nil)
+	u, err := fleetclient.MediaURL(base, name)
 	if err != nil {
 		return err
 	}
-	auth(cfg, req)
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", name, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("GET %s: status %d: %s", name, resp.StatusCode, truncate(b))
-	}
-	tmp := dst + ".part"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("GET %s: %w", name, err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return fleetclient.DownloadFile(fctx, HTTPClient, cfg.FleetAuthToken, u, name, dst, fleetclient.DefaultMaxDownloadBytes)
 }
 
 func getJSON[T any](ctx context.Context, cfg config.Config, u string) (T, error) {
-	var zero T
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return zero, err
-	}
-	auth(cfg, req)
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return zero, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if err != nil {
-		return zero, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("GET %s: status %d: %s", u, resp.StatusCode, truncate(body))
-	}
-	var v T
-	if err := json.Unmarshal(body, &v); err != nil {
-		return zero, fmt.Errorf("GET %s: not JSON: %w", u, err)
-	}
-	return v, nil
+	return fleetclient.GetJSON[T](ctx, HTTPClient, cfg.FleetAuthToken, u, maxBody)
 }
 
 func auth(cfg config.Config, req *http.Request) {
-	if cfg.FleetAuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.FleetAuthToken)
-	}
+	fleetclient.ApplyAuth(cfg.FleetAuthToken, req)
 }
 
 func truncate(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 300 {
-		return s[:300] + "…"
-	}
-	return s
+	return fleetclient.TruncateBody(b, 300)
 }

@@ -37,7 +37,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { tmpdir } from "node:os";
 import { copyAtomic } from "./atomic-out.mjs";
 
@@ -1129,7 +1130,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   let dying = false;
   const onSig = (code) => () => {
     if (dying) return;

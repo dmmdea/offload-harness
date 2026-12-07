@@ -111,7 +111,7 @@ var gatedRouteFiles = map[string]struct {
 	"internal/llamaclient/client.go":  {"every send goes through sendWithSeatWait, which takes modelaffinity.Admit / AdmitOffBox first", true},
 	"internal/agent/client.go":        {"Chat takes modelaffinity.Admit before its request goes out", true},
 	"internal/config/config.go":       {"the CompletionPath default, consumed only by llamaclient (gated above)", false},
-	"internal/pipeline/agenttask.go":  {"repackClient hands the path to llamaclient (gated above)", false},
+	"internal/pipeline/agenttask_repack.go": {"repackClient hands the path to llamaclient (gated above)", false},
 	"internal/sttclient/sttclient.go": {"an /upstream subpath handed to modelaffinity.Call, which waits in AwaitUpstream", false},
 	"internal/ttsclient/ttsclient.go": {"tts_endpoint is a separate OpenAI-shaped speech server that owns its GPU, never llama-swap (ttsclient package doc)", false},
 	"cmd/local-agent/serve.go":        {"a route this process SERVES, not a request it sends", false},

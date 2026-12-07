@@ -35,7 +35,7 @@ import { existsSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "no
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { ALLOWED_NODE_PACKS } from "./node-packs.mjs";
 import { packNameFromRepo } from "./manifest.mjs";
 import { comfyUp, comfyApi, resolveComfyDir, resolveComfyPy } from "./comfy-lifecycle.mjs";
@@ -617,4 +617,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+if (isMainModule(import.meta.url)) await main();

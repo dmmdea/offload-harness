@@ -46,7 +46,50 @@ type Pin struct {
 	Why  string
 }
 
-var pciOrderEntry = regexp.MustCompile(`(?i)^\s*CUDA_DEVICE_ORDER\s*=\s*["']?PCI_BUS_ID["']?\s*$`)
+var (
+	pciOrderEntry   = regexp.MustCompile(`(?i)(?:^|[\s,\["'])CUDA_DEVICE_ORDER\s*=\s*["']?PCI_BUS_ID\b`)
+	cvdAssignRe     = regexp.MustCompile(`(?:^|[\s,\["'])CUDA_VISIBLE_DEVICES\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"',\]]*))`)
+)
+
+// ExtractCUDAVisibleDevices is the single quote-aware, last-wins parser for
+// CUDA_VISIBLE_DEVICES across a serving entry's env list and optional inline cmd.
+// An assignment in cmd overrides env (matching llama-swap / shell semantics), and
+// repeated assignments within either list resolve last-wins. pciOrder reports
+// whether CUDA_DEVICE_ORDER=PCI_BUS_ID appears in env or cmd.
+func ExtractCUDAVisibleDevices(env []string, cmd string) (value string, found bool, pciOrder bool) {
+	scan := func(s string) {
+		if pciOrderEntry.MatchString(s) {
+			pciOrder = true
+		}
+		for _, mm := range cvdAssignRe.FindAllStringSubmatch(s, -1) {
+			value, found = strings.TrimSpace(mm[1]+mm[2]+mm[3]), true
+		}
+	}
+	for _, e := range env {
+		// Inside a YAML env list entry ("CUDA_VISIBLE_DEVICES=0,2"), the entire value
+		// after "=" belongs to the variable (commas are part of the device list, not
+		// a separator between assignments).
+		if k, v, ok := strings.Cut(e, "="); ok {
+			key := strings.TrimSpace(k)
+			if strings.EqualFold(key, "CUDA_DEVICE_ORDER") {
+				val := strings.Trim(strings.TrimSpace(v), `"'`)
+				if strings.EqualFold(val, "PCI_BUS_ID") {
+					pciOrder = true
+				}
+				continue
+			}
+			if key == "CUDA_VISIBLE_DEVICES" {
+				value, found = strings.Trim(strings.TrimSpace(v), `"'`), true
+				continue
+			}
+		}
+		scan(e)
+	}
+	if cmd != "" {
+		scan(cmd)
+	}
+	return value, found, pciOrder
+}
 
 // Snapshot is one reading of the serving config: the pin of every model id and alias (lower-cased)
 // and the model ids it declares. The zero value places nothing.
@@ -133,15 +176,7 @@ func pinOf(env []string, proxy string) Pin {
 	if strings.TrimSpace(proxy) != "" {
 		return Pin{Why: "it is a proxy: seat, whose cards are pinned in its own engine and not in the serving config"}
 	}
-	value, found, pci := "", false, false
-	for _, e := range env {
-		if pciOrderEntry.MatchString(e) {
-			pci = true
-		}
-		if k, v, ok := strings.Cut(e, "="); ok && strings.TrimSpace(k) == "CUDA_VISIBLE_DEVICES" && !found {
-			value, found = strings.Trim(strings.TrimSpace(v), `"'`), true
-		}
-	}
+	value, found, pci := ExtractCUDAVisibleDevices(env, "")
 	if !found {
 		return Pin{Why: "its serving config entry pins no CUDA_VISIBLE_DEVICES in env"}
 	}

@@ -19,7 +19,8 @@
 // name ("--- Intro ---", "---", "-x") is the text; a bare "--" ends the flags (tts.mjs out.wav -- "--hola" gives
 // the text --hola). Every value reaches a worker as one `--flag=value` token, so none can be read as an option.
 import { join, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { withGpuSlot } from "./gpu-lock.mjs";
@@ -195,7 +196,7 @@ async function main() {
 }
 
 // Run only as the main module — importing this file (tests) has no side effects.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   main().catch((e) => {
     console.error("TTS FAILED:", e.message);
     process.exit(1);

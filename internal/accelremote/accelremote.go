@@ -30,7 +30,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
-	"github.com/dmmdea/offload-harness/internal/netguard"
+	"github.com/dmmdea/offload-harness/internal/fleetclient"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
 	"github.com/dmmdea/offload-harness/internal/rosterprobe"
 )
@@ -57,7 +57,7 @@ const (
 // the lane may only ever reach loopback or the operator's tailnet (never-cloud, ADR 0001),
 // enforced at dial time, so a delegate_remotes entry that drifts to a public address dies
 // at the dial gate instead of carrying an image there.
-var HTTPClient = &http.Client{Transport: netguard.SafeTransport(nil), Timeout: Budget, CheckRedirect: rosterprobe.NoRedirect}
+var HTTPClient = fleetclient.NewHTTPClient(Budget)
 
 var safeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
@@ -387,41 +387,13 @@ func wait(ctx context.Context, cfg config.Config, base, jobID string) (map[strin
 }
 
 func getJSON[T any](ctx context.Context, cfg config.Config, url string) (T, error) {
-	var zero T
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return zero, err
-	}
-	auth(cfg, req)
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return zero, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if err != nil {
-		return zero, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("GET %s: status %d: %s", url, resp.StatusCode, truncate(body))
-	}
-	var v T
-	if err := json.Unmarshal(body, &v); err != nil {
-		return zero, fmt.Errorf("GET %s: not JSON: %w", url, err)
-	}
-	return v, nil
+	return fleetclient.GetJSON[T](ctx, HTTPClient, cfg.FleetAuthToken, url, maxBody)
 }
 
 func auth(cfg config.Config, req *http.Request) {
-	if cfg.FleetAuthToken != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.FleetAuthToken)
-	}
+	fleetclient.ApplyAuth(cfg.FleetAuthToken, req)
 }
 
 func truncate(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 256 {
-		return s[:256] + "…"
-	}
-	return s
+	return fleetclient.TruncateBody(b, 256)
 }

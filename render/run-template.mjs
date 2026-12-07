@@ -18,7 +18,7 @@
 //
 // Exit 0 whenever it answered, a refusal included; 2 for a call it could not read (usage, a snapshot that is not one, a tree with no
 // templates package); 1 for a failure of its own.
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./is-main.mjs";
 import { loadCatalog, nodeIo, snapshotNode } from "./templates-catalog.mjs";
 import { LIST_MAX_LIMIT, getTemplate, listTemplates, readinessFor, resolveRun } from "./template-manifest.mjs";
 
@@ -134,6 +134,6 @@ export async function main(argv, { io = nodeIo, out = (s) => process.stdout.writ
 }
 
 // Run as a program. Merely importing this file runs nothing.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMainModule(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

@@ -2238,6 +2238,21 @@ async function verbDiff(flags, io, out, err) {
 
 // Run as a program: `node render/templates-catalog.mjs <verb> ...`, or the whole text piped to `node --input-type=module - <verb> ...`
 // (there, argv[1] is "-" and the module has no file, see NO_FILE). Merely importing this file runs nothing.
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href || (NO_FILE && process.argv[1] === "-")) {
+// Kept inline (zero relative imports) so the file stays self-contained when piped over stdin.
+function isDirectEntry() {
+  if (NO_FILE && process.argv[1] === "-") return true;
+  if (!process.argv[1] || process.argv[1] === "-") return false;
+  try {
+    const canon = (p) => {
+      let r = p;
+      try { r = realpathSync(p); } catch { /* keep unresolved */ }
+      return process.platform === "win32" ? r.toLowerCase() : r;
+    };
+    return canon(fileURLToPath(import.meta.url)) === canon(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+if (isDirectEntry()) {
   main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

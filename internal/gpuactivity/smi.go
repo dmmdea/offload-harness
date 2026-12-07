@@ -51,8 +51,14 @@ type GPUProcess struct {
 const smiTimeout = 4 * time.Second
 
 // smiRun is the nvidia-smi runner, a variable so tests inject output.
+// Resolves the binary through gpuprobe.NvidiaSmiPath so Windows service/task
+// principals fall back to C:\Windows\System32\nvidia-smi.exe.
 var smiRun = func(ctx context.Context, args ...string) (string, error) {
-	out, err := winexec.CommandContext(ctx, "nvidia-smi", args...).Output()
+	bin, err := gpuprobe.NvidiaSmiPath()
+	if err != nil {
+		return "", err
+	}
+	out, err := winexec.CommandContext(ctx, bin, args...).Output()
 	return string(out), err
 }
 
