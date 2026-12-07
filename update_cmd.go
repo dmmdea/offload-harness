@@ -8,8 +8,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
@@ -48,11 +50,14 @@ func runUpdate(args []string) error {
 		return &exitCodeError{code: 2, msg: "update: " + err.Error()}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if *gateChild != "" {
 		if *gateResult == "" {
 			return &exitCodeError{code: 2, msg: "update: --gate-child needs --gate-result"}
 		}
-		if err := update.RunGateChild(context.Background(), *gateChild, *gateResult, os.Stderr); err != nil {
+		if err := update.RunGateChild(ctx, *gateChild, *gateResult, os.Stderr); err != nil {
 			return &exitCodeError{code: 2, msg: "update: gate child: " + err.Error()}
 		}
 		return nil
@@ -79,7 +84,7 @@ func runUpdate(args []string) error {
 		fmt.Fprintln(os.Stderr, "update: config "+cfgPath)
 	}
 	if *comp == update.ComfyPacks || *resolve == update.ComfyPacks || *rollback == update.ComfyPacks {
-		return runUpdateComfyPacks(cfg, *comp, *resolve, *rollback, *dry, *asJSON)
+		return runUpdateComfyPacks(ctx, cfg, *comp, *resolve, *rollback, *dry, *asJSON)
 	}
 	root, rsrc, rerr := updateRoot(*home, fc.Home)
 	if rerr != nil {
@@ -134,7 +139,7 @@ func runUpdate(args []string) error {
 		return runUpdateRepoint(env, *repoint, from, opts)
 	}
 
-	reports, code := env.Run(context.Background(), opts)
+	reports, code := env.Run(ctx, opts)
 	if *asJSON {
 		b, _ := json.MarshalIndent(reports, "", "  ")
 		fmt.Println(string(b))
@@ -151,7 +156,7 @@ func runUpdate(args []string) error {
 // with the node executable the config names, on the ComfyUI directory it names) moves the installed node packs behind its
 // import gate. The verb relays its report and exit code and takes no install root: the packs live in the ComfyUI tree,
 // not in installed.json. The operator runs the verb under the GPU lease wrapper; the verb does not take the lease itself.
-func runUpdateComfyPacks(cfg config.Config, comp, resolve, rollback string, dry, asJSON bool) error {
+func runUpdateComfyPacks(ctx context.Context, cfg config.Config, comp, resolve, rollback string, dry, asJSON bool) error {
 	for _, other := range []string{resolve, rollback} {
 		if other != "" && other != update.ComfyPacks {
 			return &exitCodeError{code: 2, msg: "update: comfy-packs cannot be combined with --resolve or --rollback of " + other}
@@ -171,7 +176,7 @@ func runUpdateComfyPacks(cfg config.Config, comp, resolve, rollback string, dry,
 	if err != nil {
 		return &exitCodeError{code: 2, msg: "update: comfy-packs: " + err.Error()}
 	}
-	code := update.RunComfyPacks(context.Background(), update.ComfyPacksRun{
+	code := update.RunComfyPacks(ctx, update.ComfyPacksRun{
 		Node: cfg.NodePath, Script: script, ComfyDir: cfg.ComfyDir,
 		DryRun: dry, Resolve: resolve != "", Rollback: rollback != "", JSON: asJSON,
 		Env:    cfg.ComfyInstanceEnv(),

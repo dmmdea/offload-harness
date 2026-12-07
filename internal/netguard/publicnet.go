@@ -106,6 +106,9 @@ func checkPublicAddr(a netip.Addr) error {
 	if !a.IsValid() {
 		return fmt.Errorf("invalid address")
 	}
+	if a.Zone() != "" {
+		return fmt.Errorf("zoned address %s blocked", a)
+	}
 	a = a.Unmap() // ::ffff:127.0.0.1 is judged as 127.0.0.1, not as "some IPv6"
 	ip := net.IP(a.AsSlice())
 	switch {
@@ -213,15 +216,21 @@ func PublicDialContext(next DialFunc) DialFunc {
 // unwrapped) is a dial path that silently escapes the guard.
 func PublicTransport(fallback http.RoundTripper) http.RoundTripper {
 	tr, ok := fallback.(*http.Transport)
+	var next DialFunc
 	if ok {
 		tr = tr.Clone()
+		next = tr.DialContext
 	} else {
 		tr = http.DefaultTransport.(*http.Transport).Clone()
 	}
-	next := tr.DialContext
 	if next == nil {
+		// Always install PublicDialControl when building the default dialer;
+		// http.DefaultTransport.Clone() carries a pre-populated DialContext
+		// without our Control hook, so nil/non-Transport callers must replace it.
 		next = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: PublicDialControl}).DialContext
 	}
+	tr.Dial = nil    //nolint:staticcheck // clear deprecated Dial so it cannot bypass DialContext
+	tr.DialTLS = nil //nolint:staticcheck // clear deprecated DialTLS so it cannot bypass DialTLSContext
 	tr.DialContext = PublicDialContext(next)
 	if tr.DialTLSContext != nil {
 		tr.DialTLSContext = PublicDialContext(tr.DialTLSContext)

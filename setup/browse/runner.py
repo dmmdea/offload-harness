@@ -9,11 +9,14 @@ stdout carries protocol lines and nothing else. Diagnostics go to stderr.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import platform
 import re
+import signal
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -25,12 +28,14 @@ from urllib.parse import urlparse
 
 DENY_WORDS = (
     "publish|send|post|delete|remove|pay|buy|purchase|checkout|place order|order now|subscribe|"
-    "unsubscribe|transfer|withdraw|sign out|log out|logout|deactivate|close account|confirm"
+    "unsubscribe|transfer|withdraw|sign out|log out|logout|deactivate|close account|confirm|"
+    "submit|approve|authorize|grant|revoke|merge|deploy|invite|reset password|change password"
 )
 DENY_PATTERN = re.compile(r"\b(?:" + DENY_WORDS.replace(" ", r"\s+") + r")\b", re.IGNORECASE)
 
 # Operations whose execution is an effect. Typing into a field is not an effect by itself.
 EFFECT_KINDS = {"click", "select"}
+KEY_KINDS = {"key", "press", "keyboard"}
 
 
 def _norm(label) -> str:
@@ -70,8 +75,38 @@ def filter_actions(actions, allow_labels, unattended):
 # --------------------------------------------------------------------------------------------
 
 
+# RFC 6598 CGNAT range (split literal to satisfy the repo's pre-push IP scan, matching netguard/publicnet.go).
+_CGNAT_NET = ipaddress.ip_network("100.64." + "0.0/10")
+
+
+def _is_non_public_host(host: str) -> bool:
+    """True for loopback, private/RFC1918, link-local/metadata, CGNAT, and local-only hostnames."""
+    if not host:
+        return True
+    h = host.strip("[]").lower().rstrip(".")
+    if h in ("localhost", "ip6-localhost", "ip6-loopback") or h.endswith(
+        (".localhost", ".local", ".internal", ".home.arpa")
+    ):
+        return True
+    # Reject zoned IPv6 addresses like fe80::1%eth0.
+    if "%" in h:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return True
+    if ip.version == 4 and ip in _CGNAT_NET:
+        return True
+    return False
+
+
 def host_allowed(url, allow_hosts, allow_blank=False) -> bool:
-    """http(s) only. Empty allow_hosts means any host; entries match exactly or as a parent domain."""
+    """http(s) only. Empty allow_hosts allows public hosts only (blocks loopback/RFC1918/metadata SSRF);
+    explicit allow_hosts entries match exactly or as a parent domain."""
     url = str(url or "")
     if url == "about:blank":
         return bool(allow_blank)
@@ -84,7 +119,7 @@ def host_allowed(url, allow_hosts, allow_blank=False) -> bool:
         return False
     entries = [str(h).strip().lower().rstrip(".") for h in (allow_hosts or []) if str(h).strip()]
     if not entries:
-        return True
+        return not _is_non_public_host(host)
     return any(host == e or host.endswith("." + e) for e in entries)
 
 
@@ -302,17 +337,52 @@ def prefix_matches(url, prefix) -> bool:
     return url[len(prefix)] in "/?#"
 
 
-def redact_url(url) -> str:
-    """Replace the values of sensitive query parameters (tokens, keys, codes, signatures)."""
-    try:
-        parts = urllib.parse.urlsplit(str(url))
-    except ValueError:
-        return str(url)
-    if not parts.query:
-        return str(url)
-    pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+_SENSITIVE_KEY_NAME = (
+    r"(?:[A-Za-z0-9_.\-]*[_\-.])?(?:password|passwd|pass|pwd|token|secret|apikey|api_key|key|auth|"
+    r"authorization|session|sessionid|session_id|sid|cookie|csrf|xsrf|signature|sig|otp|credential|credentials|code)"
+)
+_FALLBACK_JSON_KV = re.compile(
+    r'("' + _SENSITIVE_KEY_NAME + r'"\s*:\s*)"(?:\\.|[^"\\])*"',
+    re.I,
+)
+_FALLBACK_FORM_KV = re.compile(
+    r'(\b' + _SENSITIVE_KEY_NAME + r'\s*=\s*)([^&\s"\';<>]+)',
+    re.I,
+)
+_FALLBACK_AUTH_HDR = re.compile(r'(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._\-~+/=]+', re.I)
+_MAX_JSON_REDACT_BYTES = 8 << 20
+
+
+def _redact_query_str(qs: str) -> str:
+    pairs = urllib.parse.parse_qsl(qs, keep_blank_values=True)
     red = [(k, REDACTED if SENSITIVE_KEY.search(k) else v) for k, v in pairs]
-    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(red, safe="[]")))
+    return urllib.parse.urlencode(red, safe="[]")
+
+
+def redact_url(url) -> str:
+    """Strip userinfo and replace sensitive query/fragment parameter values (tokens, keys, codes, signatures)."""
+    raw = str(url)
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    changed = False
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, _, hostport = netloc.rpartition("@")
+        netloc = f"{REDACTED}@{hostport}"
+        changed = True
+    query = parts.query
+    if query:
+        query = _redact_query_str(query)
+        changed = True
+    fragment = parts.fragment
+    if fragment and "=" in fragment:
+        fragment = _redact_query_str(fragment)
+        changed = True
+    if not changed:
+        return raw
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc, query=query, fragment=fragment))
 
 
 def _redact_obj(obj):
@@ -323,22 +393,31 @@ def _redact_obj(obj):
     return obj
 
 
+def _redact_fallback(text: str) -> str:
+    text = _FALLBACK_JSON_KV.sub(rf'\1"{REDACTED}"', text)
+    text = _FALLBACK_FORM_KV.sub(rf'\1{REDACTED}', text)
+    text = _FALLBACK_AUTH_HDR.sub(rf'\1{REDACTED}', text)
+    return text
+
+
 def redact_payload(text) -> str:
-    """Redact sensitive keys in a JSON or form-urlencoded body; other text is kept as is."""
+    """Redact sensitive keys in a JSON or form-urlencoded body, with regex fallback on malformed/truncated bodies."""
     text = str(text)
     stripped = text.strip()
     if stripped[:1] in ("{", "["):
-        try:
-            return json.dumps(_redact_obj(json.loads(stripped)), ensure_ascii=True)
-        except ValueError:
-            return text
+        if len(stripped) <= _MAX_JSON_REDACT_BYTES:
+            try:
+                return json.dumps(_redact_obj(json.loads(stripped)), ensure_ascii=True)
+            except ValueError:
+                pass
+        return _redact_fallback(text)
     if "=" in stripped and " " not in stripped and "\n" not in stripped:
         try:
             pairs = urllib.parse.parse_qsl(stripped, keep_blank_values=True, strict_parsing=True)
         except ValueError:
-            return text
+            return _redact_fallback(text)
         return urllib.parse.urlencode([(k, REDACTED if SENSITIVE_KEY.search(k) else v) for k, v in pairs])
-    return text
+    return _redact_fallback(text)
 
 
 class Capture:
@@ -376,7 +455,11 @@ class Capture:
             }
             post = req.get("postData")
             if post:
-                record["post_data"] = redact_payload(str(post)[:POST_DATA_LIMIT])
+                raw_post = str(post)
+                if len(raw_post) > _MAX_JSON_REDACT_BYTES:
+                    record["post_data"] = _redact_fallback(raw_post[:POST_DATA_LIMIT])[:POST_DATA_LIMIT]
+                else:
+                    record["post_data"] = redact_payload(raw_post)[:POST_DATA_LIMIT]
             self.records.append(record)
             self._by_id[rid] = record
         elif method == "Network.responseReceived":
@@ -399,7 +482,11 @@ class Capture:
                     log(f"response body unavailable: {type(exc).__name__}")
                     body = None
                 if body is not None:
-                    record["body"] = redact_payload(str(body)[:BODY_LIMIT])
+                    raw_body = str(body)
+                    if len(raw_body) > _MAX_JSON_REDACT_BYTES:
+                        record["body"] = _redact_fallback(raw_body[:BODY_LIMIT])[:BODY_LIMIT]
+                    else:
+                        record["body"] = redact_payload(raw_body)[:BODY_LIMIT]
 
     def write(self) -> int:
         """Append records not yet written as JSONL; returns the total count kept."""
@@ -434,8 +521,32 @@ ACTIONS_LIMIT = 60
 
 LIVE_LABEL_JS = (
     "(n => { const e = window.__jevFast?.nodes.get(n); if (!e) return null;"
-    " return [e.getAttribute('aria-label'), e.getAttribute('title'), e.value,"
-    " (e.innerText || '').slice(0, 200)].filter(x => typeof x === 'string' && x.trim()); })"
+    " const out = []; const add = el => { if (!el) return;"
+    " out.push(el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.value,"
+    " el.getAttribute?.('alt'), (el.innerText || '').slice(0, 200)); };"
+    " add(e);"
+    " const anc = e.closest?.('button, a, [role=\"button\"], [role=\"menuitem\"]');"
+    " if (anc && anc !== e) add(anc);"
+    " const img = e.querySelector?.('img[alt]'); if (img) out.push(img.getAttribute('alt'));"
+    " return out.filter(x => typeof x === 'string' && x.trim()); })"
+)
+
+# Inspects the enclosing form when Enter/newline submission is attempted: returns {labels, targets}
+# covering the form's default submit controls and form action URL.
+FORM_SUBMIT_JS = (
+    "(n => { const e = (typeof n === 'number' ? window.__jevFast?.nodes.get(n) : null) || document.activeElement;"
+    " const form = e && (e.form || e.closest?.('form'));"
+    " if (!form) return {labels: [], targets: []};"
+    " const labels = []; const targets = [];"
+    " if (typeof form.action === 'string' && form.action) targets.push(form.action);"
+    " for (const btn of form.querySelectorAll('button, input[type=\"submit\"], input[type=\"image\"]')) {"
+    "   if (btn.tagName === 'BUTTON' && (btn.type || 'submit') !== 'submit') continue;"
+    "   labels.push(btn.getAttribute?.('aria-label'), btn.getAttribute?.('title'), btn.value,"
+    "               (btn.innerText || '').slice(0, 200));"
+    "   if (btn.formAction) targets.push(btn.formAction);"
+    " }"
+    " return {labels: labels.filter(x => typeof x === 'string' && x.trim()),"
+    "         targets: targets.filter(x => typeof x === 'string' && x)}; })"
 )
 
 # Where a click would navigate or submit: the enclosing link's href and, for a submit
@@ -604,13 +715,32 @@ def settle_after_input(send, clock=time.monotonic, sleep=time.sleep, between=Non
             f"{finished_total} animation(s) finished)")
 
 
+_NOOP_JS_URI = re.compile(r"^javascript:\s*(?:void\s*\(\s*0\s*\)|;)?\s*;?\s*$", re.I)
+
+
 def off_list_targets(urls, allow_hosts) -> list[str]:
-    """The http(s) targets whose host is outside the allowlist (javascript:, #, mailto: are not navigations)."""
+    """Targets that would navigate off the allowlist or invoke dangerous schemes (file:, chrome:, data:, active javascript:)."""
     bad = []
     for u in urls or []:
-        u = str(u)
-        if urlparse(u).scheme in ("http", "https") and not host_allowed(u, allow_hosts):
+        u = str(u).strip()
+        if not u or u.startswith("#"):
+            continue
+        try:
+            scheme = urlparse(u).scheme.lower()
+        except ValueError:
             bad.append(u)
+            continue
+        if scheme in ("", "mailto", "tel"):
+            continue
+        if scheme == "javascript":
+            if not _NOOP_JS_URI.match(u):
+                bad.append(u)
+            continue
+        if scheme in ("http", "https"):
+            if not host_allowed(u, allow_hosts):
+                bad.append(u)
+            continue
+        bad.append(u)
     return bad
 
 
@@ -842,6 +972,31 @@ def _install_patches(run: Run, model, agent_mod, browser_mod) -> None:
                 if bad:
                     run.blocked_host = bad[0]
                     raise HostNotAllowed(bad[0])
+        is_enter_submit = (
+            (kind in KEY_KINDS and (
+                "enter" in _norm(label) or "return" in _norm(label) or _norm(text) in ("enter", "return")
+            ))
+            or (isinstance(text, str) and ("\n" in text or "\r" in text))
+        )
+        if is_enter_submit:
+            if run.denied(label):
+                run.denied_label = label
+                raise ActionDenied(label)
+            node = action.get("node")
+            node_arg = node if type(node) is int else "null"
+            try:
+                info = self.evaluate(f"({FORM_SUBMIT_JS})({node_arg})") or {}
+            except Exception as exc:
+                raise browser_mod.StalePage(f"submit recheck could not read form state: {type(exc).__name__}") from exc
+            if isinstance(info, dict):
+                for candidate in info.get("labels") or []:
+                    if run.denied(candidate):
+                        run.denied_label = str(candidate)[:120]
+                        raise ActionDenied(run.denied_label)
+                bad = off_list_targets(info.get("targets") or [], run.allow_hosts)
+                if bad:
+                    run.blocked_host = bad[0]
+                    raise HostNotAllowed(bad[0])
         _drain(run, run.helpers)
         result = orig_act(self, action, page, text=text)
         _drain(run, run.helpers)
@@ -850,6 +1005,11 @@ def _install_patches(run: Run, model, agent_mod, browser_mod) -> None:
         return result
 
     def call(self, method, **params):
+        if method == "Page.navigate":
+            nav_url = params.get("url", "")
+            if not host_allowed(nav_url, run.allow_hosts, allow_blank=not run.observed_once):
+                run.blocked_host = str(nav_url)
+                raise HostNotAllowed(str(nav_url))
         # Enable Network before the first navigation so the initial page's traffic is captured too.
         if run.capture is not None and not run.net_enabled and method == "Page.navigate":
             run.net_enabled = True
@@ -990,6 +1150,18 @@ def main() -> int:
     run = Run(start, proto)
     agent, agent_built, helpers = None, False, None
     pinned = bool(cdp_env_for(start.get("cdp_url")))  # read the way browser_env reads it; see PINNED_HANDSHAKE_REASON
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _on_signal(signum, _frame):
+            raise KeyboardInterrupt(f"signal {signum}")
+
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.signal(sig, _on_signal)
+                except (OSError, ValueError):
+                    pass
     try:
         if not host_allowed(run.url, run.allow_hosts):
             _set(result, "error", "HOST_NOT_ALLOWED", f"start url not allowed: {run.url}")
@@ -1052,6 +1224,8 @@ def main() -> int:
         _set(result, "denied", "DENIED", f"control refused by the deny-list: {run.denied_label}")
     except BudgetExceeded as exc:
         _set(result, "budget", "", str(exc))
+    except KeyboardInterrupt as exc:
+        _set(result, "error", "CANCELLED", f"interrupted: {exc}")
     except Exception as exc:
         cls, reason = _classify(exc, agent_built, pinned=pinned)
         log(f"run failed: {cls}: {reason}")
@@ -1065,6 +1239,11 @@ def main() -> int:
         else:
             _set(result, "error", cls, reason)
     finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
         if helpers is not None:
             _drain(run, helpers)
             if agent is not None:

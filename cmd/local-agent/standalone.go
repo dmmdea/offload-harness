@@ -218,10 +218,8 @@ func runStandalone(ctx context.Context, loop *agent.Loop, o standaloneOpts) erro
 			if p.path == "" {
 				continue
 			}
-			if pAbs, e := filepath.Abs(p.path); e == nil {
-				if rel, e2 := filepath.Rel(o.worktree, pAbs); e2 == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					return fmt.Errorf("%s %q is inside the worktree %q (a goal could clobber the record); choose a path outside it", p.name, p.path, o.worktree)
-				}
+			if agent.IsPathInsideDir(o.worktree, p.path) {
+				return fmt.Errorf("%s %q is inside the worktree %q (a goal could clobber the record); choose a path outside it", p.name, p.path, o.worktree)
 			}
 		}
 	}

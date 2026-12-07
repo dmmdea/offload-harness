@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -243,6 +244,11 @@ func run(ctx context.Context, spec Spec, notes *runNotes) (Result, error) {
 	if spec.WorktreeWritable {
 		if restore := lowerFolder("worktree", spec.Worktree); restore != nil {
 			defer restore()
+			// Invariant 4: keep <worktree>\.git at Medium-IL (protected SACL) so a
+			// Low-IL child cannot plant git hooks or rewrite a linked .git file.
+			if restoreGit := protectDotGitLabel(spec.Worktree, notes); restoreGit != nil {
+				defer restoreGit()
+			}
 		}
 	}
 	if spec.Scratch != "" {
@@ -315,19 +321,41 @@ func run(ctx context.Context, spec Spec, notes *runNotes) (Result, error) {
 		return Result{}, err
 	}
 
-	var si windows.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
+	var si windows.StartupInfoEx
+	si.StartupInfo.Cb = uint32(unsafe.Sizeof(si))
 	// The command runs for an agent with every handle piped and, whatever the cage's own process has, no
 	// console of its own to hand on: a console program (go, git, node, python) started that way by a process
 	// with no console gets a NEW console window, a Windows Terminal window on the operator's desktop by
 	// default. So it is started hidden (SW_HIDE for a window of its own) and with CREATE_NO_WINDOW (below)
 	// on a console it owns, which also leaves it off the operator's terminal: the job object, not a Ctrl-C,
 	// is what ends it.
-	si.Flags = windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW
-	si.ShowWindow = windows.SW_HIDE
-	si.StdOutput = stdoutW
-	si.StdErr = stderrW
-	si.StdInput = 0
+	si.StartupInfo.Flags = windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW
+	si.StartupInfo.ShowWindow = windows.SW_HIDE
+	si.StartupInfo.StdOutput = stdoutW
+	si.StartupInfo.StdErr = stderrW
+	si.StartupInfo.StdInput = 0
+
+	// Restrict inherited handles strictly to stdoutW and stderrW via
+	// PROC_THREAD_ATTRIBUTE_HANDLE_LIST so unrelated inheritable parent handles
+	// (sockets, lease locks, audit FDs) never leak into the sandboxed child.
+	inheritHandles := []windows.Handle{stdoutW, stderrW}
+	attrList, aerr := windows.NewProcThreadAttributeList(1)
+	if aerr != nil {
+		windows.CloseHandle(stdoutW)
+		windows.CloseHandle(stderrW)
+		return Result{}, fmt.Errorf("NewProcThreadAttributeList: %w", aerr)
+	}
+	defer attrList.Delete()
+	if uerr := attrList.Update(
+		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		unsafe.Pointer(&inheritHandles[0]),
+		uintptr(len(inheritHandles))*unsafe.Sizeof(inheritHandles[0]),
+	); uerr != nil {
+		windows.CloseHandle(stdoutW)
+		windows.CloseHandle(stderrW)
+		return Result{}, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", uerr)
+	}
+	si.ProcThreadAttributeList = attrList.List()
 
 	// The child's environment is BUILT, never inherited. A nil lpEnvironment means
 	// "give the child the caller's block", and the caller here is the harness: its
@@ -353,16 +381,17 @@ func run(ctx context.Context, spec Spec, notes *runNotes) (Result, error) {
 		cmdLine,
 		nil,  // process security
 		nil,  // thread security
-		true, // inherit handles (the pipe write ends)
+		true, // inherit handles (strictly limited to inheritHandles via HANDLE_LIST)
 		// CREATE_UNICODE_ENVIRONMENT is not optional with a UTF-16 block: without
 		// it CreateProcess reads the same bytes as ANSI and the child's environment
 		// comes out as one truncated entry.
-		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_NO_WINDOW,
+		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_NO_WINDOW|windows.EXTENDED_STARTUPINFO_PRESENT,
 		envp, // the explicit allowlist block (cageEnv) — NEVER nil, which means "inherit"
 		cwd,
-		&si,
+		&si.StartupInfo,
 		&pi,
 	)
+	runtime.KeepAlive(inheritHandles)
 	// Parent no longer needs the child's write ends; close so our reads see EOF when
 	// the child exits.
 	windows.CloseHandle(stdoutW)
@@ -385,13 +414,14 @@ func run(ctx context.Context, spec Spec, notes *runNotes) (Result, error) {
 		return Result{}, fmt.Errorf("ResumeThread: %w", err)
 	}
 
-	// Drain both pipes concurrently to avoid a pipe-full deadlock. The reads end when
-	// the child's write ends close (on exit or job-kill), returning EOF/broken-pipe.
+	// Drain both pipes concurrently into bounded head+tail writers so a chatty
+	// child cannot deadlock pipes or OOM the parent process.
 	var wg sync.WaitGroup
-	var stdout, stderr []byte
+	stdout := newCappedWriter(winOutputCap, truncMarker)
+	stderr := newCappedWriter(winOutputCap, truncMarker)
 	wg.Add(2)
-	go func() { defer wg.Done(); stdout, _ = io.ReadAll(stdoutFile) }()
-	go func() { defer wg.Done(); stderr, _ = io.ReadAll(stderrFile) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(stdout, stdoutFile) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(stderr, stderrFile) }()
 
 	// Wait for exit OR ctx cancellation. On ctx.Done, TerminateJobObject kills the
 	// whole tree, the pipe write ends close, and the reader goroutines finish.
@@ -429,8 +459,8 @@ func run(ctx context.Context, spec Spec, notes *runNotes) (Result, error) {
 	} else {
 		res.ExitCode = int(exitCode)
 	}
-	res.Stdout = capOutput(string(stdout))
-	res.Stderr = capOutput(string(stderr))
+	res.Stdout = stdout.String()
+	res.Stderr = stderr.String()
 	if timedOut && killErr == nil { // a failed kill has its own note; "killed" would be a claim the cage cannot make
 		note := fmt.Sprintf("[sandbox] command killed after context timeout (%v)", ctx.Err())
 		if res.Stderr == "" {
@@ -522,58 +552,177 @@ var (
 // One caveat is recorded here, in notes, because only this function knows it: when
 // the prior label could not be READ, the restore can only clear the label (a read
 // error is not a dir without a label, and the old code took it for one).
+// winLabelState ref-counts active Low-IL lowers per folder so concurrent
+// sandbox runs against the same worktree never capture a sibling's temporary
+// Low-IL SACL as the folder's original label and leave the worktree permanently
+// writable by low-integrity processes.
+type winLabelRef struct {
+	count     int
+	priorSACL *windows.ACL
+	priorSD   *windows.SECURITY_DESCRIPTOR // keep backing SD alive while priorSACL points into it
+}
+
+var (
+	winLabelMu      sync.Mutex
+	winLabelRefs    = map[string]*winLabelRef{}
+	winGitLabelRefs = map[string]*winLabelRef{}
+)
+
+func winLabelKey(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return strings.ToLower(filepath.Clean(dir))
+}
+
 func applyLowIntegrityLabel(dir string, notes *runNotes) (revert func() error, err error) {
+	key := winLabelKey(dir)
+	winLabelMu.Lock()
+	if existing, ok := winLabelRefs[key]; ok {
+		existing.count++
+		winLabelMu.Unlock()
+		return func() error {
+			return releaseLowIntegrityLabel(key, dir)
+		}, nil
+	}
+
 	// (a) CAPTURE the prior mandatory-label SACL so we can restore it verbatim.
-	// A dir with no explicit label yields a nil/empty SACL here; restoring that
-	// removes our LOW ACE (verified: SDDL goes from "(ML;…;LW)" back to no ML ACE).
-	priorSACL, priorErr := priorLabelSACL(dir)
+	priorSD, priorSACL, priorErr := priorLabelSACL(dir)
 
 	// (b) LOWER to LOW. SDDL SACL: (ML=mandatory label; OICI=object+container
 	// inherit; NW=no-write-up; ;;LW=Low integrity SID S-1-16-4096).
 	sd, err := windows.SecurityDescriptorFromString("S:(ML;OICI;NW;;;LW)")
 	if err != nil {
+		winLabelMu.Unlock()
 		return nil, fmt.Errorf("parse low-label SDDL: %w", err)
 	}
 	sacl, _, err := sd.SACL()
 	if err != nil {
+		winLabelMu.Unlock()
 		return nil, fmt.Errorf("extract SACL: %w", err)
 	}
 	if err := setLabelSACL(dir, sacl); err != nil {
+		winLabelMu.Unlock()
 		return nil, fmt.Errorf("SetNamedSecurityInfo(low label): %w", err)
 	}
+	winLabelRefs[key] = &winLabelRef{count: 1, priorSACL: priorSACL, priorSD: priorSD}
+	winLabelMu.Unlock()
+
 	if priorErr != nil {
-		// Only now: a label that was never lowered is never restored, so there is nothing to say
-		// about how the restore will go.
 		notes.addf("the prior label of %s could not be read (%v); after the run its low-integrity label is removed, "+
 			"not restored to what it was", dir, priorErr)
 	}
-
-	// (c) REVERT closure: restore the captured prior label (or its absence). Runs
-	// in a defer after the child exits. Its error is the caller's to report.
 	return func() error {
-		return setLabelSACL(dir, priorSACL)
+		return releaseLowIntegrityLabel(key, dir)
 	}, nil
 }
 
-// priorLabelSACL reads dir's current mandatory (integrity) label SACL so it can be
-// restored later. Returns (nil, nil) when the dir has no explicit label (the common
-// case): restoring a nil label SACL removes any LOW ACE we add, dropping the dir
-// back to implicit MEDIUM integrity. A label that cannot be READ is not "no label",
-// so that is an error, and the (nil) SACL returned with it is what a restore will
-// write.
-func priorLabelSACL(dir string) (*windows.ACL, error) {
-	sd, err := getLabelSD(dir)
-	if err != nil {
-		return nil, err
+func releaseLowIntegrityLabel(key, dir string) error {
+	winLabelMu.Lock()
+	ref, ok := winLabelRefs[key]
+	if !ok {
+		winLabelMu.Unlock()
+		return nil
 	}
-	if sd == nil {
-		return nil, nil
+	ref.count--
+	if ref.count > 0 {
+		winLabelMu.Unlock()
+		return nil
+	}
+	prior := ref.priorSACL
+	priorSD := ref.priorSD
+	delete(winLabelRefs, key)
+	err := setLabelSACL(dir, prior)
+	winLabelMu.Unlock()
+	runtime.KeepAlive(priorSD)
+	return err
+}
+
+// protectDotGitLabel stamps <worktree>\.git with a protected Medium-IL
+// mandatory label while the parent worktree is temporarily lowered to Low-IL,
+// preventing a Low-IL child from planting git hooks or rewriting a linked
+// worktree's .git pointer (Invariant 4). Returns nil if no .git entry exists.
+func protectDotGitLabel(worktree string, notes *runNotes) func() {
+	dotGit := filepath.Join(worktree, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil {
+		return nil
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		notes.addf("%s is a symbolic link and cannot be protected by a Medium-IL label; a child may replace it", dotGit)
+		return nil
+	}
+	key := winLabelKey(dotGit)
+	winLabelMu.Lock()
+	if existing, ok := winGitLabelRefs[key]; ok {
+		existing.count++
+		winLabelMu.Unlock()
+		return func() { releaseDotGitLabel(key, dotGit) }
+	}
+	sddl := "S:(ML;;NW;;;ME)"
+	if fi.IsDir() {
+		sddl = "S:(ML;OICI;NW;;;ME)"
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		winLabelMu.Unlock()
+		notes.addf("could not parse Medium-IL label for %s (%v)", dotGit, err)
+		return nil
 	}
 	sacl, _, err := sd.SACL()
 	if err != nil {
-		return nil, nil // no label present (x/sys reports an absent SACL as an error) → restore "no label"
+		winLabelMu.Unlock()
+		notes.addf("could not extract Medium-IL SACL for %s (%v)", dotGit, err)
+		return nil
 	}
-	return sacl, nil
+	priorSD, priorSACL, _ := priorLabelSACL(dotGit)
+	// Plain LABEL_SECURITY_INFORMATION is unprivileged for the object owner;
+	// an explicit Medium-IL mandatory label on .git overrides the inherited
+	// Low-IL ACE from the parent worktree (Windows MIC evaluates explicit
+	// mandatory labels before inherited ones).
+	if err := windows.SetNamedSecurityInfo(dotGit, windows.SE_FILE_OBJECT, windows.LABEL_SECURITY_INFORMATION, nil, nil, nil, sacl); err != nil {
+		winLabelMu.Unlock()
+		notes.addf("could not keep %s at Medium-IL while the worktree is writable (%v); a child may be able to write into .git", dotGit, err)
+		return nil
+	}
+	winGitLabelRefs[key] = &winLabelRef{count: 1, priorSACL: priorSACL, priorSD: priorSD}
+	winLabelMu.Unlock()
+	return func() { releaseDotGitLabel(key, dotGit) }
+}
+
+func releaseDotGitLabel(key, dotGit string) {
+	winLabelMu.Lock()
+	ref, ok := winGitLabelRefs[key]
+	if !ok {
+		winLabelMu.Unlock()
+		return
+	}
+	ref.count--
+	if ref.count > 0 {
+		winLabelMu.Unlock()
+		return
+	}
+	prior := ref.priorSACL
+	priorSD := ref.priorSD
+	delete(winGitLabelRefs, key)
+	_ = windows.SetNamedSecurityInfo(dotGit, windows.SE_FILE_OBJECT, windows.LABEL_SECURITY_INFORMATION, nil, nil, nil, prior)
+	winLabelMu.Unlock()
+	runtime.KeepAlive(priorSD)
+}
+
+func priorLabelSACL(dir string) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, error) {
+	sd, err := getLabelSD(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sd == nil {
+		return nil, nil, nil
+	}
+	sacl, _, err := sd.SACL()
+	if err != nil {
+		return sd, nil, nil // no label present (x/sys reports an absent SACL as an error) → restore "no label"
+	}
+	return sd, sacl, nil
 }
 
 // buildCommandLine joins argv into a single Windows command line with each argument

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,7 +71,15 @@ func NewEnv(home string, cfg FileConfig, endpoint string, floorsJSON []byte, out
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Transport: netguard.PublicTransport(nil)}
+	baseTr := http.DefaultTransport.(*http.Transport).Clone()
+	baseTr.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   netguard.PublicDialControl,
+	}).DialContext
+	baseTr.TLSHandshakeTimeout = 15 * time.Second
+	baseTr.ResponseHeaderTimeout = 30 * time.Second
+	hc := &http.Client{Transport: netguard.PublicTransport(baseTr)}
 	env := &Env{Home: home, Config: cfg, Endpoint: endpoint, Floors: fl, HTTP: hc,
 		GitHub: "https://api.github.com", NPM: "https://registry.npmjs.org",
 		Gate: OfflineGate{}, Deps: nodeswap.DefaultDeps(), Out: out, Logf: logf, Now: time.Now}
@@ -523,8 +532,36 @@ func writeMeta(vroot string, m meta) {
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err == nil {
-		_ = os.WriteFile(filepath.Join(vroot, m.ID+".meta.json"), append(b, '\n'), 0o644)
+		target := filepath.Join(vroot, m.ID+".meta.json")
+		tmp := target + ".tmp." + randHex()
+		if werr := os.WriteFile(tmp, append(b, '\n'), 0o644); werr == nil {
+			if rerr := os.Rename(tmp, target); rerr != nil {
+				_ = os.Remove(tmp)
+			}
+		}
 	}
+}
+
+// combineAttestations aggregates attestation statuses across multi-asset
+// candidates (e.g. llama.cpp main archive + CUDA runtime archive) so a second
+// verified asset can never overwrite an earlier unattested or skipped asset.
+func combineAttestations(prev, cur string) string {
+	if prev == "" {
+		return cur
+	}
+	if prev == cur {
+		return prev
+	}
+	if prev == "verified" {
+		return "partial (" + cur + ")"
+	}
+	if cur == "verified" {
+		return "partial (" + prev + ")"
+	}
+	if strings.Contains(prev, cur) {
+		return prev
+	}
+	return prev + "; " + cur
 }
 
 // fetched is a candidate downloaded, verified and (for directories) extracted.
@@ -540,6 +577,13 @@ type fetched struct {
 func (e *Env) fetch(ctx context.Context, cand *Candidate, dl string) (*fetched, error) {
 	f := &fetched{}
 	var sums map[string]string
+	if cand.Checksums != nil {
+		var cerr error
+		sums, cerr = e.checksums(ctx, cand)
+		if cerr != nil {
+			return nil, fmt.Errorf("fetching publisher checksums: %w", cerr)
+		}
+	}
 	for _, a := range cand.Assets {
 		e.logf("  fetching %s (%d MiB)", a.Name, a.Size>>20)
 		p, n, err := Download(ctx, e.HTTP, a, dl, e.logf)
@@ -547,9 +591,6 @@ func (e *Env) fetch(ctx context.Context, cand *Candidate, dl string) (*fetched, 
 			return nil, err
 		}
 		f.files, f.size = append(f.files, p), f.size+n
-		if sums == nil {
-			sums = e.checksums(ctx, cand)
-		}
 		if want, ok := sums[a.Name]; ok && !strings.EqualFold(want, strings.TrimPrefix(a.Digest, "sha256:")) {
 			return nil, fmt.Errorf("%s: the publisher's checksums file says %s but its API digest says %s", a.Name, want, strings.TrimPrefix(a.Digest, "sha256:"))
 		}
@@ -557,32 +598,40 @@ func (e *Env) fetch(ctx context.Context, cand *Candidate, dl string) (*fetched, 
 		if aerr != nil {
 			return nil, aerr
 		}
-		f.attestation = att
+		f.attestation = combineAttestations(f.attestation, att)
 	}
 	return f, nil
 }
 
-// checksums reads the candidate's checksums asset (llama-swap publishes one) as name -> sha256; empty when none.
-func (e *Env) checksums(ctx context.Context, cand *Candidate) map[string]string {
+// checksums reads the candidate's checksums asset (llama-swap publishes one) as name -> sha256.
+// Fails closed on network, HTTP non-200, or read errors when the candidate declares a checksums file.
+func (e *Env) checksums(ctx context.Context, cand *Candidate) (map[string]string, error) {
 	out := map[string]string{}
 	if cand.Checksums == nil {
-		return out
+		return out, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cand.Checksums.URL, nil)
 	if err != nil {
-		return out
+		return nil, err
 	}
+	req.Header.Set("User-Agent", "local-offload-update")
 	resp, err := e.HTTP.Do(req)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return nil, fmt.Errorf("reading checksums %s: %w", cand.Checksums.Name, rerr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: HTTP %d %s", cand.Checksums.Name, resp.StatusCode, truncate(strings.TrimSpace(string(b)), 200))
+	}
 	for _, line := range strings.Split(string(b), "\n") {
 		fs := strings.Fields(line)
 		if len(fs) == 2 && len(fs[0]) == 64 {
 			out[strings.TrimPrefix(fs[1], "*")] = fs[0]
 		}
 	}
-	return out
+	return out, nil
 }

@@ -21,17 +21,21 @@ func readLink(path string) (string, bool) {
 }
 
 // makeLink creates a junction (no privilege needed) at link pointing at target.
+// Paths are passed via environment variables to PowerShell New-Item so quotes,
+// metacharacters, or spaces can never inject shell commands (unlike cmd.exe /c).
 func makeLink(link, target string) error {
 	link, target = filepath.Clean(link), filepath.Clean(target)
-	cmd := winexec.Command("cmd.exe")
-	if cmd.SysProcAttr == nil {
-		return fmt.Errorf("cannot build the mklink command line")
+	for _, p := range []string{link, target} {
+		if p == "" || strings.ContainsAny(p, "\r\n\x00") {
+			return fmt.Errorf("invalid junction path %q", p)
+		}
 	}
-	cmd.Args = []string{"cmd.exe"}
-	cmd.SysProcAttr.CmdLine = fmt.Sprintf(`cmd.exe /d /s /c "mklink /J "%s" "%s""`, link, target)
+	cmd := winexec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		`New-Item -ItemType Junction -Path $env:OFFLOAD_JUNCTION_LINK -Target $env:OFFLOAD_JUNCTION_TARGET -ErrorAction Stop | Out-Null`)
+	cmd.Env = append(os.Environ(), "OFFLOAD_JUNCTION_LINK="+link, "OFFLOAD_JUNCTION_TARGET="+target)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("mklink /J %s -> %s: %w (%s)", link, target, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("New-Item -ItemType Junction %s -> %s: %w (%s)", link, target, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

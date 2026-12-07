@@ -1,11 +1,6 @@
 package agent
 
-import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"strings"
-)
+import "context"
 
 // NPUFunc is the in-process accelerator capability injected by the loop's
 // builder (wired to the Hailo sidecar via pipeline.NewLoopNPU). Mirrors
@@ -24,7 +19,19 @@ type NPUFunc func(ctx context.Context, tool string, args map[string]any) (string
 // is wired. Each tool maps 1:1 to a sidecar tool; the argument names are the
 // sidecar's own keyword names, so the JSON passes through unchanged (the same
 // adapter shape as mcpserver.handleHailoTool).
-func npuTools(npu NPUFunc) []Tool {
+func npuTools(npu NPUFunc) []Tool { return npuToolsScoped(nil, npu) }
+
+// npuWriteSuffix lists the sidecar tools that write an output PNG to out_path
+// (or a default sibling next to image_path) and therefore require write
+// capability and ActWrite brokering inside the worktree.
+var npuWriteSuffix = map[string]string{
+	"depth":            ".depth.png",
+	"enhance_low_light": ".enhanced.png",
+	"segment":          ".mask.png",
+	"semantic_segment": ".segmask.png",
+}
+
+func npuToolsScoped(sc *scope, npu NPUFunc) []Tool {
 	// requiredArg: the one argument each sidecar tool cannot run without —
 	// image_path for the vision tools, text for the text tower.
 	requiredArg := map[string]string{"text_embed": "text"}
@@ -33,29 +40,7 @@ func npuTools(npu NPUFunc) []Tool {
 		if arg == "" {
 			arg = "image_path"
 		}
-		return Tool{
-			ToolSpec: ToolSpec{Name: name, Description: desc, Schema: json.RawMessage(schema)},
-			Exec: func(ctx context.Context, args string) (string, error) {
-				var in map[string]any
-				if err := json.Unmarshal([]byte(args), &in); err != nil {
-					return "", err
-				}
-				raw, present := in[arg]
-				s, isStr := raw.(string)
-				if present && !isStr {
-					// A wrong TYPE must not be reported as "empty" — that sends
-					// the caller debugging a defect that did not occur.
-					b, _ := json.Marshal(map[string]any{"deferred": true,
-						"reason": fmt.Sprintf("%s must be a string, got %T", arg, raw)})
-					return string(b), nil
-				}
-				if strings.TrimSpace(s) == "" {
-					b, _ := json.Marshal(map[string]any{"deferred": true, "reason": "empty " + arg})
-					return string(b), nil
-				}
-				return npu(ctx, sidecar, in)
-			},
-		}
+		return laneToolScoped(sc, npu, name, sidecar, arg, desc, schema)
 	}
 	img := `"image_path":{"type":"string","description":"local image file path (JPEG/PNG)"}`
 	return []Tool{

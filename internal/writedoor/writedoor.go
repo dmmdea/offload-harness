@@ -13,6 +13,7 @@
 package writedoor
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -77,6 +78,10 @@ func Take(root string) (Snapshot, error) {
 			return rerr
 		}
 		key := filepath.ToSlash(rel)
+		if strings.ContainsAny(key, "\r\n\x00") {
+			// Filenames containing CR/LF/NUL can forge unified diff headers; skip safely.
+			return nil
+		}
 		if info.Size() > SnapshotMaxFileBytes {
 			snap[key] = opaque(info.Size(), "too large to diff")
 			return nil
@@ -92,6 +97,14 @@ func Take(root string) (Snapshot, error) {
 			snap[key] = opaque(info.Size(), "unreadable")
 			return nil
 		}
+		if len(data) > SnapshotMaxFileBytes {
+			snap[key] = opaque(int64(len(data)), "too large to diff")
+			return nil
+		}
+		if isBinaryContent(data) {
+			snap[key] = opaque(int64(len(data)), "binary")
+			return nil
+		}
 		snap[key] = string(data)
 		return nil
 	})
@@ -99,6 +112,15 @@ func Take(root string) (Snapshot, error) {
 		return nil, err
 	}
 	return snap, nil
+}
+
+// isBinaryContent reports whether the leading sniff window contains a NUL byte.
+func isBinaryContent(data []byte) bool {
+	n := len(data)
+	if n > 8192 {
+		n = 8192
+	}
+	return bytes.IndexByte(data[:n], 0) >= 0
 }
 
 // Change is one path's fate between two snapshots.
@@ -158,6 +180,9 @@ func Unified(changes []Change) (diff string, files []string) {
 	var b strings.Builder
 	files = make([]string, 0, len(changes))
 	for _, c := range changes {
+		if strings.ContainsAny(c.Path, "\r\n\x00") {
+			continue
+		}
 		files = append(files, c.Path)
 		oldName, newName := "a/"+c.Path, "b/"+c.Path
 		switch c.Kind {

@@ -23,21 +23,65 @@ import (
 	"time"
 )
 
-const githubTimeout = 25 * time.Second
+const (
+	githubTimeout     = 25 * time.Second
+	maxGitHubUploadBytes = 8 << 20 // 8 MiB ceiling on github_upload_file reads
+)
+
+// validateGitHubRepo validates OWNER/NAME format with safe path characters only.
+func validateGitHubRepo(repo string) (string, string, error) {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("invalid GitHub repo %q (expected OWNER/NAME)", repo)
+	}
+	for _, seg := range parts {
+		if seg == "." || seg == ".." || strings.ContainsAny(seg, "\\?# \t\r\n") {
+			return "", "", fmt.Errorf("invalid GitHub repo %q", repo)
+		}
+	}
+	return parts[0], parts[1], nil
+}
+
+// escapeGitHubDest validates and URL-path-escapes each segment of a repo destination path.
+func escapeGitHubDest(dest string) (string, error) {
+	clean := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(dest), "\\", "/"), "/")
+	if clean == "" || strings.ContainsAny(clean, "?#\r\n\x00") {
+		return "", fmt.Errorf("invalid destination path %q", dest)
+	}
+	segs := strings.Split(clean, "/")
+	escaped := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid destination path %q", dest)
+		}
+		escaped = append(escaped, url.PathEscape(seg))
+	}
+	return strings.Join(escaped, "/"), nil
+}
 
 // githubDo performs one authenticated GitHub REST call. path is like
-// "/user/repos". Returns (status, body, err); a non-nil err is a transport/gate
-// failure (the caller surfaces it as data, defer-not-crash).
-func githubDo(ctx context.Context, client *http.Client, pol *Policy, token, method, path string, body []byte) (int, []byte, error) {
+// "/user/repos". Returns (status, body, truncated, err); a non-nil err is a
+// transport/gate failure (the caller surfaces it as data or NotPerformed).
+func githubDo(ctx context.Context, client *http.Client, pol *Policy, token, method, path string, body []byte) (int, []byte, bool, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
+	if strings.ContainsAny(path, "\r\n\x00") {
+		return 0, nil, false, fmt.Errorf("invalid GitHub API path")
+	}
 	u, err := url.Parse("https://api.github.com" + path)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
+	}
+	if u.Host != "api.github.com" {
+		return 0, nil, false, fmt.Errorf("invalid GitHub API path %q", path)
 	}
 	if err := pol.validateURL(u); err != nil { // host must be on the egress allowlist
-		return 0, nil, err
+		return 0, nil, false, err
+	}
+	methodUpper := strings.ToUpper(strings.TrimSpace(method))
+	if pol != nil && pol.audit != nil {
+		_ = pol.audit.record(Action{Kind: ActFetch, Path: "api.github.com " + methodUpper + " " + u.Path}, Allow, "github api call", Rule{})
 	}
 	ctx, cancel := context.WithTimeout(ctx, githubTimeout)
 	defer cancel()
@@ -45,9 +89,9 @@ func githubDo(ctx context.Context, client *http.Client, pol *Policy, token, meth
 	if body != nil {
 		rdr = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), u.String(), rdr)
+	req, err := http.NewRequestWithContext(ctx, methodUpper, u.String(), rdr)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -58,11 +102,19 @@ func githubDo(ctx context.Context, client *http.Client, pol *Policy, token, meth
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, int64(maxReadBytes)+1))
-	return resp.StatusCode, data, nil
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, int64(maxReadBytes)+1))
+	if rerr != nil {
+		return resp.StatusCode, nil, false, rerr
+	}
+	truncated := false
+	if len(data) > maxReadBytes {
+		data = data[:maxReadBytes]
+		truncated = true
+	}
+	return resp.StatusCode, data, truncated, nil
 }
 
 // GitHubTools builds the GitHub toolset. token is required (empty => the tools
@@ -100,11 +152,18 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 			if strings.TrimSpace(in.Body) != "" {
 				body = []byte(in.Body)
 			}
-			status, data, err := githubDo(ctx, client, pol, token, in.Method, in.Path, body)
+			status, data, truncated, err := githubDo(ctx, client, pol, token, in.Method, in.Path, body)
 			if err != nil {
+				if np := notPerformedFrom(err); np != nil {
+					return "", np
+				}
 				return fmt.Sprintf("github_api failed: %v", err), nil
 			}
-			return fmt.Sprintf("HTTP %d\n%s", status, string(data)), nil
+			fenced, ferr := fenceUntrusted("https://api.github.com/"+strings.TrimPrefix(in.Path, "/"), status, data, truncated)
+			if ferr != nil {
+				return "", ferr
+			}
+			return fenced, nil
 		},
 	}
 
@@ -131,8 +190,11 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 				return "", NotPerformed("NOT performed: github_create_repo requires name")
 			}
 			body, _ := json.Marshal(map[string]any{"name": in.Name, "private": in.Private, "description": in.Description, "auto_init": true})
-			status, data, err := githubDo(ctx, client, pol, token, http.MethodPost, "/user/repos", body)
+			status, data, _, err := githubDo(ctx, client, pol, token, http.MethodPost, "/user/repos", body)
 			if err != nil {
+				if np := notPerformedFrom(err); np != nil {
+					return "", np
+				}
 				return fmt.Sprintf("github_create_repo failed: %v", err), nil
 			}
 			if status < 200 || status >= 300 {
@@ -174,15 +236,24 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 			if repo == "" {
 				return "", NotPerformed("NOT performed: no repo given and no default repo configured (set GITHUB_REPO)")
 			}
+			owner, repoName, verr := validateGitHubRepo(repo)
+			if verr != nil {
+				return "", NotPerformed("NOT performed: " + verr.Error())
+			}
+			repoEsc := url.PathEscape(owner) + "/" + url.PathEscape(repoName)
 			dest := strings.TrimSpace(in.Dest)
 			if dest == "" {
 				dest = in.Path
+			}
+			destEsc, derr := escapeGitHubDest(dest)
+			if derr != nil {
+				return "", NotPerformed("NOT performed: " + derr.Error())
 			}
 			// The read floor (SF-07): never upload secret material off-box.
 			if err := s.gate.check(s.root, in.Path); err != nil {
 				return "", err
 			}
-			// Read the worktree file (os.Root-confined).
+			// Read the worktree file (os.Root-confined, bounded).
 			r, rel, err := s.open(in.Path)
 			if err != nil {
 				return "", err
@@ -192,10 +263,13 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 			if err != nil {
 				return "", NotPerformed(fmt.Sprintf("NOT performed: cannot open %s (%v)", in.Path, err))
 			}
-			content, rerr := io.ReadAll(f)
+			content, rerr := io.ReadAll(io.LimitReader(f, maxGitHubUploadBytes+1))
 			f.Close()
 			if rerr != nil {
 				return "", rerr
+			}
+			if len(content) > maxGitHubUploadBytes {
+				return "", NotPerformed(fmt.Sprintf("NOT performed: %s exceeds the %d MiB upload limit", in.Path, maxGitHubUploadBytes>>20))
 			}
 			msg := in.Message
 			if strings.TrimSpace(msg) == "" {
@@ -203,7 +277,8 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 			}
 			// If the file already exists we must send its blob sha to update it.
 			sha := ""
-			if st, sd, gerr := githubDo(ctx, client, pol, token, http.MethodGet, "/repos/"+repo+"/contents/"+dest, nil); gerr == nil && st == 200 {
+			contentsPath := "/repos/" + repoEsc + "/contents/" + destEsc
+			if st, sd, _, gerr := githubDo(ctx, client, pol, token, http.MethodGet, contentsPath, nil); gerr == nil && st == 200 {
 				var cur struct {
 					SHA string `json:"sha"`
 				}
@@ -215,8 +290,11 @@ func GitHubTools(pol *Policy, token, defaultRepo, worktreeRoot string) []Tool {
 				put["sha"] = sha
 			}
 			body, _ := json.Marshal(put)
-			status, data, err := githubDo(ctx, client, pol, token, http.MethodPut, "/repos/"+repo+"/contents/"+dest, body)
+			status, data, _, err := githubDo(ctx, client, pol, token, http.MethodPut, contentsPath, body)
 			if err != nil {
+				if np := notPerformedFrom(err); np != nil {
+					return "", np
+				}
 				return fmt.Sprintf("github_upload_file failed: %v", err), nil
 			}
 			if status < 200 || status >= 300 {

@@ -183,7 +183,7 @@ func Build(cfg BuildConfig) (*BuildResult, error) {
 		floorMode = "off" // the documented off switch for the whole tighten-only table
 	}
 	gate := &readGate{mode: floorMode}
-	tools, err := readOnlyTools(absRoot, cfg.Offload, cfg.NPU, cfg.Accel, gate)
+	tools, readScope, err := readOnlyToolsScoped(absRoot, cfg.Offload, cfg.NPU, cfg.Accel, gate)
 	if err != nil {
 		return nil, fmt.Errorf("building read tools: %w", err)
 	}
@@ -340,16 +340,16 @@ func Build(cfg BuildConfig) (*BuildResult, error) {
 			if p.path == "" {
 				continue
 			}
-			if apAbs, e := filepath.Abs(p.path); e == nil {
-				if rel, e2 := filepath.Rel(absWt, apAbs); e2 == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					return nil, fmt.Errorf("%s path %q is inside the worktree %q (the agent could clobber it); choose a path outside it", p.name, p.path, absWt)
-				}
+			if IsPathInsideDir(absWt, p.path) {
+				return nil, fmt.Errorf("%s path %q is inside the worktree %q (the agent could clobber it); choose a path outside it", p.name, p.path, absWt)
 			}
 		}
 		res.Worktree = absWt
 	}
 
 	if cfg.AllowWrite {
+		readScope.writePol = pol
+		readScope.writeRoot = absWt
 		wtools, terr := WriteToolsLimited(absWt, pol, cfg.WriteLimit)
 		if terr != nil {
 			return nil, fmt.Errorf("building write tools: %w", terr)

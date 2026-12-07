@@ -26,10 +26,14 @@ on a box without the device); every inference then answers {"error":"tpu_disable
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import signal
+import socket
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +42,8 @@ from urllib.parse import urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIND = os.environ.get("CORAL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("CORAL_PORT", "18814"))
-IDLE_SEC = int(os.environ.get("CORAL_IDLE_SEC", "300"))
+IDLE_SEC = max(0, int(os.environ.get("CORAL_IDLE_SEC", "300")))
+MAX_BODY = 1 << 20  # 1 MiB JSON request body cap
 MODELS_DIR = os.environ.get("CORAL_MODELS_DIR", os.path.join(os.path.dirname(HERE), "models"))
 MANIFEST = os.environ.get("CORAL_MANIFEST", os.path.join(HERE, "models.json"))
 # What fetch-models.sh verified against the publisher and recorded beside the weights: {"installed": [{file, digest, ...}]}.
@@ -60,6 +65,7 @@ with open(MANIFEST, encoding="utf-8") as fh:
 MODELS: dict[str, dict] = _MAN["models"]  # key -> {file, task, input, labels?}
 
 _lock = threading.Lock()  # one in-flight inference, one model switch at a time
+_interp_mu = threading.Lock()  # guards _interp snapshots in /health without blocking behind inference
 _interp: dict[str, object] = {}  # model key -> resident Interpreter
 _labels: dict[str, list[str]] = {}
 _last_call = time.monotonic()
@@ -144,8 +150,10 @@ def _load_labels(key: str) -> list[str]:
 
 def _interpreter(key: str):
     """Resident Interpreter for key, built on first use (holds the lock)."""
-    if key in _interp:
-        return _interp[key]
+    with _interp_mu:
+        existing = _interp.get(key)
+    if existing is not None:
+        return existing
     if not ENABLED:
         raise ValueError({"error": "tpu_disabled"})
     path = _model_path(key)
@@ -153,7 +161,8 @@ def _interpreter(key: str):
 
     it = Interpreter(model_path=path, experimental_delegates=[load_delegate(DELEGATE_LIB)])
     it.allocate_tensors()
-    _interp[key] = it
+    with _interp_mu:
+        _interp[key] = it
     return it
 
 
@@ -299,13 +308,19 @@ def _out_path(args: dict, image: str, suffix: str) -> str:
     same rule the Axera sidecar and the fleet caller's landing apply.
     """
     out = args.get("out_path")
-    if out is not None and (not isinstance(out, str) or not out):
+    if out is not None and (not isinstance(out, str) or not out or "\x00" in out):
         raise ValueError({"error": "bad_request", "detail": "out_path must be a non-empty string"})
     if not out:
         out = os.path.splitext(image)[0] + suffix
+    parts = os.path.normpath(out).replace("\\", "/").split("/")
+    if ".git" in parts:
+        raise ValueError({"error": "out_path_unwritable", "out_path": out, "detail": "refusing to write inside .git"})
     d = os.path.dirname(os.path.abspath(out))
     if not os.path.isdir(d) or not os.access(d, os.W_OK):
         raise ValueError({"error": "out_path_unwritable", "out_path": out})
+    if os.path.realpath(out) == os.path.realpath(image):
+        raise ValueError({"error": "out_path_exists", "out_path": out,
+                          "detail": "out_path is the input image and is never replaced"})
     if os.path.lexists(out):
         try:
             with open(out, "rb") as fh:
@@ -336,9 +351,16 @@ def tool_semantic_segment(args: dict) -> dict:
     t = t[0]
     mask = t.argmax(-1).astype(np.uint8) if t.ndim == 3 else t.astype(np.uint8)
     labels = _load_labels(key)
-    tmp = out_path + ".part.png"
-    Image.fromarray(mask, mode="L").resize((w, h), Image.NEAREST).save(tmp, format="PNG")
-    os.replace(tmp, out_path)
+    d = os.path.dirname(os.path.abspath(out_path))
+    fd, tmp = tempfile.mkstemp(prefix=".part-", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        Image.fromarray(mask, mode="L").resize((w, h), Image.NEAREST).save(tmp, format="PNG")
+        os.replace(tmp, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     ids, counts = np.unique(mask, return_counts=True)
     classes = [{"class_id": int(i), "label": labels[int(i)] if int(i) < len(labels) else str(int(i)), "pixels": int(c)}
                for i, c in zip(ids, counts)]
@@ -387,13 +409,31 @@ def _health() -> dict:
     except Exception:  # noqa: BLE001 - test mode has no litert
         runtime["litert"] = None
     runtime["libedgetpu"] = DELEGATE_LIB
+    with _interp_mu:
+        loaded = sorted(_interp)
     return {"enabled": ENABLED, "device": DEVICE, "status": _sysfs("status"), "temp_c": temp_c,
-            "loaded": sorted(_interp), "models_missing": missing, "models_unverified": unverified, "runtime": runtime,
+            "loaded": loaded, "models_missing": missing, "models_unverified": unverified, "runtime": runtime,
             "uptime_sec": int(time.time() - _started), "idle_sec": IDLE_SEC, "tools": sorted(TOOLS)}
+
+
+def _host_only(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0].lower()
+    return raw.lower()
+
+
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "coral-sidecar/1"
+    timeout = 60
 
     def log_message(self, fmt, *args):  # quiet by default; CORAL_LOG=1 to see requests
         if os.environ.get("CORAL_LOG") == "1":
@@ -407,16 +447,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_local_client(self) -> bool:
+        if self.headers.get("Origin") is not None:
+            return False
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            if _host_only(raw_host) not in LOOPBACK:
+                return False
+        elif self.request_version == "HTTP/1.1":
+            return False
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return False
+        return True
+
     def do_GET(self):
-        global _last_call
-        _last_call = time.monotonic()
+        # Deliberately do NOT reset _last_call: /health polling must never defeat idle self-exit.
         if urlparse(self.path).path == "/health":
             return self._send(200, _health())
         return self._send(404, {"error": "not_found"})
 
     def do_POST(self):
         global _last_call
-        _last_call = time.monotonic()
         path = urlparse(self.path).path
         if not path.startswith("/v1/"):
             return self._send(404, {"error": "not_found"})
@@ -424,12 +476,21 @@ class Handler(BaseHTTPRequestHandler):
         fn = TOOLS.get(tool)
         if fn is None:
             return self._send(404, {"error": "unknown_tool", "tool": tool, "known": sorted(TOOLS)})
+        if not self._check_local_client():
+            return self._send(403, {"error": "forbidden", "detail": "loopback JSON clients only"})
+        _last_call = time.monotonic()
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if n < 0:
+                raise ValueError({"error": "bad_request", "detail": "negative Content-Length"})
+            if n > MAX_BODY:
+                return self._send(413, {"error": "payload_too_large", "detail": f"body exceeds {MAX_BODY} bytes"})
             raw = self.rfile.read(n) if n else b"{}"
             args = json.loads(raw or b"{}")
             if not isinstance(args, dict):
                 raise ValueError({"error": "bad_request", "detail": "body must be a JSON object"})
+        except (TimeoutError, socket.timeout):
+            return self._send(408, {"error": "request_timeout", "detail": "timed out reading request body"})
         except ValueError as e:
             obj = e.args[0] if e.args and isinstance(e.args[0], dict) else {"error": "bad_request", "detail": str(e)}
             return self._send(400, obj)
@@ -437,7 +498,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "bad_request", "detail": str(e)})
         try:
             with _lock:
-                result = fn(args)
+                try:
+                    result = fn(args)
+                finally:
+                    _last_call = time.monotonic()
             return self._send(200, result)
         except ValueError as e:
             obj = e.args[0] if e.args and isinstance(e.args[0], dict) else {"error": "bad_request", "detail": str(e)}
@@ -448,16 +512,34 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _idle_watchdog(server: ThreadingHTTPServer):
+    tick = min(5.0, max(0.25, IDLE_SEC / 4)) if IDLE_SEC > 0 else 5.0
     while True:
-        time.sleep(5)
-        if IDLE_SEC > 0 and time.monotonic() - _last_call > IDLE_SEC:
+        time.sleep(tick)
+        if IDLE_SEC > 0 and time.monotonic() - _last_call > IDLE_SEC and _lock.acquire(blocking=False):
+            try:
+                with _interp_mu:
+                    _interp.clear()
+            finally:
+                _lock.release()
             print(f"coral sidecar: idle {IDLE_SEC}s, exiting", file=sys.stderr)
             threading.Thread(target=server.shutdown, daemon=True).start()
             return
 
 
 def main():
-    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    server_cls = _IPv6Server if ":" in BIND else ThreadingHTTPServer
+    srv = server_cls((BIND, PORT), Handler)
+    srv.daemon_threads = True
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, _stop)
+
     threading.Thread(target=_idle_watchdog, args=(srv,), daemon=True).start()
     print(f"coral sidecar: listening on http://{BIND}:{PORT} enabled={ENABLED} models_dir={MODELS_DIR} idle={IDLE_SEC}s",
           file=sys.stderr)

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -42,6 +43,9 @@ func Download(ctx context.Context, hc *http.Client, a Asset, dir string, logf fu
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", 0, err
+	}
+	if a.Name == "" || a.Name == "." || a.Name == ".." || strings.ContainsAny(a.Name, `/\:`+"\x00") || filepath.Base(a.Name) != a.Name {
+		return "", 0, fmt.Errorf("invalid asset name %q", a.Name)
 	}
 	path := filepath.Join(dir, a.Name)
 	f, err := os.Create(path)
@@ -114,7 +118,16 @@ func Attest(ctx context.Context, repo, file string) (string, error) {
 	return "", fmt.Errorf("gh attestation verify failed: %s", truncate(strings.TrimSpace(string(out)), 300))
 }
 
-// Extract unpacks a .zip or .tar.gz into dir. Entries that would leave dir are refused.
+// Archive extraction bounds prevent zip/tar decompression bombs from exhausting disk.
+// Vars rather than consts so unit tests can exercise the cap cheaply.
+var (
+	maxExtractFileBytes  int64 = 2 << 30 // 2 GiB per extracted file (CUDA runtime libraries can exceed 1 GiB)
+	maxExtractTotalBytes int64 = 4 << 30 // 4 GiB total extracted bytes per archive
+	maxExtractEntries          = 50000
+)
+
+// Extract unpacks a .zip or .tar.gz into dir. Entries that would leave dir,
+// symlink outside dir, or exceed decompression bounds are refused.
 func Extract(archive, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -128,12 +141,38 @@ func Extract(archive, dir string) error {
 	return fmt.Errorf("%s: not a .zip or .tar.gz", filepath.Base(archive))
 }
 
-func safeJoin(dir, name string) (string, error) {
+func safeRelEntry(name string) (string, error) {
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("archive entry %q contains NUL byte", name)
+	}
 	clean := filepath.Clean(filepath.FromSlash(name))
-	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	if clean == "." || clean == "" {
+		return ".", nil
+	}
+	if filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("archive entry %q leaves the destination", name)
 	}
-	return filepath.Join(dir, clean), nil
+	return clean, nil
+}
+
+func copyBounded(dst io.Writer, src io.Reader, entry string, total *int64) error {
+	remainTotal := maxExtractTotalBytes - *total
+	if remainTotal < 0 {
+		remainTotal = 0
+	}
+	capBytes := maxExtractFileBytes
+	if remainTotal < capBytes {
+		capBytes = remainTotal
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, capBytes+1))
+	if err != nil {
+		return err
+	}
+	if n > capBytes {
+		return fmt.Errorf("archive entry %q exceeds extraction size limit", entry)
+	}
+	*total += n
+	return nil
 }
 
 func extractZip(archive, dir string) error {
@@ -142,31 +181,48 @@ func extractZip(archive, dir string) error {
 		return err
 	}
 	defer zr.Close()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var totalBytes int64
+	if len(zr.File) > maxExtractEntries {
+		return fmt.Errorf("zip archive has %d entries (limit %d)", len(zr.File), maxExtractEntries)
+	}
 	for _, f := range zr.File {
-		dst, err := safeJoin(dir, f.Name)
+		rel, err := safeRelEntry(f.Name)
 		if err != nil {
 			return err
 		}
+		if rel == "." {
+			continue
+		}
+		if f.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("zip archive symlink entry %q refused", f.Name)
+		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(dst, 0o755); err != nil {
+			if err := root.MkdirAll(rel, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
+		if parent := filepath.Dir(rel); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		mode := f.Mode().Perm() | 0o644
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		mode := (f.Mode().Perm() & 0o755) | 0o644
+		out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, cerr := io.Copy(out, rc)
+		cerr := copyBounded(out, rc, f.Name, &totalBytes)
 		rc.Close()
 		if e := out.Close(); cerr == nil {
 			cerr = e
@@ -179,6 +235,20 @@ func extractZip(archive, dir string) error {
 }
 
 func extractTarGz(archive, dir string) error {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		realDir = absDir
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -190,6 +260,8 @@ func extractTarGz(archive, dir string) error {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var totalBytes int64
+	entries := 0
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -198,24 +270,39 @@ func extractTarGz(archive, dir string) error {
 		if err != nil {
 			return err
 		}
-		dst, err := safeJoin(dir, h.Name)
+		entries++
+		if entries > maxExtractEntries {
+			return fmt.Errorf("tar archive exceeds %d entry limit", maxExtractEntries)
+		}
+		rel, err := safeRelEntry(h.Name)
 		if err != nil {
 			return err
 		}
+		if rel == "." {
+			continue
+		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(dst, 0o755); err != nil {
+			if err := root.MkdirAll(rel, 0o755); err != nil {
 				return err
 			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return err
+		case tar.TypeReg, tar.TypeRegA:
+			if parent := filepath.Dir(rel); parent != "." {
+				if err := root.MkdirAll(parent, 0o755); err != nil {
+					return err
+				}
 			}
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(h.Mode)&0o777|0o644)
+			// os.Root refuses opening through any symlink pointing outside dir,
+			// closing tar-slip attacks even if an earlier entry created a symlink.
+			if info, lerr := root.Lstat(rel); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("archive entry %q collides with symlink", h.Name)
+			}
+			mode := (os.FileMode(h.Mode) & 0o755) | 0o644
+			out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 			if err != nil {
 				return err
 			}
-			_, cerr := io.Copy(out, tr)
+			cerr := copyBounded(out, tr, h.Name, &totalBytes)
 			if e := out.Close(); cerr == nil {
 				cerr = e
 			}
@@ -226,22 +313,34 @@ func extractTarGz(archive, dir string) error {
 			if runtime.GOOS == "windows" {
 				continue
 			}
-			// A link stays inside dir: its resolved target must.
 			target := h.Linkname
-			resolved := target
-			if !filepath.IsAbs(target) {
-				resolved = filepath.Join(filepath.Dir(dst), target)
-			}
-			if rel, rerr := filepath.Rel(dir, resolved); rerr != nil || strings.HasPrefix(rel, "..") {
+			if target == "" || strings.ContainsRune(target, 0) || filepath.IsAbs(target) || filepath.VolumeName(target) != "" {
 				return fmt.Errorf("archive link %q points outside the destination", h.Name)
 			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				return err
+			if parent := filepath.Dir(rel); parent != "." {
+				if err := root.MkdirAll(parent, 0o755); err != nil {
+					return err
+				}
+				// Ensure parent chain resolves inside realDir (cannot chain through a symlink).
+				realParent, perr := filepath.EvalSymlinks(filepath.Join(absDir, parent))
+				if perr != nil {
+					return fmt.Errorf("archive link %q parent cannot be verified: %w", h.Name, perr)
+				}
+				if pr, rerr := filepath.Rel(realDir, realParent); rerr != nil || pr == ".." || strings.HasPrefix(pr, ".."+string(filepath.Separator)) {
+					return fmt.Errorf("archive link %q escapes destination via parent symlink", h.Name)
+				}
 			}
-			_ = os.Remove(dst)
+			dst := filepath.Join(realDir, rel)
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(dst), filepath.FromSlash(target)))
+			if r, rerr := filepath.Rel(realDir, resolved); rerr != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("archive link %q points outside the destination", h.Name)
+			}
+			_ = root.Remove(rel)
 			if err := os.Symlink(target, dst); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			return fmt.Errorf("archive hardlink entry %q refused", h.Name)
 		}
 	}
 }

@@ -26,10 +26,13 @@ type AccelLane struct {
 
 // laneTool is the one adapter shape every accelerator tool takes, on both the
 // loop and the MCP surface: parse args, refuse a missing or mistyped required
-// argument as a defer (never a tool error), pass the JSON through to the
-// sidecar tool of the same name. Extracted from npuTools' local closure so the
-// Coral table cannot drift from the Hailo one.
+// argument as a defer (never a tool error), confine input/output paths when a
+// workspace scope is attached, and pass the JSON through to the sidecar tool.
 func laneTool(call NPUFunc, name, sidecar, requiredArg, desc, schema string) Tool {
+	return laneToolScoped(nil, call, name, sidecar, requiredArg, desc, schema)
+}
+
+func laneToolScoped(sc *scope, call NPUFunc, name, sidecar, requiredArg, desc, schema string) Tool {
 	return Tool{
 		ToolSpec: ToolSpec{Name: name, Description: desc, Schema: json.RawMessage(schema)},
 		Exec: func(ctx context.Context, args string) (string, error) {
@@ -48,6 +51,30 @@ func laneTool(call NPUFunc, name, sidecar, requiredArg, desc, schema string) Too
 				b, _ := json.Marshal(map[string]any{"deferred": true, "reason": "empty " + requiredArg})
 				return string(b), nil
 			}
+			if sc != nil && requiredArg == "image_path" {
+				confinedIn, err := sc.confineMediaRead(s)
+				if err != nil {
+					return "", err
+				}
+				in[requiredArg] = confinedIn
+				if outSuffix, writesFile := npuWriteSuffix[sidecar]; writesFile {
+					rawOut := ""
+					if outVal, ok := in["out_path"]; ok && outVal != nil {
+						outStr, ok := outVal.(string)
+						if !ok {
+							b, _ := json.Marshal(map[string]any{"deferred": true,
+								"reason": fmt.Sprintf("out_path must be a string, got %T", outVal)})
+							return string(b), nil
+						}
+						rawOut = outStr
+					}
+					confinedOut, werr := sc.confineMediaWrite(name, confinedIn, outSuffix, rawOut)
+					if werr != nil {
+						return "", werr
+					}
+					in["out_path"] = confinedOut
+				}
+			}
 			return call(ctx, sidecar, in)
 		},
 	}
@@ -58,19 +85,21 @@ func laneTool(call NPUFunc, name, sidecar, requiredArg, desc, schema string) Too
 // Two of the names — offload_object_detect, offload_image_embed — are
 // capability names the Hailo lane also owns; the shared-name rule in
 // accelLaneTools decides who registers them on a box carrying both.
-func coralTools(call NPUFunc) []Tool {
+func coralTools(call NPUFunc) []Tool { return coralToolsScoped(nil, call) }
+
+func coralToolsScoped(sc *scope, call NPUFunc) []Tool {
 	img := `"image_path":{"type":"string","description":"local image file path (JPEG/PNG/BMP)"}`
 	return []Tool{
-		laneTool(call, "offload_classify_image", "classify", "image_path",
+		laneToolScoped(sc, call, "offload_classify_image", "classify", "image_path",
 			"Classify an image on the LOCAL Coral Edge TPU (free, on-box, ~3 ms). domain=imagenet (default; EfficientNet-EdgeTPU-S, 1000 classes) or birds|insects|plants (MobileNet v2 iNat). Returns {results:[{label,score}],best,model,domain} top-k or a defer.",
 			`{"type":"object","properties":{`+img+`,"domain":{"type":"string","enum":["imagenet","birds","insects","plants"],"description":"label space (default imagenet)"},"top_k":{"type":"integer","description":"results to return (default 5)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_object_detect", "object_detect", "image_path",
+		laneToolScoped(sc, call, "offload_object_detect", "object_detect", "image_path",
 			"Detect the 80 COCO object classes on the LOCAL Coral Edge TPU (EfficientDet-Lite0 320; size=lite1|lite2 for the larger inputs). Returns {objects:[{label,class_id,x,y,w,h,score}],count} in image pixels, sorted by score, or a defer.",
 			`{"type":"object","properties":{`+img+`,"score_threshold":{"type":"number","description":"minimum score (default 0.3)"},"size":{"type":"string","enum":["lite0","lite1","lite2"],"description":"detector input size (default lite0 = 320 px)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_semantic_segment", "semantic_segment", "image_path",
+		laneToolScoped(sc, call, "offload_semantic_segment", "semantic_segment", "image_path",
 			"SEMANTIC segmentation on the LOCAL Coral Edge TPU (DeepLabV3 MobileNet v2, 21 Pascal VOC classes) — a per-pixel class-id PNG, NOT instances (that is offload_segment on a Hailo box). Returns {mask_path,classes:[{class_id,label,pixels}],width,height} or a defer.",
 			`{"type":"object","properties":{`+img+`,"out_path":{"type":"string","description":"output mask PNG (default: <name>.segmask.png)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_image_embed", "embed", "image_path",
+		laneToolScoped(sc, call, "offload_image_embed", "embed", "image_path",
 			"1280-d IMAGE embedding on the LOCAL Coral Edge TPU (EfficientNet-EdgeTPU-S extractor) for image-to-image similarity and clustering. space=efficientnet-edgetpu-s — NOT a CLIP space, so there is no text tower to pair it with. Returns {embedding,dim,space} or a defer.",
 			`{"type":"object","properties":{`+img+`},"required":["image_path"]}`),
 	}
@@ -80,16 +109,18 @@ func coralTools(call NPUFunc) []Tool {
 // sidecar verifies by sha256, names and schemas equal to the MCP rows. Every name is one the
 // Coral and/or the Hailo lane also owns, so the shared-name rule in accelLaneTools decides who
 // registers it on a box carrying more than one device.
-func rknpuTools(call NPUFunc) []Tool {
+func rknpuTools(call NPUFunc) []Tool { return rknpuToolsScoped(nil, call) }
+
+func rknpuToolsScoped(sc *scope, call NPUFunc) []Tool {
 	img := `"image_path":{"type":"string","description":"local image file path (JPEG/PNG)"}`
 	return []Tool{
-		laneTool(call, "offload_classify_image", "classify", "image_path",
+		laneToolScoped(sc, call, "offload_classify_image", "classify", "image_path",
 			"Classify an image on the LOCAL Rockchip RK3588 NPU (free, on-box; 1000 ImageNet classes). Returns {results:[{label,score}],best,model,domain} top-k (default 5) or a defer.",
 			`{"type":"object","properties":{`+img+`,"top_k":{"type":"integer","description":"results to return (default 5)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_object_detect", "object_detect", "image_path",
+		laneToolScoped(sc, call, "offload_object_detect", "object_detect", "image_path",
 			"Detect the 80 COCO object classes on the LOCAL Rockchip RK3588 NPU (free, on-box). Returns {objects:[{label,class_id,x,y,w,h,score}],count} in image pixels, sorted by score, or a defer.",
 			`{"type":"object","properties":{`+img+`,"score_threshold":{"type":"number","description":"minimum score (the sidecar's default when omitted)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_image_embed", "embed", "image_path",
+		laneToolScoped(sc, call, "offload_image_embed", "embed", "image_path",
 			"IMAGE embedding on the LOCAL Rockchip RK3588 NPU (a CLIP-class image tower) for image-to-image similarity and clustering. Returns {embedding,dim,space,model} or a defer. space names the embedding space — NOT the Hailo's tinyclip and NOT the Coral's efficientnet-edgetpu-s, so vectors from different devices are never comparable, even at the same dimension. No text tower is served.",
 			`{"type":"object","properties":{`+img+`},"required":["image_path"]}`),
 	}
@@ -100,34 +131,36 @@ func rknpuTools(call NPUFunc) []Tool {
 // other devices also own, so the shared-name rule in accelLaneTools decides who registers them on
 // a box carrying more than one device; text_embed and zero_shot pair with THIS device's
 // image_embed (siglip2-base-p16-224).
-func axeraTools(call NPUFunc) []Tool {
+func axeraTools(call NPUFunc) []Tool { return axeraToolsScoped(nil, call) }
+
+func axeraToolsScoped(sc *scope, call NPUFunc) []Tool {
 	img := `"image_path":{"type":"string","description":"local image file path (JPEG/PNG)"}`
 	return []Tool{
-		laneTool(call, "offload_classify_image", "classify", "image_path",
+		laneToolScoped(sc, call, "offload_classify_image", "classify", "image_path",
 			"Classify an image on the LOCAL Axera AX650 NPU (free, on-box; 1000 ImageNet classes by SigLIP2 zero-shot over the class names). Returns {results:[{label,score}],best,model,domain} top-k (default 5) or a defer.",
 			`{"type":"object","properties":{`+img+`,"top_k":{"type":"integer","description":"results to return (default 5)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_object_detect", "object_detect", "image_path",
+		laneToolScoped(sc, call, "offload_object_detect", "object_detect", "image_path",
 			"Detect the 80 COCO object classes (person, car, dog, laptop, ...) on the LOCAL Axera AX650 NPU (RF-DETR small, free, on-box). Returns {objects:[{label,class_id,x,y,w,h,score}],count} in image pixels, sorted by score or a defer.",
 			`{"type":"object","properties":{`+img+`,"score_threshold":{"type":"number","description":"minimum score (default 0.5)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_semantic_segment", "semantic_segment", "image_path",
+		laneToolScoped(sc, call, "offload_semantic_segment", "semantic_segment", "image_path",
 			"SEMANTIC segmentation on the LOCAL Axera AX650 NPU (DeepLabV3+ MobileNet, 21 Pascal VOC classes): a per-pixel class-id PNG, NOT instances (that is offload_segment). Returns {mask_path,classes:[{class_id,label,pixels}],width,height} or a defer.",
 			`{"type":"object","properties":{`+img+`,"out_path":{"type":"string","description":"output mask PNG (default: <name>.segmask.png)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_segment", "segment", "image_path",
+		laneToolScoped(sc, call, "offload_segment", "segment", "image_path",
 			"Instance SEGMENTATION on the LOCAL Axera AX650 NPU: RF-DETR boxes for the 80 COCO classes, each refined to a mask by MobileSAM; everything=true gives class-agnostic masks from a point grid. Writes an instance-id mask PNG (uint8: 0=background, i=instances[i-1]) next to the input or to out_path. Returns {instances:[{label,class_id,x,y,w,h,score}],mask_path,count} or a defer.",
 			`{"type":"object","properties":{`+img+`,"everything":{"type":"boolean","description":"true = class-agnostic masks from a point grid (default false = 80 COCO classes)"},"score_threshold":{"type":"number","description":"minimum instance score (default 0.5)"},"out_path":{"type":"string","description":"output mask PNG (default: <name>.mask.png)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_image_embed", "embed", "image_path",
+		laneToolScoped(sc, call, "offload_image_embed", "embed", "image_path",
 			"768-d IMAGE embedding on the LOCAL Axera AX650 NPU (SigLIP2 base) for similarity search and clustering. Returns {embedding,dim,space,model}; space=siglip2-base-p16-224 pairs with this device's offload_text_embed and offload_zero_shot, and vectors from other devices are never comparable.",
 			`{"type":"object","properties":{`+img+`},"required":["image_path"]}`),
-		laneTool(call, "offload_text_embed", "text_embed", "text",
+		laneToolScoped(sc, call, "offload_text_embed", "text_embed", "text",
 			"TEXT embedding on the LOCAL Axera AX650 NPU in the SAME 768-d space as this device's offload_image_embed (SigLIP2 base): text-to-image search over frames with zero cloud. Returns {embedding,dim,space,model} or a defer.",
 			`{"type":"object","properties":{"text":{"type":"string","description":"the text to embed"}},"required":["text"]}`),
-		laneTool(call, "offload_zero_shot", "zero_shot", "image_path",
+		laneToolScoped(sc, call, "offload_zero_shot", "zero_shot", "image_path",
 			"ZERO-SHOT image classification on the LOCAL Axera AX650 NPU: score an image against free-text labels, both SigLIP2 towers on the NPU. Returns {results:[{label,similarity,prob}],best} ranked best-first or a defer.",
 			`{"type":"object","properties":{`+img+`,"labels":{"type":"array","items":{"type":"string"},"description":"candidate labels, free text"},"template":{"type":"string","description":"prompt template (default \"a photo of {}.\")"}},"required":["image_path","labels"]}`),
-		laneTool(call, "offload_depth", "depth", "image_path",
+		laneToolScoped(sc, call, "offload_depth", "depth", "image_path",
 			"Relative DEPTH map on the LOCAL Axera AX650 NPU (Depth Anything 3 small). Writes an 8-bit PNG (bright = near) at the input's resolution. Returns {depth_path,min,max,mean,model} or a defer.",
 			`{"type":"object","properties":{`+img+`,"out_path":{"type":"string","description":"output PNG (default: <name>.depth.png)"}},"required":["image_path"]}`),
-		laneTool(call, "offload_pose", "pose", "image_path",
+		laneToolScoped(sc, call, "offload_pose", "pose", "image_path",
 			"Human POSE estimation on the LOCAL Axera AX650 NPU (RF-DETR person boxes, then RTMPose-M): people with 17 named COCO keypoints each, in the image's own pixel space. Returns {people:[{x,y,w,h,score,keypoints:{nose:{x,y,score},...}}],count} or a defer.",
 			`{"type":"object","properties":{`+img+`,"score_threshold":{"type":"number","description":"minimum person score (default 0.5)"}},"required":["image_path"]}`),
 	}
@@ -136,31 +169,25 @@ func axeraTools(call NPUFunc) []Tool {
 // laneToolsFor maps an accelerator id to its tool table. An unknown id has no
 // table and registers nothing — the loop must never invent tools for a device
 // it has no adapter for.
-func laneToolsFor(id string, call NPUFunc) []Tool {
+func laneToolsFor(sc *scope, id string, call NPUFunc) []Tool {
 	switch id {
 	case "hailo-8l":
-		return npuTools(call)
+		return npuToolsScoped(sc, call)
 	case "coral-edgetpu":
-		return coralTools(call)
+		return coralToolsScoped(sc, call)
 	case "rknpu":
-		return rknpuTools(call)
+		return rknpuToolsScoped(sc, call)
 	case "axera-ax650":
-		return axeraTools(call)
+		return axeraToolsScoped(sc, call)
 	}
 	return nil
 }
 
-// accelLaneTools registers every wired lane's tools under the SHARED-NAME RULE
-// (Coral D5): a capability name has exactly one owner per box, the FIRST listed
-// accelerator that owns it. `have` is what is already registered; a lane's
-// tool whose name is taken is skipped. Lanes come in config.Accelerators order,
-// which is also the order hwdetect.DetectAllAccelerators emits and the order
-// the MCP surface walks — so the two surfaces resolve a shared name identically.
-// A lane's Claims (accelerator_tool_owners, ADR 0068) take their names first,
-// the same override mcpserver.accelOwnerPlan applies. The owner is the first
-// choice, not the only one: every other lane that serves the name answers when
-// the owner cannot (AccelFallback, ADR 0102).
 func accelLaneTools(lanes []AccelLane, have []Tool) []Tool {
+	return accelLaneToolsScoped(nil, lanes, have)
+}
+
+func accelLaneToolsScoped(sc *scope, lanes []AccelLane, have []Tool) []Tool {
 	taken := map[string]bool{}
 	for _, t := range have {
 		taken[t.Name] = true
@@ -172,7 +199,7 @@ func accelLaneTools(lanes []AccelLane, have []Tool) []Tool {
 		if lane.Call == nil {
 			continue
 		}
-		tools := laneToolsFor(lane.ID, lane.Call)
+		tools := laneToolsFor(sc, lane.ID, lane.Call)
 		for _, name := range lane.Claims {
 			has := slices.ContainsFunc(tools, func(t Tool) bool { return t.Name == name })
 			if _, dup := claimedBy[name]; has && !dup && !taken[name] {
@@ -186,7 +213,7 @@ func accelLaneTools(lanes []AccelLane, have []Tool) []Tool {
 		if lane.Call == nil {
 			continue
 		}
-		for _, t := range laneToolsFor(lane.ID, lane.Call) {
+		for _, t := range laneToolsFor(sc, lane.ID, lane.Call) {
 			if owner, claimed := claimedBy[t.Name]; taken[t.Name] || (claimed && owner != lane.ID) {
 				continue
 			}
@@ -207,7 +234,7 @@ func accelLaneTools(lanes []AccelLane, have []Tool) []Tool {
 		if lane.Call == nil {
 			continue
 		}
-		for _, t := range laneToolsFor(lane.ID, lane.Call) {
+		for _, t := range laneToolsFor(sc, lane.ID, lane.Call) {
 			owner, registered := ownerOf[t.Name]
 			if !registered || owner == lane.ID || slices.ContainsFunc(steps[t.Name], func(s AccelStep) bool { return s.Device == lane.ID }) {
 				continue

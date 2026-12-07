@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -117,7 +118,8 @@ func TestLoopOCREngineRouting(t *testing.T) {
 		return `{"text":"npu"}`, nil
 	}
 
-	tools, err := ReadOnlyTools(t.TempDir(), off, npu)
+	dir := t.TempDir()
+	tools, err := ReadOnlyTools(dir, off, npu)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,25 +131,27 @@ func TestLoopOCREngineRouting(t *testing.T) {
 		t.Fatal("ocr schema does not advertise the engine param")
 	}
 
-	// Default: the GPU vision path via the offload closure.
+	// Default: the GPU vision path via the offload closure (confined to workspace root).
 	out, err := ocr.Exec(context.Background(), `{"path":"a.png"}`)
 	if err != nil || out != `{"text":"gpu"}` {
 		t.Fatalf("default exec: out=%q err=%v", out, err)
 	}
-	if offTask != "ocr" || offParams["image"] != "a.png" {
-		t.Errorf("default did not ride the offload ocr task: task=%q params=%v", offTask, offParams)
+	wantA := filepath.Join(dir, "a.png")
+	if offTask != "ocr" || offParams["image"] != wantA {
+		t.Errorf("default did not ride the offload ocr task: task=%q params=%v want=%q", offTask, offParams, wantA)
 	}
 	if npuTool != "" {
 		t.Error("default engine touched the NPU")
 	}
 
-	// engine:npu routes to the sidecar with ITS arg name.
+	// engine:npu routes to the sidecar with ITS arg name (confined to workspace root).
 	out, err = ocr.Exec(context.Background(), `{"path":"b.png","engine":"npu"}`)
 	if err != nil || out != `{"text":"npu"}` {
 		t.Fatalf("npu exec: out=%q err=%v", out, err)
 	}
-	if npuTool != "ocr" || npuArgs["image_path"] != "b.png" {
-		t.Errorf("engine:npu did not reach the sidecar ocr tool: tool=%q args=%v", npuTool, npuArgs)
+	wantB := filepath.Join(dir, "b.png")
+	if npuTool != "ocr" || npuArgs["image_path"] != wantB {
+		t.Errorf("engine:npu did not reach the sidecar ocr tool: tool=%q args=%v want=%q", npuTool, npuArgs, wantB)
 	}
 
 	// engine:npu on a box with no accelerator => honest defer, never a silent GPU fallback.

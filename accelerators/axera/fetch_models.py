@@ -89,7 +89,7 @@ def _git_blob_id(path: str) -> str:
     return h.hexdigest()
 
 
-def _download(url: str, dest: str, want_size: int | None) -> None:
+def _download(url: str, dest: str, want_size: int | None, want_pub: str | None = None) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".part-", dir=os.path.dirname(dest))
     got = 0
@@ -101,6 +101,8 @@ def _download(url: str, dest: str, want_size: int | None) -> None:
                 got += len(chunk)
         if want_size is not None and got != want_size:
             raise IOError(f"size {got} != published {want_size}")
+        if want_pub is not None and not _matches(tmp, want_pub):
+            raise IOError(f"publisher digest mismatch ({want_pub}); staging file discarded")
         os.replace(tmp, dest)
     except BaseException:
         try:
@@ -121,12 +123,20 @@ def _load(path: str) -> dict:
 
 
 def _save(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-        f.write("\n")
-    os.replace(tmp, path)
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".part-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _now() -> str:
@@ -184,10 +194,10 @@ def fetch_models(manifest: dict, home: str, only: set[str], dry: bool, verify: b
                 continue
             try:
                 if not (os.path.isfile(dest) and os.path.getsize(dest) == size and _matches(dest, pub)):
-                    _download(src["file"].format(repo=repo, rev=rev, path=urllib.parse.quote(f["path"])), dest, size)
+                    _download(src["file"].format(repo=repo, rev=rev, path=urllib.parse.quote(f["path"])),
+                              dest, size, want_pub=pub)
                 if not _matches(dest, pub):
-                    os.unlink(dest)
-                    raise IOError(f"publisher digest mismatch for {rel} ({pub}); file deleted")
+                    raise IOError(f"publisher digest mismatch for {rel} ({pub})")
                 record[rel] = {"file": rel, "digest": "sha256:" + _sha256(dest), "publisher_digest": pub,
                                "size": size, "source": f"hf:{repo}@{rev}", "fetched_at": _now()}
                 _save(rec_path, record)
@@ -247,10 +257,9 @@ def fetch_runtime(manifest: dict, home: str, only: set[str], dry: bool, verify: 
             continue
         try:
             if not (os.path.isfile(dest) and "sha256:" + _sha256(dest) == pub):
-                _download(asset["browser_download_url"], dest, asset["size"])
+                _download(asset["browser_download_url"], dest, asset["size"], want_pub=pub)
             if "sha256:" + _sha256(dest) != pub:
-                os.unlink(dest)
-                raise IOError(f"digest mismatch for {asset['name']}; file deleted")
+                raise IOError(f"digest mismatch for {asset['name']}")
             if entry.get("executable"):
                 os.chmod(dest, 0o755)
             record[key] = {"file": os.path.relpath(dest, home), "digest": pub, "publisher_digest": pub,

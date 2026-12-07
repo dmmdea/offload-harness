@@ -16,7 +16,7 @@ import (
 
 var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
-// maxInflate caps the inflated size of one compressed text chunk.
+// maxInflate caps the cumulative inflated size of all compressed text chunks in one PNG.
 const maxInflate = 16 << 20
 
 // The walk's fatal conditions.
@@ -47,19 +47,25 @@ func IsPNG(data []byte) bool {
 	return len(data) >= len(pngSignature) && bytes.Equal(data[:len(pngSignature)], pngSignature)
 }
 
-func inflateCapped(body []byte) ([]byte, error) {
+func inflateCapped(body []byte, remaining *int64) ([]byte, error) {
+	if *remaining <= 0 {
+		return nil, ErrPNGInflate
+	}
 	zr, err := zlib.NewReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, ErrPNGCorrupt
 	}
 	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, maxInflate+1))
+	limit := *remaining
+	out, err := io.ReadAll(io.LimitReader(zr, limit+1))
 	if err != nil {
 		return nil, ErrPNGCorrupt
 	}
-	if len(out) > maxInflate {
+	if int64(len(out)) > limit {
+		*remaining = 0
 		return nil, ErrPNGInflate
 	}
+	*remaining -= int64(len(out))
 	return out, nil
 }
 
@@ -80,6 +86,7 @@ func ParsePNG(data []byte) (PNGInfo, error) {
 	}
 	pos := len(pngSignature)
 	sawIEND := false
+	remainingInflate := int64(maxInflate)
 	for pos < len(data) && !sawIEND {
 		if len(data)-pos < 8 {
 			info.NoIEND = true
@@ -109,10 +116,10 @@ func ParsePNG(data []byte) (PNGInfo, error) {
 		case "zTXt":
 			info.NonStd = true
 			info.CompressedText = true
-			texts = append(texts, zTXtSegment(body, fail))
+			texts = append(texts, zTXtSegment(body, &remainingInflate, fail))
 		case "iTXt":
 			info.NonStd = true
-			texts = append(texts, iTXtSegment(body, &info, fail))
+			texts = append(texts, iTXtSegment(body, &info, &remainingInflate, fail))
 		default:
 			info.NonStd = true
 			others = append(others, body)
@@ -133,13 +140,13 @@ func ParsePNG(data []byte) (PNGInfo, error) {
 
 // zTXtSegment is keyword, NUL, then the inflated text. A chunk that cannot be
 // read is still scanned as it is, and reported.
-func zTXtSegment(body []byte, fail func(error)) []byte {
+func zTXtSegment(body []byte, remaining *int64, fail func(error)) []byte {
 	k := bytes.IndexByte(body, 0)
 	if k < 0 || k+2 > len(body) || body[k+1] != 0 {
 		fail(ErrPNGCorrupt)
 		return body
 	}
-	text, err := inflateCapped(body[k+2:])
+	text, err := inflateCapped(body[k+2:], remaining)
 	if err != nil {
 		fail(err)
 		return body[:k+1]
@@ -150,7 +157,7 @@ func zTXtSegment(body []byte, fail func(error)) []byte {
 // iTXtSegment is keyword, NUL, flag, method, language tag, NUL, translated
 // keyword, NUL, then the text (inflated when the flag says so). The fields
 // before the text are scanned as they are.
-func iTXtSegment(body []byte, info *PNGInfo, fail func(error)) []byte {
+func iTXtSegment(body []byte, info *PNGInfo, remaining *int64, fail func(error)) []byte {
 	k := bytes.IndexByte(body, 0)
 	if k < 0 || k+3 > len(body) {
 		fail(ErrPNGCorrupt)
@@ -172,7 +179,7 @@ func iTXtSegment(body []byte, info *PNGInfo, fail func(error)) []byte {
 	text := body[len(head):]
 	if flag == 1 {
 		info.CompressedText = true
-		inflated, err := inflateCapped(text)
+		inflated, err := inflateCapped(text, remaining)
 		if err != nil {
 			fail(err)
 			return head

@@ -104,7 +104,7 @@ func ValidateURL(ctx context.Context, raw string) (*url.URL, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("scheme %q not allowed (http/https only)", u.Scheme)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
 		return nil, errors.New("url has no host")
 	}
@@ -285,9 +285,30 @@ var (
 // styles and page chrome, turns block boundaries into newlines, removes the
 // remaining tags, unescapes entities, and collapses whitespace. It is meant to
 // hand a seat readable prose and code blocks, not to render a page.
+// maxTitleRunes bounds extracted page titles so untrusted markup cannot flood metadata.
+const maxTitleRunes = 200
+
+func sanitizeTitle(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = reSpaces.ReplaceAllString(strings.TrimSpace(s), " ")
+	rs := []rune(s)
+	if len(rs) > maxTitleRunes {
+		return strings.TrimSpace(string(rs[:maxTitleRunes]))
+	}
+	return s
+}
+
 func HTMLToText(src string) (title, text string) {
 	if m := reTitle.FindStringSubmatch(src); m != nil {
-		title = strings.TrimSpace(html.UnescapeString(reAnyTag.ReplaceAllString(m[1], "")))
+		title = sanitizeTitle(html.UnescapeString(reAnyTag.ReplaceAllString(m[1], "")))
 	}
 	s := reComments.ReplaceAllString(src, "")
 	s = reDropBlocks.ReplaceAllString(s, "")

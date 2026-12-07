@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -517,8 +516,9 @@ func Run(ctx context.Context, spec Spec) (Result, error) {
 	cmd := exec.CommandContext(ctx, exe)
 	cmd.Args = []string{"offload-sandbox-worker"} // cosmetic argv[0]; cmd.Path is the real exe
 	cmd.Env = []string{workerEnv + "=" + js}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	stdout := newCappedWriter(cappedOutputCap, cappedTruncMarker)
+	stderr := newCappedWriter(cappedOutputCap, cappedTruncMarker)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.SysProcAttr = cageSysProcAttr()
 
 	runErr := cmd.Run()

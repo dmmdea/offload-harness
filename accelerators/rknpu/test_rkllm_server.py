@@ -681,6 +681,31 @@ class LockAndDisconnectTest(ServerCase):
         self.assertEqual(order, ["abort", "close"])
         self.assertEqual(self.chat()[0], 503)
 
+    def test_shutdown_skips_native_destroy_when_generation_lock_times_out(self):
+        self.app.gen_lock.acquire()
+        try:
+            self.app.shutdown(wait_sec=0.05)
+            self.assertEqual(self.rt.aborts, 1)
+            self.assertFalse(self.rt.closed, "must not destroy C handle while generation still holds gen_lock")
+        finally:
+            self.app.gen_lock.release()
+
+    def test_cross_origin_and_dns_rebinding_posts_are_refused(self):
+        for headers in (
+            {"Origin": "https://evil.example", "Content-Type": "application/json"},
+            {"Host": "evil.example:18815", "Content-Type": "application/json"},
+            {"Content-Type": "text/plain"},
+        ):
+            with self.subTest(headers=headers):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request("POST", "/v1/chat/completions", body=b'{"messages":[{"role":"user","content":"hi"}]}', headers=headers)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403)
+                    resp.read()
+                finally:
+                    conn.close()
+
 
 class VisionRequestTest(ServerCase):
     with_vision = True

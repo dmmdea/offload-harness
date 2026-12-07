@@ -38,11 +38,11 @@ type BrowseFunc func(ctx context.Context, in BrowseInput) (string, error)
 // browseToolMaxResult caps what one browse call puts back into the model's context.
 const browseToolMaxResult = 8 << 10
 
-// normalizeBrowseHosts lowercases and de-duplicates a host allowlist.
+// normalizeBrowseHosts lowercases, strips trailing DNS dots, and de-duplicates a host allowlist.
 func normalizeBrowseHosts(hosts []string) []string {
 	var out []string
 	for _, h := range hosts {
-		h = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(h), ".")))
+		h = normalizeHost(strings.TrimPrefix(strings.TrimSpace(h), "."))
 		if h == "" {
 			continue
 		}
@@ -64,7 +64,7 @@ func browseHostAllowed(host string, hosts []string) bool {
 	if len(hosts) == 0 {
 		return true
 	}
-	host = strings.ToLower(host)
+	host = normalizeHost(host)
 	for _, h := range hosts {
 		if host == h || strings.HasSuffix(host, "."+h) {
 			return true
@@ -112,7 +112,7 @@ func BrowseTools(pol *Policy, run BrowseFunc, hosts []string, unattended bool, t
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 				return "", NotPerformed(fmt.Sprintf("NOT performed: %q is not an absolute http(s) URL", in.URL))
 			}
-			host := strings.ToLower(u.Hostname())
+			host := normalizeHost(u.Hostname())
 			if !browseHostAllowed(host, hosts) {
 				return "", NotPerformed(fmt.Sprintf("NOT performed (deny): host %s is not in this run's browse allowlist (%s)", host, scope) +
 					Refusal{Rule: "this run's browse allowlist", NextSteps: nextSteps(ActBrowse, causeRule)}.tail())

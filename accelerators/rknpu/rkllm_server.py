@@ -1118,12 +1118,22 @@ class App:
     def shutdown(self, wait_sec: float = 15.0) -> None:
         """Abort a running generation, let it reach its FINISH event, then release the NPU."""
         self.closing = True
+        if self.runtime is None and self.vision is None:
+            return
         if self.runtime is not None:
             self.runtime.abort()
-            self.gen_lock.acquire(timeout=wait_sec)
-            self.runtime.close()
-        if self.vision is not None:
-            self.vision.close()
+        acquired = self.gen_lock.acquire(timeout=wait_sec)
+        if not acquired:
+            print("rkllm server: timed out waiting for active generation during shutdown; skipping native destroy",
+                  file=sys.stderr, flush=True)
+            return
+        try:
+            if self.runtime is not None:
+                self.runtime.close()
+            if self.vision is not None:
+                self.vision.close()
+        finally:
+            self.gen_lock.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1161,9 +1171,26 @@ class Handler(BaseHTTPRequestHandler):
                 "id": app.name, "object": "model", "created": 0, "owned_by": "rkllm", "max_model_len": app.ctx_size}]})
         self.send_json(404, ApiError(404, "not found").body())
 
+    def _check_local_client(self) -> bool:
+        """Refuse cross-origin browser requests and DNS-rebinding Host headers."""
+        if self.headers.get("Origin") is not None:
+            return False
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            if not _is_loopback(_host_only(raw_host)):
+                return False
+        elif self.request_version == "HTTP/1.1":
+            return False
+        raw_ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if raw_ct and raw_ct != "application/json":
+            return False
+        return True
+
     def do_POST(self) -> None:
         if urlparse(self.path).path != "/v1/chat/completions":
             return self.send_json(404, ApiError(404, "not found").body())
+        if not self._check_local_client():
+            return self.send_json(403, ApiError(403, "loopback JSON clients only").body())
         try:
             self._chat(self.server.app)
         except ApiError as e:
@@ -1265,6 +1292,8 @@ class Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     """ThreadingHTTPServer that carries the App and copes with an IPv6 loopback."""
 
+    daemon_threads = True
+
     def __init__(self, addr: tuple, handler, app: App):
         self.app = app
         if ":" in addr[0]:
@@ -1278,6 +1307,16 @@ class _Server(ThreadingHTTPServer):
 
 def make_server(app: App, host: str, port: int) -> ThreadingHTTPServer:
     return _Server((host, port), Handler, app)
+
+
+def _host_only(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0].lower()
+    return raw.lower()
 
 
 def _is_loopback(host: str) -> bool:

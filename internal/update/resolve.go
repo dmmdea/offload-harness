@@ -167,7 +167,10 @@ func (r *Resolver) get(ctx context.Context, rawURL, etag string, github bool) (b
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, etag, true, nil
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	b, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if rerr != nil {
+		return nil, "", false, fmt.Errorf("GET %s: reading body: %w", rawURL, rerr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", false, fmt.Errorf("GET %s: HTTP %d %s", rawURL, resp.StatusCode, truncate(strings.TrimSpace(string(b)), 200))
 	}
