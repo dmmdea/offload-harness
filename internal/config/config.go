@@ -2731,11 +2731,6 @@ func loadArmed(path string) (Config, error) {
 	// media path, so no media lease can exist on such a box and there is nothing for
 	// the gate to protect. Turning that into a fatal config error would break every
 	// subcommand over a condition that is already fatal only to media.
-	if strings.TrimSpace(c.FleetQueueHolder) != "" {
-		if err := netguard.TailnetURL(c.FleetQueueHolder); err != nil {
-			return c, fmt.Errorf("fleet_queue_holder: %w", err)
-		}
-	}
 	// The orphan grace is read by every lease reader (gpu status, offload_status, the fleet
 	// health, a waiter's refusal), so it is installed once here, like the lease directory.
 	gpulease.SetDefaultOrphanGrace(c.GPUOrphanGrace())
@@ -2887,6 +2882,11 @@ func load(path string) (Config, error) {
 	}
 	if err := netguard.SetTailnetSuffixes(zones); err != nil {
 		return c, err
+	}
+	if strings.TrimSpace(c.FleetQueueHolder) != "" {
+		if err := netguard.TailnetURL(c.FleetQueueHolder); err != nil {
+			return c, fmt.Errorf("fleet_queue_holder: %w", err)
+		}
 	}
 	if err := validateTailnetEndpoints("seat_endpoints", c.SeatEndpoints); err != nil {
 		return c, err

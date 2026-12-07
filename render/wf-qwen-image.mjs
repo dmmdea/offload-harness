@@ -108,7 +108,7 @@ export function buildQwenImage({
   // LoRA rides the MODEL only — the text encoder is a separate CLIPLoader here.
   const modelSrc = lora ? "4" : "1";
   if (lora) {
-    g["4"] = { class_type: recipe ? recipe.loraLoader : "LoraLoaderModelOnly", inputs: { model: ["1", 0], lora_name: lora, strength_model: loraStrength } };
+    g["4"] = { class_type: (recipe && recipe.loraLoader) || "LoraLoaderModelOnly", inputs: { model: ["1", 0], lora_name: lora, strength_model: loraStrength } };
   }
   g["5"] = { class_type: "ModelSamplingAuraFlow", inputs: { model: [modelSrc, 0], shift } };
 

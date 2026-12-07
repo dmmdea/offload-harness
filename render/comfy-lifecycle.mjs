@@ -431,12 +431,17 @@ export async function openComfyHold(api, { fetchImpl = fetch, timeoutMs = 5000 }
  * Only what a later call can ask differently for: --cache-none (single renders) against a warm session (none), and --reserve-vram. A
  * kept instance outlives the job it was launched for, so a call that needs another shape restarts it rather than run on the old one.
  */
-export function launchShapeGap(args, { warm = false, reserveVram = "1.0" } = {}) {
+export function launchShapeGap(args, { warm = false, keepResident = false, reserveVram = "1.0" } = {}) {
   if (!Array.isArray(args)) return "";
-  const cacheNone = args.map(String).includes("--cache-none");
-  if (cacheNone && warm) return "it was launched for single renders (--cache-none) and this call is a warm session";
-  if (!cacheNone && !warm) return "it was launched as a warm session (no --cache-none) and this call renders with --cache-none";
-  const had = argvFlagValue(args.map(String), "--reserve-vram");
+  const list = args.map(String);
+  const cacheNone = list.includes("--cache-none");
+  const wantWarm = warm || keepResident;
+  if (cacheNone && wantWarm) return "it was launched for single renders (--cache-none) and this call is a warm session";
+  if (!cacheNone && !wantWarm) return "it was launched as a warm session (no --cache-none) and this call renders with --cache-none";
+  const disableSmart = list.includes("--disable-smart-memory");
+  if (disableSmart && keepResident) return "it was launched with --disable-smart-memory and this call requests --ltx-keep-resident";
+  if (!disableSmart && !keepResident) return "it was launched without --disable-smart-memory (keep-resident) and this call requires --disable-smart-memory";
+  const had = argvFlagValue(list, "--reserve-vram");
   const want = String(reserveVram || "1.0");
   if (had !== null && Number(had) !== Number(want)) return `it was launched with --reserve-vram ${had} and this call needs ${want}`;
   return "";
@@ -721,12 +726,12 @@ function withPackWhitelisted(flags, pack) {
  * `idle` ({ yaml, pack, packFile }, null = none: the argv is then byte for byte what it was) adds the idle bound: its yaml once,
  * and the pack in the custom-node whitelist (see withPackWhitelisted).
  */
-export function launchFlags({ reserveVram = "1.0", warm = false, extraArgs = "", profile = { cudaDevice: "", dynamicVram: "" }, instance = null, comfyDir = "", warn = () => {}, launch = null, idle = null } = {}) {
-  const flags = ["--disable-smart-memory"];
+export function launchFlags({ reserveVram = "1.0", warm = false, keepResident = false, extraArgs = "", profile = { cudaDevice: "", dynamicVram: "" }, instance = null, comfyDir = "", warn = () => {}, launch = null, idle = null } = {}) {
+  const flags = keepResident ? [] : ["--disable-smart-memory"];
   // warm: a BATCH session keeps ComfyUI's model cache ON so the checkpoint loads once
   // for N renders; the caller still tears the whole session down at the batch boundary
   // (zero-always-warm moves from per-render to per-batch). Default stays cache-none.
-  if (!warm) flags.push("--cache-none");
+  if (!warm && !keepResident) flags.push("--cache-none");
   flags.push("--reserve-vram", String(reserveVram || "1.0"));
   // A multicard launch (render/wan-multicard.mjs multicardLaunch) adds the flags its placement needs right after the base ones:
   // --gpu-only, --disable-pinned-memory, the harness's extra-model-paths yaml and the custom-node whitelist. Its two cards are
@@ -1235,6 +1240,7 @@ export async function ensureComfy(opts = {}) {
     py = COMFY_PY,
     reserveVram = "1.0",
     warm = false,
+    keepResident = false,
     comfyUp: up = comfyUp,
     spawn = nodeSpawn,
     envFor = cudaVisibleEnv,
@@ -1334,7 +1340,7 @@ export async function ensureComfy(opts = {}) {
       // own made a box whose extras carry the reserve restart its kept instance on every call (launched with the extras' value,
       // "needs" the call's), and left a box whose extras gained one on the old reserve until the instance idled out.
       const extraReserve = argvFlagValue(String(env.COMFY_EXTRA_ARGS || "").split(/\s+/).filter(Boolean), "--reserve-vram");
-      const gap = launchShapeGap(keptOurs.args, { warm, reserveVram: extraReserve ?? reserveVram });
+      const gap = launchShapeGap(keptOurs.args, { warm, keepResident, reserveVram: extraReserve ?? reserveVram });
       const ownerBusy = typeof keptOurs.ownerPid === "number" && keptOurs.ownerPid !== process.pid && alive(keptOurs.ownerPid);
       if (gap && !ownerBusy) {
         const busy = await inUse(api, { queue: true });
@@ -1424,7 +1430,7 @@ export async function ensureComfy(opts = {}) {
   if (launchExtraReserve !== null && opts.reserveVram != null && Number(opts.reserveVram) !== 1 && Number(opts.reserveVram) !== Number(launchExtraReserve)) {
     log(`COMFY-RESERVE-WARN: the extra args carry --reserve-vram ${launchExtraReserve}, which overrides this call's ${opts.reserveVram}; ${launchExtraReserve} is live`);
   }
-  const flags = launchFlags({ reserveVram, warm, extraArgs: env.COMFY_EXTRA_ARGS, profile, instance: key ? instance : null, comfyDir, warn: log, launch, idle: wantPack ? idleExt : null });
+  const flags = launchFlags({ reserveVram, warm, keepResident, extraArgs: env.COMFY_EXTRA_ARGS, profile, instance: key ? instance : null, comfyDir, warn: log, launch, idle: wantPack ? idleExt : null });
   // Applied only if launchFlags found the files: the child's env and the probe below follow what it really launched.
   const idleApplied = wantPack && flags.some(idleYamlToken);
   // The process bound holds only if the pack is really in: without it, nothing would ever end a kept instance (the caller kills it).
@@ -1438,9 +1444,10 @@ export async function ensureComfy(opts = {}) {
   // one visible card, so neither the multi-GPU restore nor --cuda-device applies.
   // A multicard launch pins its two cards by uuid, storage card first: CUDA numbers the visible cards in that order, so the first
   // is cuda:0 whatever its nvidia-smi index, and the graph's cuda:0 / cuda:1 are the cards the lease holds.
-  const spawnEnv = launch ? { ...env, CUDA_VISIBLE_DEVICES: launch.cudaVisibleDevices, ...(launch.env || {}) }
+  const baseSpawnEnv = launch ? { ...env, CUDA_VISIBLE_DEVICES: launch.cudaVisibleDevices, ...(launch.env || {}) }
     : profile.cardUuid ? { ...env, CUDA_VISIBLE_DEVICES: profile.cardUuid }
     : flags.includes("--cuda-device") ? env : envFor();
+  const spawnEnv = keepResident ? { ...baseSpawnEnv, OFFLOAD_KEEP_RESIDENT: "1" } : baseSpawnEnv;
   // A keyed instance with no card is not pinned to anything: it sees every card its
   // environment shows, the display card included. That is the operator's explicit choice
   // (a side-by-side instance, a test), so it is allowed, but never silent.

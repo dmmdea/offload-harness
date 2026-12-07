@@ -1919,6 +1919,10 @@ func (m *Manager) Acquire(class Class, opts Options) (*Lease, error) {
 				self.WaitingFor = ""
 				m.refreshWaiter(self)
 			}
+		case errors.As(aerr, new(*errEpochLockBusy)):
+			// Transient contention on the machine-wide epoch lock must not abort
+			// a long --wait budget; retry on the next poll tick.
+			err = aerr
 		default:
 			// An impossible need included: waiting cannot cure it, so the request ends here.
 			return nil, aerr
@@ -2111,41 +2115,84 @@ func (m *Manager) bumpEpoch() (uint64, error) {
 	return next, nil
 }
 
-// withEpochLock runs fn while holding an exclusive-create lock beside the counter.
-// Exclusive creation is the same primitive the claim itself uses, so it works across
-// processes and languages rather than only across goroutines.
+var errEpochOSLockHeld = errors.New("gpulease: epoch OS lock held")
+
+type errEpochLockBusy struct {
+	msg string
+}
+
+func (e *errEpochLockBusy) Error() string { return e.msg }
+
+// withEpochLock runs fn while holding a kernel-enforced advisory lock on
+// epoch.lock.os alongside the legacy epoch.lock sentinel file.
+//
+// Taking the OS advisory lock first eliminates the O_EXCL + stale-break TOCTOU
+// race (two processes cannot break and overwrite each other's lock file) and
+// releases immediately if a holder crashes, while preserving the epoch.lock
+// sentinel for interoperability with older binaries and lock-observation tests.
 func (m *Manager) withEpochLock(fn func() error) error {
 	lock := m.epochLockPath()
+	osLock := lock + ".os"
+	busyErr := func() error {
+		return &errEpochLockBusy{
+			msg: fmt.Sprintf("gpulease: the epoch lock at %s did not clear in %s; "+
+				"remove it if no acquisition is in flight, and check the directory is writable",
+				lock, epochLockAttempts*epochLockPause),
+		}
+	}
 	for attempt := 0; ; attempt++ {
+		of, oerr := os.OpenFile(osLock, os.O_CREATE|os.O_RDWR, 0o666)
+		if oerr != nil {
+			if !errors.Is(oerr, os.ErrPermission) {
+				return fmt.Errorf("gpulease: could not take the epoch lock at %s: %w", lock, oerr)
+			}
+			if attempt >= epochLockAttempts {
+				return busyErr()
+			}
+			time.Sleep(epochLockPause)
+			continue
+		}
+		if lerr := tryLockEpochHandle(of); lerr != nil {
+			_ = of.Close()
+			if errors.Is(lerr, errEpochOSLockHeld) {
+				if attempt >= epochLockAttempts {
+					return busyErr()
+				}
+				time.Sleep(epochLockPause)
+				continue
+			}
+			return fmt.Errorf("gpulease: could not take the epoch lock at %s: %w", lock, lerr)
+		}
+
+		// We exclusively hold the kernel advisory lock. Now create the epoch.lock
+		// sentinel; if a legacy process or test holds epoch.lock without epoch.lock.os,
+		// respect it until it clears or ages past epochLockStale.
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+		if err != nil && (os.IsExist(err) || errors.Is(err, os.ErrPermission)) {
+			if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > epochLockStale {
+				// Safe from stale-break TOCTOU because we hold the kernel lock on osLock.
+				_ = removeClaim(lock)
+				f, err = os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+			}
+		}
 		if err == nil {
 			_ = f.Close()
-			defer os.Remove(lock)
+			defer func() {
+				_ = removeClaim(lock)
+				unlockEpochHandle(of)
+				_ = of.Close()
+			}()
 			defer beginEpochHold(m.leaseDir())() // the gate takes no more than lockGateCap of this hold (gate.go)
 			return fn()
 		}
-		// CONTENTION ON WINDOWS DOES NOT ALWAYS LOOK LIKE EEXIST. Deleting a file whose
-		// handle is still open marks it delete-PENDING, and a create issued in that
-		// window fails with ACCESS_DENIED rather than "already exists". Treating that as
-		// fatal turned an ordinary release-and-reacquire race into a hard acquisition
-		// failure — measured, with 8 concurrent acquirers. Both spellings mean "someone
-		// else has it", so both retry; a genuinely unwritable root is already refused up
-		// front by probeWritable, and anything still failing here falls out of the spin
-		// below with a message naming both causes.
+
+		unlockEpochHandle(of)
+		_ = of.Close()
 		if !os.IsExist(err) && !errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("gpulease: could not take the epoch lock at %s: %w", lock, err)
 		}
-		// A process that died mid-bump must not wedge every future acquisition on this
-		// machine. The critical section is two file operations wide, so a lock older
-		// than epochLockStale is debris, not contention.
-		if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > epochLockStale {
-			_ = os.Remove(lock)
-			continue
-		}
 		if attempt >= epochLockAttempts {
-			return fmt.Errorf("gpulease: the epoch lock at %s did not clear in %s; "+
-				"remove it if no acquisition is in flight, and check the directory is writable",
-				lock, epochLockAttempts*epochLockPause)
+			return busyErr()
 		}
 		time.Sleep(epochLockPause)
 	}
@@ -2212,8 +2259,10 @@ func removeClaim(path string) error {
 }
 
 // readEpoch returns the current fencing counter. Callers must hold the epoch lock.
+// Uses readSharedFile so Windows post-rename ENOENT flickers and delete-pending
+// refusals settle or fail closed instead of resetting the counter to 0.
 func (m *Manager) readEpoch() (uint64, error) {
-	b, err := os.ReadFile(m.epochPath())
+	b, err := readSharedFile(m.epochPath())
 	switch {
 	case err == nil:
 		v, perr := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
@@ -2230,6 +2279,39 @@ func (m *Manager) readEpoch() (uint64, error) {
 	default:
 		return 0, fmt.Errorf("gpulease: reading fencing counter: %w", err)
 	}
+}
+
+// maxLiveEpochLocked returns the highest fencing epoch present across any
+// existing whole-node record, card-scoped record, or heartbeat file so the
+// monotonic counter can never regress onto an epoch still on disk.
+func (m *Manager) maxLiveEpochLocked() uint64 {
+	var hi uint64
+	if meta, err := m.readMeta(); err == nil && meta != nil && meta.Epoch > hi {
+		hi = meta.Epoch
+	}
+	if entries, err := os.ReadDir(m.v2Dir()); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if isStagedName(name) || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			if ep, perr := strconv.ParseUint(strings.TrimSuffix(name, ".json"), 10, 64); perr == nil && ep > hi {
+				hi = ep
+			}
+		}
+	}
+	if entries, err := os.ReadDir(m.leaseDir()); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if isStagedName(name) || !strings.HasPrefix(name, "hb.") {
+				continue
+			}
+			if ep, perr := strconv.ParseUint(strings.TrimPrefix(name, "hb."), 10, 64); perr == nil && ep > hi {
+				hi = ep
+			}
+		}
+	}
+	return hi
 }
 
 // writeEpoch publishes a counter value atomically. Callers must hold the epoch lock.
@@ -2539,21 +2621,27 @@ func (l *Lease) Release() error {
 		}
 		return nil
 	}
-	meta, err := l.mgr.readMeta()
-	if isIOFailure(err) {
-		// The record may well be there and be ours: it could not be read. "Already gone" would be a claim about a lease nobody
-		// looked at, and a holder that believed it would exit over a held lease. Leave it releasable: the caller was told.
+	err := l.mgr.withEpochLock(func() error {
+		meta, rerr := l.mgr.readMeta()
+		if isIOFailure(rerr) {
+			// The record may well be there and be ours: it could not be read. "Already gone" would be a claim about a lease nobody
+			// looked at, and a holder that believed it would exit over a held lease. Leave it releasable: the caller was told.
+			return &RecordUnreadableError{Epoch: l.epoch, Err: rerr}
+		}
+		if rerr != nil || meta == nil {
+			return nil // already gone
+		}
+		if meta.Epoch != l.epoch {
+			return nil // fenced out; the lease is someone else's now — leave it alone
+		}
+		l.mgr.clearUnloadMarkers()
+		if cerr := removeClaim(l.mgr.metaPath()); cerr != nil {
+			return cerr
+		}
+		return nil
+	})
+	if err != nil {
 		l.done.Store(false)
-		return fmt.Errorf("gpulease: releasing lease: %w", &RecordUnreadableError{Epoch: l.epoch, Err: err})
-	}
-	if err != nil || meta == nil {
-		return nil // already gone
-	}
-	if meta.Epoch != l.epoch {
-		return nil // fenced out; the lease is someone else's now — leave it alone
-	}
-	l.mgr.clearUnloadMarkers()
-	if err := removeClaim(l.mgr.metaPath()); err != nil {
 		return fmt.Errorf("gpulease: releasing lease: %w", err)
 	}
 	return nil

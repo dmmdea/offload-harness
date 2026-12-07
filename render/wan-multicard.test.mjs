@@ -347,6 +347,11 @@ test("checkComfyDevices compares ComfyUI's own device list with the pinned pair:
   const big = M.resolveWanCards({ tokens: ["0", "2"], source: "t", cards: [{ ...CARDS[0], totalMiB: 16000 }, { ...CARDS[2], totalMiB: 24000 }] });
   assert.deepEqual(M.checkComfyDevices([dev(16000), dev(24000)], big), [], "storage (smaller) first, compute second");
   assert.equal(M.checkComfyDevices([dev(24000), dev(16000)], big).length, 2, "the order is checked, not only the pair");
+  // 3-card storage-first launches must validate pair.rest (regression H-3).
+  const third = { index: 3, uuid: "GPU-33333333-0000-0000-0000-000000000000", name: "Test GPU A", totalMiB: 16311, freeMiB: 16000, display: false, displayUnknown: false };
+  const triple = { ...pair(), rest: [third] };
+  assert.deepEqual(M.checkComfyDevices([dev(16311), dev(16311), dev(16311)], triple, M.CARD_ORDER_STORAGE_FIRST), [], "3-card storage-first passes checkComfyDevices");
+  assert.match(M.checkComfyDevices([dev(16311), dev(16311)], triple, M.CARD_ORDER_STORAGE_FIRST)[0], /not the 3/);
 });
 
 // F15. All three cards of the machine are 15.9 GiB, and the display card (a different model) is within the 5 percent the size check allows, so a pin that

@@ -142,13 +142,16 @@ func estimateDynamicRouteGiB(route hostneed.Route, cfg config.Config, params map
 		if res <= 0 {
 			res = 1024
 		}
-		refs := 1
-		if list, ok := params["refs"].([]string); ok {
-			refs += len(list)
-		} else if list, ok := params["refs"].([]any); ok {
-			refs += len(list)
+		perImgMP := float64(res*res) / 1e6
+		mpParam := paramFloat(params, "megapixels")
+		if mpParam <= 0 {
+			mpParam = cfg.GenEditMegapixels
 		}
-		mp := float64(refs+1) * float64(res*res) / 1e6
+		if mpParam > 0 {
+			perImgMP = math.Max(perImgMP, mpParam)
+		}
+		refs := 1 + len(imagegenStrings(params["images"]))
+		mp := float64(refs+1) * perImgMP
 		act = math.Max(act, 1.5*mp)
 	case hostneed.RouteAnimate:
 		w := paramIntOr(params, "width", 482)
@@ -224,10 +227,15 @@ func estimateDynamicVideoGiB(cfg config.Config, renderFamily string, over hostne
 
 // planDynamic selects the optimal 1..N card set for a dynamic media job right now:
 // free non-display cards first, scaling up to N cards as needed, and optionally including the idle
-// display card as bounded storage (<= displayCapPct) only when the operator is idle/away.
-func planDynamic(need mediaNeed, cards []gpuprobe.Card, busy map[string]bool, displayIdleOK bool, displayCapPct int) mediaPlan {
+// display card as bounded storage (<= displayCapPct and preserving displayFloorGiB) only when the
+// operator is idle/away and the display card is not already busy.
+func planDynamic(need mediaNeed, cards []gpuprobe.Card, busy map[string]bool, displayIdleOK bool, displayCapPct int, displayFloorGiB ...float64) mediaPlan {
 	if len(cards) == 0 {
 		return mediaPlan{whole: true}
+	}
+	floorGiB := 0.0
+	if len(displayFloorGiB) > 0 && displayFloorGiB[0] > 0 {
+		floorGiB = displayFloorGiB[0]
 	}
 	nonDispIDs, _ := nonDisplayCards(cards)
 	if len(nonDispIDs) == 0 {
@@ -272,9 +280,18 @@ func planDynamic(need mediaNeed, cards []gpuprobe.Card, busy map[string]bool, di
 		for i := range cards {
 			c := cards[i]
 			if c.Display && !c.DisplayUnknown {
+				if busy[strings.ToLower(c.LeaseID())] {
+					break
+				}
 				total := c.VRAMTotalGiB
 				used := math.Max(0, c.VRAMTotalGiB-c.VRAMFreeGiB)
 				room := total*float64(displayCapPct)/100.0 - used - dynamicDisplayHeadroom
+				if floorGiB > 0 {
+					floorRoom := c.VRAMFreeGiB - floorGiB - dynamicDisplayHeadroom
+					if floorRoom < room {
+						room = floorRoom
+					}
+				}
 				if room >= dynamicMinDisplayShareGB {
 					cp := c
 					dispCard = &cp
@@ -359,15 +376,33 @@ func (p *Pipeline) busyCardSet(ctx context.Context, m *gpulease.Manager, cards [
 }
 
 // dynamicDisplayAllowed reports whether the operator's idle display gate currently permits bounded storage use (Law L6).
-func (p *Pipeline) dynamicDisplayAllowed(cards []gpuprobe.Card) (bool, int) {
-	capPct := config.DefaultGPUDisplayCapPct
-	if p.cfg.GPUDisplayCapPct != nil && *p.cfg.GPUDisplayCapPct > 0 {
-		capPct = *p.cfg.GPUDisplayCapPct
+func (p *Pipeline) dynamicDisplayAllowed(cards []gpuprobe.Card) (bool, int, float64) {
+	capPct := p.cfg.LiveGPUDisplayCap()
+	floorGiB := p.cfg.DisplayFloorGiB()
+	if capPct <= 0 {
+		return false, 0, floorGiB
 	}
 	if gpualloc.DisplayBusy(p.cfg, cards) != "" {
-		return false, capPct
+		return false, capPct, floorGiB
 	}
-	return true, capPct
+	return true, capPct, floorGiB
+}
+
+// planUsesDisplay reports whether ids include any display or display-unknown card.
+func planUsesDisplay(cards []gpuprobe.Card, ids []string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[strings.ToLower(id)] = true
+	}
+	for _, c := range cards {
+		if (c.Display || c.DisplayUnknown) && want[strings.ToLower(c.LeaseID())] {
+			return true
+		}
+	}
+	return false
 }
 
 // acquireInheritedDynamic serves a dynamic (auto) media call running inside a parent GPU lease.

@@ -27,7 +27,7 @@ import {
 } from "./multicard-recipes.mjs";
 
 /** The image runners' flags: the Wan placement's --wan-placement, --wan-resident-gb and --wan-cards with the prefix dropped. */
-export const IMAGE_FLAG_NAMES = Object.freeze(["placement", "resident-gb", "cards"]);
+export const IMAGE_FLAG_NAMES = Object.freeze(["placement", "resident-gb", "cards", "display-gb"]);
 
 /** GiB the compute card keeps for the CUDA context and the allocator's slack, beyond a recipe's activations (the Wan placement's figure). */
 const COMPUTE_CARD_CONTEXT_GIB = 0.5;
@@ -169,17 +169,20 @@ export function planImageMulticard({
     const scaledAct = (recipe.activationsGiB || 2.5) * scale;
     const computeTotal = pair.compute.totalMiB / 1024;
     const maxRes = Math.max(0, computeTotal - scaledAct - COMPUTE_CARD_CONTEXT_GIB);
+    const dimLabel = canvas && Number(canvas.width) > 0 && Number(canvas.height) > 0 ? `${canvas.width}x${canvas.height}` : "requested";
     if (scaledAct + COMPUTE_CARD_CONTEXT_GIB > computeTotal) {
-      throw placementError(`canvas ${canvas.width}x${canvas.height} needs ~${scaledAct.toFixed(1)} GiB of sampler activations, exceeding compute card idx ${pair.compute.index} (${computeTotal.toFixed(1)} GiB) even with 0 GiB resident DiT`);
+      throw placementError(`canvas ${dimLabel} needs ~${scaledAct.toFixed(1)} GiB of sampler activations, exceeding compute card idx ${pair.compute.index} (${computeTotal.toFixed(1)} GiB) even with 0 GiB resident DiT`);
     }
     if (residentGb !== null && residentGb > maxRes) {
       const lowered = Math.floor(maxRes * 2) / 2;
-      say(`CANVAS-SCALE-NOTE: ${canvas.width}x${canvas.height} (${(askedPixels / 1e6).toFixed(2)} MP) scales activations to ~${scaledAct.toFixed(1)} GiB on compute card idx ${pair.compute.index}; lowering DiT resident share from ${residentGb} to ${lowered} GiB and spreading remainder across storage card(s)`);
+      say(`CANVAS-SCALE-NOTE: ${dimLabel} (${(askedPixels / 1e6).toFixed(2)} MP) scales activations to ~${scaledAct.toFixed(1)} GiB on compute card idx ${pair.compute.index}; lowering DiT resident share from ${residentGb} to ${lowered} GiB and spreading remainder across storage card(s)`);
       residentGb = lowered;
     } else if (scale > 1) {
-      say(`CANVAS-SCALE-NOTE: ${canvas.width}x${canvas.height} (${(askedPixels / 1e6).toFixed(2)} MP) exceeds the measured ${(refPixels / 1e6).toFixed(2)} MP reference; estimated compute activations ~${scaledAct.toFixed(1)} GiB fit inside ${computeTotal.toFixed(1)} GiB`);
+      say(`CANVAS-SCALE-NOTE: ${dimLabel} (${(askedPixels / 1e6).toFixed(2)} MP) exceeds the measured ${(refPixels / 1e6).toFixed(2)} MP reference; estimated compute activations ~${scaledAct.toFixed(1)} GiB fit inside ${computeTotal.toFixed(1)} GiB`);
     }
-    // Spread donor blocks across 2..N cards when >2 cards are leased (widest PCIe first; last card takes '*').
+    // Spread donor blocks across 2..N cards when >2 cards are leased.
+    // Law L6 / Invariant 1b: a display card receives ONLY a bounded explicit share (<= 60% cap minus current VRAM)
+    // and NEVER takes wildcard '*' or vaeDevice — those always stay on a non-display storage card.
     const ordered = pairCards(pair, devices.order);
     if (ordered.length > 2 && recipe.unet.loader !== "plain") {
       const devOf = (c) => `cuda:${ordered.indexOf(c)}`;
@@ -187,16 +190,26 @@ export function planImageMulticard({
       const ditTotal = recipe.estDitGiB || (recipe.peakGiB ? Math.max(12, (recipe.unet.residentGb || 0) + (recipe.peakGiB.storage || 8)) : 16);
       let left = Math.max(0, ditTotal - (residentGb || 0));
       const parts = [`${devOf(pair.compute)},${Number((residentGb || 0).toFixed(2))}gb`];
-      const storageCards = ordered.filter((c) => c !== pair.compute);
-      for (let i = 0; i < storageCards.length; i++) {
-        const sc = storageCards[i];
-        const isLast = i === storageCards.length - 1;
+      const nonDispStores = ordered.filter((c) => c !== pair.compute && c !== pair.display);
+      if (pair.display && pair.displayGb > 0 && left > 0) {
+        const total = pair.display.totalMiB / 1024;
+        const used = Math.max(0, (pair.display.totalMiB - pair.display.freeMiB) / 1024);
+        const cap = Math.max(0, 0.60 * total - used - 0.8);
+        const take = Math.min(pair.displayGb, cap, left);
+        if (take >= 0.5) {
+          parts.push(`${devOf(pair.display)},${Number(take.toFixed(2))}gb`);
+          left -= take;
+        }
+      }
+      for (let i = 0; i < nonDispStores.length; i++) {
+        const sc = nonDispStores[i];
+        const isLast = i === nonDispStores.length - 1;
         if (isLast) {
           parts.push(`${devOf(sc)},*`);
           vaeDevice = devOf(sc);
           break;
         }
-        const cap = sc === pair.display ? pair.displayGb : Math.max(0, sc.totalMiB / 1024 - reserve - 0.8);
+        const cap = Math.max(0, sc.totalMiB / 1024 - reserve - 0.8);
         const take = Math.min(cap, left);
         if (take > 0) {
           parts.push(`${devOf(sc)},${Number(take.toFixed(2))}gb`);

@@ -5,6 +5,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
+	"github.com/dmmdea/offload-harness/internal/hostneed"
 )
 
 func testFourCardBox() []gpuprobe.Card {
@@ -62,5 +63,29 @@ func TestPlanDynamicAdaptsToJobSizeAndLiveGPUState(t *testing.T) {
 	pOne := planDynamic(mediaNeed{Kind: needDynamic, DynamicModelGiB: 28.0}, oneCard, nil, false, 60)
 	if pOne.dynamicPlacement != config.PlacementSingle || len(pOne.ids) != 1 {
 		t.Fatalf("1-GPU box: got placement=%q ids=%v, want single fallback", pOne.dynamicPlacement, pOne.ids)
+	}
+
+	// 6. Busy display card is never selected even when operator is away.
+	pBusyDisp := planDynamic(mediaNeed{Kind: needDynamic, DynamicModelGiB: 48.0}, cards, map[string]bool{c2: true}, true, 60)
+	if pBusyDisp.displayStorageGiB != 0 || len(pBusyDisp.ids) != 3 {
+		t.Fatalf("busy display card must not be chosen: ids=%v disp=%.1f", pBusyDisp.ids, pBusyDisp.displayStorageGiB)
+	}
+
+	// 7. DisplayFloorGiB caps display storage room (13.9 free - 12.5 floor - 0.8 headroom = 0.6 < 1.0 min -> excluded).
+	pFloor := planDynamic(mediaNeed{Kind: needDynamic, DynamicModelGiB: 48.0}, cards, nil, true, 60, 12.5)
+	if pFloor.displayStorageGiB != 0 || len(pFloor.ids) != 3 {
+		t.Fatalf("DisplayFloorGiB must block display card when free headroom is below floor: ids=%v disp=%.1f", pFloor.ids, pFloor.displayStorageGiB)
+	}
+}
+
+func TestEstimateDynamicRouteEditReadsImagesParam(t *testing.T) {
+	cfg := config.Default()
+	base := estimateDynamicRouteGiB(hostneed.RouteEdit, cfg, map[string]any{"resolution": 1024})
+	multi := estimateDynamicRouteGiB(hostneed.RouteEdit, cfg, map[string]any{
+		"resolution": 1024,
+		"images":     []string{"ref1.png", "ref2.png", "ref3.png"},
+	})
+	if multi <= base {
+		t.Fatalf("multi-image edit estimate (%.2f) should exceed single-image estimate (%.2f)", multi, base)
 	}
 }

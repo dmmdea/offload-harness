@@ -633,6 +633,16 @@ class OffloadCLIPLoaderDisTorch2:
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
+        # When OFFLOAD_KEEP_RESIDENT=1 (LTX-2.5 --ltx-keep-resident), OffloadFreeAfterEncode is
+        # skipped so the 14.3 GiB encoder stays resident across clips; return a stable cache key
+        # so ComfyUI reuses the resident CLIP instead of loading a second copy and OOMing.
+        if os.environ.get("OFFLOAD_KEEP_RESIDENT") == "1":
+            return (
+                kwargs.get("clip_name", ""),
+                kwargs.get("type", ""),
+                kwargs.get("device", ""),
+                kwargs.get("expert_mode_allocations", ""),
+            )
         # OffloadFreeAfterEncode frees the encoder's weights in place after each prompt,
         # so ComfyUI must never hand a later prompt in a warm session a cached spent CLIP.
         return float("nan")

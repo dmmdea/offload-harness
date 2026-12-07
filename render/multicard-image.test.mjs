@@ -43,12 +43,35 @@ const plan = (over = {}) => I.planImageMulticard({
 });
 const never = () => { throw new Error("the card table was read"); };
 
-test("the flags are the Wan ones generalised: --placement, --resident-gb, --cards", () => {
-  assert.deepEqual([...I.IMAGE_FLAG_NAMES], ["placement", "resident-gb", "cards"]);
-  for (const k of ["placement", "resident-gb", "cards"]) assert.ok(SHARED_BINDING_FLAGS.includes(k), `${k} is a shared binding flag of the batch (not per-job)`);
+test("the flags are the Wan ones generalised: --placement, --resident-gb, --cards, --display-gb", () => {
+  assert.deepEqual([...I.IMAGE_FLAG_NAMES], ["placement", "resident-gb", "cards", "display-gb"]);
+  for (const k of ["placement", "resident-gb", "cards", "display-gb"]) assert.ok(SHARED_BINDING_FLAGS.includes(k), `${k} is a shared binding flag of the batch (not per-job)`);
   const args = jobArgs({ out: "o.png", prompt: "p" }, { placement: "multicard", "resident-gb": "6", cards: "a,b" });
   for (const [k, v] of [["--placement", "multicard"], ["--resident-gb", "6"], ["--cards", "a,b"]]) assert.equal(args[args.indexOf(k) + 1], v, k);
   assert.ok(!jobArgs({ out: "o.png", prompt: "p", placement: "multicard" }, {}).includes("--placement"), "a job may not set the binding");
+});
+
+test("auto 3-card placement with idle display card never assigns wildcard '*' or vaeDevice to display card (Law L6)", () => {
+  const dispCard = { index: 2, uuid: "GPU-33333333-0000-0000-0000-000000000000", name: "Display Card", totalMiB: 16384, freeMiB: 13312, display: true, displayUnknown: false };
+  const c0 = { index: 0, uuid: "GPU-11111111-0000-0000-0000-000000000000", name: "Card 0", totalMiB: 16384, freeMiB: 16000, display: false, displayUnknown: false };
+  const c1 = { index: 1, uuid: "GPU-22222222-0000-0000-0000-000000000000", name: "Card 1", totalMiB: 16384, freeMiB: 16000, display: false, displayUnknown: false };
+  const p = I.planImageMulticard({
+    route: "image",
+    family: "qwen-image",
+    unet: "qwen_image_2512_bf16.safetensors",
+    clip: "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    flags: { placement: "auto", "display-gb": "5" },
+    env: { GPU_LEASE_DEVICES: `${c0.uuid},${c1.uuid},${dispCard.uuid}` },
+    comfyDir: "/c",
+    canvas: { width: 1328, height: 1328 },
+    cards: () => [c0, c1, dispCard],
+    links: () => new Map(),
+    listFn: INSTALLED,
+  });
+  const ordered = W.pairCards(p.pair, "storage-first");
+  const dispDev = `cuda:${ordered.indexOf(dispCard)}`;
+  assert.ok(!p.ditAllocation.includes(`${dispDev},*`), `display card ${dispDev} must never take wildcard '*': ${p.ditAllocation}`);
+  assert.notEqual(p.vaeDevice, dispDev, `vaeDevice must never sit on display card ${dispDev}`);
 });
 
 test("single is the default: no card table is read, nothing is launched", () => {

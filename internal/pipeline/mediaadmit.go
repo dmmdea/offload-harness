@@ -297,10 +297,12 @@ func (p *Pipeline) declaredLoad(ctx context.Context, need mediaNeed, cards []gpu
 		}
 	}
 	var declared hostneed.Need
-	if need.RAMPair != nil {
+	if need.RAMPair != nil && (need.Kind != needDynamic || len(ids) == 2) {
 		declared = need.RAMPair(hostneed.LargestCardGiB(cards, ids), hostneed.LeasedCardsGiB(cards, ids))
-	} else {
+	} else if need.RAM != nil {
 		declared = need.RAM(hostneed.LargestCardGiB(cards, ids))
+	} else {
+		declared = need.RAMPair(hostneed.LargestCardGiB(cards, ids), hostneed.LeasedCardsGiB(cards, ids))
 	}
 	n := p.calibratedRAM(declared, need.Foot)
 	if n.GiB > 0 || n.CardOnly { // a measured card-only 0 is said too: nothing corrects it afterwards, so the log is where a false one can be seen
@@ -1062,8 +1064,8 @@ func (p *Pipeline) acquireCardScoped(ctx context.Context, reason string, ttl, wa
 			plan = mediaPlan{whole: true, dynamicPlacement: config.PlacementSingle}
 		} else {
 			busy := p.busyCardSet(ctx, m, cards)
-			dispOK, dispCap := p.dynamicDisplayAllowed(cards)
-			plan = planDynamic(need, cards, busy, dispOK, dispCap)
+			dispOK, dispCap, dispFloor := p.dynamicDisplayAllowed(cards)
+			plan = planDynamic(need, cards, busy, dispOK, dispCap, dispFloor)
 		}
 	} else {
 		plan, perr = planMedia(need, cards, terr)
@@ -1323,6 +1325,43 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 	build := func() (gpulease.AllocInput, error) {
 		return p.mediaAllocInput(ctx, m, gpualloc.Need{Claimed: claimedNow(), RAMGiB: askRAM}, reads)
 	}
+	// buildGrantCheck builds an AllocInput for Law L6 grant-time display verification.
+	// Dynamic plans that touch the display card pass their bounded display storage share
+	// as VRAMGiB so GrantCheck re-verifies presence, gpu_display_cap_pct, and DisplayFloorGiB.
+	buildGrantCheck := func(curPlan mediaPlan, curIDs []string) func() error {
+		if curPlan.auto {
+			return gpualloc.GrantCheck(build, curIDs)
+		}
+		if curPlan.displayStorageGiB > 0 || planUsesDisplay(cards, curIDs) {
+			needVRAM := curPlan.displayStorageGiB
+			if needVRAM < 1.0 {
+				needVRAM = 1.0
+			}
+			b := func() (gpulease.AllocInput, error) {
+				return p.mediaAllocInput(ctx, m, gpualloc.Need{Claimed: claimedNow(), RAMGiB: askRAM, VRAMGiB: needVRAM}, reads)
+			}
+			return gpualloc.GrantCheck(b, curIDs)
+		}
+		return nil
+	}
+	replanDynamic := func() {
+		if need.Kind != needDynamic {
+			return
+		}
+		if fresh, _, ferr := p.alloc.CardTable(ctx, p.cfg); ferr == nil && len(fresh) > 0 {
+			cards = fresh
+			reads.cards, reads.at = fresh, time.Now()
+		}
+		busy := p.busyCardSet(ctx, m, cards)
+		for id := range claimedNow() {
+			busy[strings.ToLower(id)] = true
+		}
+		dispOK, dispCap, dispFloor := p.dynamicDisplayAllowed(cards)
+		nextPlan := planDynamic(need, cards, busy, dispOK, dispCap, dispFloor)
+		if !nextPlan.whole {
+			plan = nextPlan
+		}
+	}
 
 	// An auto plan chooses its card from the display card's cap and the VRAM in use as they are when it
 	// chooses, and the place in line it takes can be long. The grant puts the same rule again
@@ -1366,7 +1405,8 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 			if free {
 				if !mediaSlots.tryTake(ids) {
 					// A job in this process holds it and has no lease record to show: it is claimed.
-					if plan.auto && lost < mediaClaimRetries {
+					if (plan.auto || need.Kind == needDynamic) && lost < mediaClaimRetries {
+						replanDynamic()
 						continue
 					}
 					free = false
@@ -1386,6 +1426,9 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 					if tokenID != "" {
 						try.QueuedSince = since
 					}
+					if gc := buildGrantCheck(plan, ids); gc != nil {
+						try.GrantCheck = gc
+					}
 					lease, err := m.Acquire(gpulease.ClassMedia, try)
 					if err == nil {
 						stopKeep()
@@ -1394,7 +1437,14 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 					mediaSlots.release(ids)
 					var held *gpulease.ErrHeld
 					var short *gpulease.ErrHostRAM
+					var refused *gpulease.ErrGrantRefused
 					switch {
+					case errors.As(err, &refused):
+						if (plan.auto || need.Kind == needDynamic) && lost < mediaClaimRetries {
+							replanDynamic()
+							continue
+						}
+						return mediaGrant{}, &errGPUBusy{detail: refused.Error()}
 					case errors.As(err, &short):
 						// The cards are free and the HOST's memory is not. Allocating again cannot
 						// help, so this call goes to the queue below, which waits for the room in the
@@ -1405,8 +1455,9 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 						hostShort = short
 					case !errors.As(err, &held) && !errors.Is(err, gpulease.ErrStillQueued):
 						return mediaGrant{}, err
-					case plan.auto && lost < mediaClaimRetries:
-						continue // another claimant took it first: allocate again with its claim visible
+					case (plan.auto || need.Kind == needDynamic) && lost < mediaClaimRetries:
+						replanDynamic()
+						continue // another claimant took it first: re-plan with its claim visible
 					}
 					free = false
 				}
@@ -1436,17 +1487,18 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 		}
 		qo := optsFor(ids)
 		qo.Wait, qo.WaitOut = remaining(), true
-		if plan.auto {
+		if gc := buildGrantCheck(plan, ids); gc != nil {
 			// The set was chosen from the presence and the floor as they were; the grant asks again.
 			qo.QueuedSince = since
-			qo.GrantCheck = gpualloc.GrantCheck(build, ids)
+			qo.GrantCheck = gc
 		}
 		stopKeep() // the waiter the lease wait registers stands for the place from here
 		lease, err := m.Acquire(gpulease.ClassMedia, qo)
 		if err != nil {
 			mediaSlots.release(ids)
 			var refused *gpulease.ErrGrantRefused
-			if plan.auto && errors.As(err, &refused) && refusals < mediaClaimRetries {
+			if (plan.auto || need.Kind == needDynamic || planUsesDisplay(cards, ids)) && errors.As(err, &refused) && refusals < mediaClaimRetries {
+				replanDynamic()
 				continue // the card no longer qualifies: choose again from fresh readings
 			}
 			var held *gpulease.ErrHeld

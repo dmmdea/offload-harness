@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/seatproxy"
 )
 
@@ -19,13 +20,23 @@ func runSeatProxy(args []string) error {
 	fs := flag.NewFlagSet("seat-proxy", flag.ExitOnError)
 	fs.String("config", "", "config file path")
 	listenFlag := fs.String("listen", "127.0.0.1:11436", "listen address (default: 127.0.0.1:11436)")
+	trustedFlag := fs.Bool("listen-trusted-network", false, "allow --listen to bind a specific non-loopback address (never all interfaces)")
 	upstreamFlag := fs.String("upstream", "", "upstream llama-swap base URL (default: http://127.0.0.1:11437)")
 	waitFlag := fs.Duration("wait", seatproxy.DefaultWait, "max time to queue a model-loading request behind an active GPU lease")
 	_ = fs.Parse(args)
 
+	if err := netguard.Validate(*listenFlag, *trustedFlag); err != nil {
+		return fmt.Errorf("seat-proxy: %w", err)
+	}
+
 	// Load config so modelaffinity.SetGPULease, SetSeatPins and SetCardOrder are
 	// armed from the exact same resolution rules as the rest of the harness.
-	_, _ = loadCfgWithSource(fs)
+	// Refuse a broken or missing explicit config rather than serving silently
+	// disarmed on built-in defaults.
+	_, src := loadCfgWithSource(fs)
+	if err := refuseBrokenConfig("seat-proxy", src); err != nil {
+		return err
+	}
 
 	upstream := *upstreamFlag
 	if upstream == "" {
@@ -46,6 +57,7 @@ func runSeatProxy(args []string) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -275,7 +275,7 @@ export function buildGraphFromArgs(pos, flags, { stage = stageInput, vramTotalBy
       // The decode mode goes to the Wan builder alone: Hunyuan 1.5 and LTX 2.5 keep their own
       // VAEDecodeTiled (other VAEs, never measured), so their calls above are untouched by it.
       // multicard (planMulticard) is the card-only placement; absent, the call is the one that always was.
-      graph = model === "hunyuan" ? buildHunyuan15I2V(common) : buildWan22I2V({ ...common, decode: wanDecodeMode(flags), vramTotalBytes, ...(multicard ? { placement: "multicard", residentGb: multicard.residentGb } : {}) });
+      graph = model === "hunyuan" ? buildHunyuan15I2V(common) : buildWan22I2V({ ...common, decode: wanDecodeMode(flags), vramTotalBytes, ...(multicard ? { placement: "multicard", residentGb: multicard.residentGb, ...(multicard.ditAllocation ? { ditAllocation: multicard.ditAllocation } : {}) } : {}) });
     }
   }
   return { graph, seed, model };
@@ -545,9 +545,11 @@ export function planRun(argv, { env = process.env, comfyDir = COMFY_DIR, planFn 
   // the CALLER's env: multicard.env now carries the derived COMFY_API, which would read as a port the caller gave
   const note = multicard ? portNote(flags, env, api) : "";
   const keepResident = !!(multicard && multicard.ltx && multicard.ltx.keepResident);
+  // Under keepResident, do NOT force keepComfy: true (which zeroes COMFY_IDLE_EXIT_SEC and orphans ComfyUI);
+  // leave keepComfy to explicit --keep-comfy so ADR 0097's self-bounded idle exit reaps ComfyUI cleanly.
   const slot = {
-    noLock: flags["no-lock"], keepComfy: flags["keep-comfy"] || keepResident, comfyManaged: true, api, reserveVram: flags["reserve-vram"],
-    ...(keepResident ? { warm: true } : {}),
+    noLock: flags["no-lock"], ...(flags["keep-comfy"] ? { keepComfy: true } : {}), comfyManaged: true, api, reserveVram: flags["reserve-vram"],
+    ...(keepResident ? { warm: true, keepResident: true } : {}),
     family: familySignature("video-" + (flags.model || "wan"), flags.transformer || flags["high-unet"]),
     ...(multicard ? { launch: multicard.launch, instanceEnv: multicard.env } : {}),
   };

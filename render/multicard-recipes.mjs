@@ -156,6 +156,9 @@ export function dynamicRecipe({ route, family, unet, clip } = {}) {
     const isBf16 = /bf16|fp16/i.test(unetName);
     const estDitGiB = isBf16 ? (fam === "qwen-image" ? 38.1 : fam === "krea2" ? 24.5 : 16.0) : 14.5;
     const clipType = fam === "krea2" ? "krea2" : fam === "acestep" ? "ace" : "qwen_image";
+    const isDual = fam === "acestep";
+    // Dual encoders only work with the plain DualCLIPLoaderMultiGPU (never distorch2-host).
+    const clipLoader = (!isDual && clipName && /bf16/i.test(clipName)) ? "distorch2-host" : "plain";
     return {
       id: `${fam}/dynamic`,
       route: route || "image",
@@ -163,7 +166,8 @@ export function dynamicRecipe({ route, family, unet, clip } = {}) {
       quant: isGguf ? "gguf" : isBf16 ? "bf16" : "dynamic",
       ...(is21 ? { cardOrder: CARD_ORDER_COMPUTE_FIRST } : {}),
       unet: { loader: isGguf ? "gguf-distorch2" : "distorch2", residentGb: 6 },
-      clip: { loader: clipName && /bf16/i.test(clipName) ? "distorch2-host" : "plain", residentGb: 6, ...(fam === "acestep" ? { dual: true } : {}) },
+      clip: { loader: clipLoader, ...(clipLoader !== "plain" ? { residentGb: 6 } : {}), ...(isDual ? { dual: true } : {}) },
+      loraLoader: "LoraLoaderModelOnly",
       clipType,
       basis: "dynamic",
       estDitGiB,

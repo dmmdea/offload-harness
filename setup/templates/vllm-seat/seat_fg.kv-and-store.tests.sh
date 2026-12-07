@@ -101,6 +101,12 @@ exit 0'
 stub venv/bin/nvidia-smi 'case "$*" in
   *memory.used*) echo "${SEAT_TEST_USED_MIB:-0}" ;;
   *memory.total*) echo "${SEAT_TEST_TOTAL_MIB:-16311}" ;;
+  *uuid*)
+    case "$*" in
+      *"-i 0"*) echo "GPU-aaaa0000" ;;
+      *"-i 1"*) echo "GPU-bbbb0000" ;;
+      *) echo "GPU-aaaa0000" ;;
+    esac ;;
 esac'
 stub venv/bin/vllm 'printf "%s\n" "$@" > "$SEAT_TEST_DIR/vllm.args"
 echo "stand-in vllm exec ed"'
@@ -686,6 +692,42 @@ PYEOF
   [ "$SRC" = 0 ] && [ "$SOUT" = 192.0.2.50 ] || PROBLEMS="$PROBLEMS [exit $SRC, printed '$SOUT': an answer 0.7 s after the query must be heard]"
   [ "$(sim_val 'r["end"] < 3')" = True ] || PROBLEMS="$PROBLEMS [the helper ran $(sim_val 'r["end"]') s]"
   verdict "an answer that takes 0.7 s is heard inside the window"
+fi
+
+# ---- C-2: check_gpu_lease sees card-scoped v2 leases at lease/e/*.json and lease/hb.<ep> -----------------------------------
+if command -v python3 >/dev/null 2>&1; then
+  LROOT="$T/lease-root"
+  mkdir -p "$LROOT/lease/e"
+  python3 - "$LROOT/lease" <<'PYEOF'
+import json, os, sys, time
+ldir = sys.argv[1]
+now_ms = int(time.time() * 1000)
+# Expired expires_at_ms, kept fresh ONLY by lease/hb.42 so both e/*.json and hb.<ep> paths are exercised.
+rec = {
+    "epoch": 42,
+    "state": "active",
+    "class": "media",
+    "reason": "test render",
+    "devices": ["gpu-bbbb0000"],
+    "holder": {"pid": 12345},
+    "expires_at_ms": now_ms - 60000,
+}
+with open(os.path.join(ldir, "e", "42.json"), "w", encoding="utf-8") as f:
+    json.dump(rec, f)
+os.utime(os.path.join(ldir, "e", "42.json"), (time.time() - 600, time.time() - 600))
+with open(os.path.join(ldir, "hb.42"), "w", encoding="utf-8") as f:
+    f.write(str(now_ms))
+PYEOF
+  # Blocked when SEAT_DEVICES includes the leased card (device 1 -> gpu-bbbb0000).
+  run_seat "v2-lease-blocks-leased-card" "SEAT_LEASE_DIR=$LROOT" "SEAT_DEVICES=1"
+  [ "$RC" -ne 0 ] || PROBLEMS="$PROBLEMS [seat_fg launched despite active v2 card lease on gpu-bbbb0000]"
+  grep -q "blocked by active GPU lease" "$R/out" || PROBLEMS="$PROBLEMS [missing lease block message]"
+  verdict "check_gpu_lease blocks launch on card held by v2 lease/e/*.json + lease/hb.<ep>"
+
+  # Allowed when SEAT_DEVICES only names an unleased card (device 0 -> gpu-aaaa0000).
+  run_seat "v2-lease-allows-other-card" "SEAT_LEASE_DIR=$LROOT" "SEAT_DEVICES=0"
+  [ "$RC" -eq 0 ] || PROBLEMS="$PROBLEMS [seat_fg refused unleased card 0 (rc=$RC)]"
+  verdict "check_gpu_lease allows launch on unleased card while another card holds v2 lease"
 fi
 
 # ---- done ------------------------------------------------------------------------------------------------------------------

@@ -47,6 +47,7 @@
 // It reads the lease's cards from gpu-lock.mjs and the sage-attention token rule from comfy-lifecycle.mjs, and nothing else of the harness; the card table and the
 // pack scan are injectable for tests.
 import { spawnSync as nodeSpawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,7 +72,7 @@ const REQUIRED_PACKS = Object.freeze([
 
 const placementError = (msg) => new Error("WAN-PLACEMENT: " + msg);
 
-const OWN_FLAGS = Object.freeze(["wan-placement", "wan-resident-gb", "wan-cards", "wan-display-gb", "ltx-attention", "ltx-compute"]);
+const OWN_FLAGS = Object.freeze(["wan-placement", "wan-resident-gb", "wan-cards", "wan-display-gb", "ltx-attention", "ltx-compute", "ltx-keep-resident"]);
 
 /**
  * refuseEqualsSpelling: this runner's parser (comfy-video.mjs parseArgs) does not split `--flag=value`: it reads the whole thing as
@@ -622,6 +623,11 @@ export function resolveDynamicCards({ tokens, source, cards, cardsFlag = "cards"
   if (work.length < 1) {
     throw placementError(`dynamic placement needs at least one non-display compute card`);
   }
+  if (work.length < 2 && screens.length === 1) {
+    // A display card is strictly bounded donor storage, never the sole storage card holding VAEs or wildcards.
+    // With only 1 non-display card available, fall back gracefully to single-card execution.
+    return null;
+  }
   const token = String(computeToken || "").trim();
   let chosen = null, note = "";
   if (token) {
@@ -629,7 +635,7 @@ export function resolveDynamicCards({ tokens, source, cards, cardsFlag = "cards"
     if (named.length === 1 && work.includes(named[0])) chosen = { compute: named[0], why: "named by WAN_COMPUTE_UUID" };
     else note = `WAN_COMPUTE_UUID ignored (${JSON.stringify(token)})`;
   }
-  const { compute, why } = chosen || (work.length === 1 ? { compute: work[0], why: "sole non-display compute card" } : chooseCompute(work, links));
+  const { compute, why } = chosen || chooseCompute(work, links);
   const stores = work.filter((c) => c !== compute).sort((a, b) => linkWidth(b, links) - linkWidth(a, links) || (a.uuid.toLowerCase() < b.uuid.toLowerCase() ? -1 : 1));
   const display = screens[0] || null;
   const allStores = [...stores, ...(display ? [display] : [])];
@@ -678,9 +684,13 @@ export const CARD_ORDER_COMPUTE_FIRST = "compute-first";
 export function multicardInstanceKey(pair, order = CARD_ORDER_STORAGE_FIRST) {
   const head = (c) => c.uuid.replace(/^GPU-/i, "").slice(0, 8).toLowerCase();
   const listed = pairCards(pair, order);
+  const prefix = order === CARD_ORDER_COMPUTE_FIRST ? "mcc" : "mc";
   // Every multi-card launch spells every card it lists in launch order so 2-card and 3..N-card instances never collide.
-  if (order === CARD_ORDER_COMPUTE_FIRST) return `mcc-${listed.map(head).join("-")}`;
-  return `mc-${listed.map(head).join("-")}`;
+  const full = `${prefix}-${listed.map(head).join("-")}`;
+  if (full.length <= 48) return full;
+  // INSTANCE_KEY_RE in comfy-lifecycle.mjs caps keys at 48 chars (6+ card nodes exceed 48).
+  const digest = createHash("sha256").update(full).digest("hex").slice(0, 8);
+  return `${prefix}-${listed.slice(0, 3).map(head).join("-")}-${digest}`;
 }
 
 /**
@@ -736,12 +746,20 @@ export function multicardPort(launch, table, env = {}) {
   const base = raw ? Number(raw) : COMFY_PORT_BASE;
   if (!Number.isInteger(base) || base < 1024 || base > 65535) return 0;
   if (cards.length > 2) {
-    // A larger LTX-2.5 set sits above both blocks of the pairs (base + n + 2 * n * n): one port per compute card (the first listed) and per SET of cards, the
-    // set as a bit per nvidia-smi index. The order of the storage cards is a function of the set (resolveLtxCards), so one key still has one port and two keys
-    // never share one. A four-card node: base + 36 + compute * 16 + mask, 8225 to 8288 from the default base.
+    // A larger set sits above both blocks of the pairs (base + n + 2 * n * n):
+    // compute-first keeps its original block (offset 0) keyed by (compute=a.index, mask);
+    // storage-first gets its own disjoint block above it keyed by (compute=b.index, storage0=a.index, mask)
+    // so compute-first and storage-first 3+-card launches never collide on the same port.
+    if (n > 8) return 0;
     const mask = found.reduce((m, c) => m | (1 << c.index), 0);
-    const port = base + n + 2 * n * n + a.index * (1 << n) + mask;
-    return n > 8 || port > 65535 ? 0 : port;
+    const cfBlock = n * (1 << n);
+    let port;
+    if (launch.order === CARD_ORDER_COMPUTE_FIRST) {
+      port = base + n + 2 * n * n + a.index * (1 << n) + mask;
+    } else {
+      port = base + n + 2 * n * n + cfBlock + (b.index * n + a.index) * (1 << n) + mask;
+    }
+    return port > 65535 ? 0 : port;
   }
   const block = launch.order === CARD_ORDER_COMPUTE_FIRST ? 1 : 0;
   const port = base + n + block * n * n + a.index * n + b.index;
@@ -777,15 +795,17 @@ export function multicardEnv(env, launch, table = []) {
 export function checkComfyDevices(devices, pair, order = CARD_ORDER_STORAGE_FIRST) {
   const problems = [];
   const cuda = (Array.isArray(devices) ? devices : []).filter((d) => d && d.type === "cuda");
-  // a larger LTX-2.5 set (resolveLtxCards) lists its further storage cards after the two, the display card last
-  const more = order === CARD_ORDER_COMPUTE_FIRST ? ((pair && pair.rest) || []) : [];
-  if (cuda.length !== 2 + more.length) {
-    problems.push(`ComfyUI sees ${cuda.length} CUDA device(s), not the ${2 + more.length} it was pinned to`);
+  const listed = pairCards(pair, order);
+  if (cuda.length !== listed.length) {
+    problems.push(`ComfyUI sees ${cuda.length} CUDA device(s), not the ${listed.length} it was pinned to`);
     return problems;
   }
-  const want = order === CARD_ORDER_COMPUTE_FIRST
-    ? [["cuda:0 (compute)", pair.compute], ["cuda:1 (storage)", pair.storage], ...more.map((c, i) => [`cuda:${i + 2} (${c === pair.display ? "display card, storage" : "storage"})`, c])]
-    : [["cuda:0 (storage)", pair.storage], ["cuda:1 (compute)", pair.compute]];
+  const labelOf = (c, i) => {
+    if (c === pair.compute) return `cuda:${i} (compute)`;
+    if (c === pair.display) return `cuda:${i} (display card, storage)`;
+    return `cuda:${i} (storage)`;
+  };
+  const want = listed.map((c, i) => [labelOf(c, i), c]);
   want.forEach(([label, card], i) => {
     const got = cuda[i];
     const gib = Number(got.vram_total) / 1024 ** 3, expect = card.totalMiB / 1024;
@@ -1263,6 +1283,9 @@ export function ltxPlacement(pair, residentGb, flags, links = new Map(), { store
   }
   const stores = ordered.slice(1).filter((c) => c !== pair.display)
     .sort((a, b) => linkWidth(b, links) - linkWidth(a, links) || (a.uuid.toLowerCase() < b.uuid.toLowerCase() ? -1 : 1));
+  if (stores.length === 0) {
+    throw placementError("LTX-2.5 multi-card placement needs at least one non-display storage card beside the compute card");
+  }
   const last = stores[stores.length - 1];
   // a card that runs its blocks keeps `work` free beside them; one that gets no share runs nothing and keeps nothing (so its cap is never below 0)
   const cap = (c) => Math.max(0, gib(c) - reserve - LTX_STORAGE_OVERHEAD_GIB - (c === last ? LTX_STORAGE_VAES_GIB : 0) - work);
@@ -1303,23 +1326,27 @@ export function ltxKeepResidentPlan(pair, residentGb, placed, flags, decode, { s
   const beyond = ltxBeyondShareGib(tokens) + WAN_COMPUTE_CONTEXT_GIB;
   const work = stored ? ltxStoredWorkGib(tokens) + (pair.display ? LTX_DONOR_BLOCK_GIB : 0) : 0;
   const decodeHold = decode && decode.mode === "stock" ? Number(decode.stockGib || 0) : Number(decode && decode.framesGib || 0);
+  const decodeWorkers = new Set(decode && decode.mode === "cards" && Array.isArray(decode.decodeDevices) ? decode.decodeDevices : []);
+  const DECODE_TILE_HEADROOM_GIB = 1.5;
   const rooms = nonDisplay.map((s) => {
     const total = s.card.totalMiB / 1024;
+    const tileExtra = decode && decode.mode === "cards" && (s.vaes || decodeWorkers.has(s.device)) ? DECODE_TILE_HEADROOM_GIB : 0;
     let used;
     if (s.card === pair.compute) {
-      used = residentGb + beyond + (decode && decode.mode === "cards" ? decodeHold : 0);
+      used = residentGb + beyond + (decode && decode.mode === "cards" ? decodeHold : 0) + tileExtra;
     } else {
-      used = s.ditGib + reserve + LTX_STORAGE_OVERHEAD_GIB + (s.vaes ? LTX_STORAGE_VAES_GIB + (decode && decode.mode === "stock" ? decodeHold : 0) : 0) + (s.ditGib > 0 ? work : 0);
+      used = s.ditGib + reserve + LTX_STORAGE_OVERHEAD_GIB + (s.vaes ? LTX_STORAGE_VAES_GIB + (decode && decode.mode === "stock" ? decodeHold : 0) : 0) + (s.ditGib > 0 ? work : 0) + tileExtra;
     }
     return { s, room: Math.max(0, total - used) };
   });
-  const totalRoom = rooms.reduce((acc, r) => acc + r.room, 0);
-  if (totalRoom + 1e-9 < LTX_TE_GIB) {
-    const detail = rooms.map((r) => `${r.s.device} ${r.room.toFixed(1)}`).join(", ");
-    return { ok: false, why: `cards have ${totalRoom.toFixed(1)} GiB combined headroom (${detail} GiB) beside the DiT, VAEs and activations, under the ${LTX_TE_GIB} GiB text encoder` };
-  }
-  // Allocate TE across non-display cards with positive room; last card takes the wildcard '*' (never CPU).
+  // Filter unusable <0.5 GiB slivers BEFORE summing totalRoom so dropped slivers cannot overflow the last card.
   const active = rooms.filter((r) => r.room >= 0.5);
+  const totalRoom = active.reduce((acc, r) => acc + r.room, 0);
+  if (active.length === 0 || totalRoom + 1e-9 < LTX_TE_GIB) {
+    const detail = rooms.map((r) => `${r.s.device} ${r.room.toFixed(1)}`).join(", ");
+    return { ok: false, why: `cards have ${totalRoom.toFixed(1)} GiB usable headroom (${detail} GiB) beside the DiT, VAEs, decode workers and activations, under the ${LTX_TE_GIB} GiB text encoder` };
+  }
+  // Allocate TE across non-display cards with >=0.5 GiB room; last card takes the wildcard '*' (never CPU).
   let left = LTX_TE_GIB;
   const parts = [];
   for (let i = 0; i < active.length; i++) {
@@ -1370,7 +1397,7 @@ export function ltxStoredShare(pair, flags, links = new Map(), { ditGib = LTX_DI
 // ---- WAN-Animate-2 (comfy-animate.mjs --placement multicard) --------------------------------------------
 
 /** The animate runner's own flags for the placement (the Wan and LTX ones are --wan-placement, --wan-resident-gb and --wan-cards). */
-export const ANIMATE_OWN_FLAGS = Object.freeze(["placement", "resident-gb", "cards"]);
+export const ANIMATE_OWN_FLAGS = Object.freeze(["placement", "resident-gb", "cards", "display-gb"]);
 
 /** animatePlacementMode parses --placement of comfy-animate.mjs: absent is the single-card path, today's, byte for byte; anything else than single|multicard is refused. */
 export function animatePlacementMode(flags) {
@@ -1671,7 +1698,42 @@ export function planMulticard({ flags, env = process.env, comfyDir, isWanGraph, 
   const gguf = wanIsGguf(flags);
   const launchOpts = gguf ? { comfyDir, packDirsFn: (d) => packDirs(d, undefined, [...REQUIRED_PACKS, PACK_GGUF]) } : { comfyDir };
   const launch = { ...launchFn(pair, launchOpts), sage: attention === "sage", ...(gguf ? { gguf: true } : {}) };
-  const plan = { pair, launch, residentGb, attention, env: multicardEnv(env, launch, table) };
+  let ditAllocation = "";
+  const orderedWan = pairCards(pair, CARD_ORDER_STORAGE_FIRST);
+  if (auto && orderedWan.length > 2) {
+    const devOf = (c) => `cuda:${orderedWan.indexOf(c)}`;
+    const reserveRaw = Number(flags["reserve-vram"]);
+    const reserve = Number.isFinite(reserveRaw) && reserveRaw > 0 ? reserveRaw : DEFAULT_RESERVE_GIB;
+    const expertGiB = 14.5;
+    let left = Math.max(0, expertGiB - residentGb);
+    const parts = [`${devOf(pair.compute)},${Number(residentGb.toFixed(2))}gb`];
+    const nonDispStores = orderedWan.filter((c) => c !== pair.compute && c !== pair.display);
+    if (pair.display && pair.displayGb > 0 && left > 0) {
+      const total = pair.display.totalMiB / 1024;
+      const used = Math.max(0, (pair.display.totalMiB - pair.display.freeMiB) / 1024);
+      const cap = Math.max(0, LTX_DISPLAY_CAP_FRACTION * total - used - WAN_STORAGE_OVERHEAD_GIB);
+      const take = Math.min(pair.displayGb, cap, left);
+      if (take >= 0.5) {
+        parts.push(`${devOf(pair.display)},${Number(take.toFixed(2))}gb`);
+        left -= take;
+      }
+    }
+    for (let i = 0; i < nonDispStores.length; i++) {
+      const sc = nonDispStores[i];
+      if (i === nonDispStores.length - 1) {
+        parts.push(`${devOf(sc)},*`);
+        break;
+      }
+      const cap = Math.max(0, sc.totalMiB / 1024 - reserve - WAN_STORAGE_OVERHEAD_GIB);
+      const take = Math.min(cap, left);
+      if (take > 0) {
+        parts.push(`${devOf(sc)},${Number(take.toFixed(2))}gb`);
+        left -= take;
+      }
+    }
+    ditAllocation = parts.join(";");
+  }
+  const plan = { pair, launch, residentGb, attention, ...(ditAllocation ? { ditAllocation } : {}), env: multicardEnv(env, launch, table) };
   const line = (role, dev, c) => `${role} ${dev} = idx ${c.index} ${c.name} (${(c.totalMiB / 1024).toFixed(1)} GiB, ${c.uuid.slice(0, 12)})`;
   const sageClause = attention === "sage" ? `; sage attention (COMFY_EXTRA_ARGS): activations sized at ${wanActivationsGib(wanGeometry(flags).tokens, attention).toFixed(1)} GiB` : "";
   say(`wan-placement: multicard on ${source}: ${line("storage", WAN_STORAGE_DEVICE, pair.storage)}; ${line("compute", WAN_COMPUTE_DEVICE, pair.compute)}; ${residentGb} GiB of each expert resident on the compute card; ${computeChosen(pair)}${sageClause}`);
