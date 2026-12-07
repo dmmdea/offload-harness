@@ -1426,8 +1426,10 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 					if tokenID != "" {
 						try.QueuedSince = since
 					}
-					if gc := buildGrantCheck(plan, ids); gc != nil {
-						try.GrantCheck = gc
+					if !plan.auto {
+						if gc := buildGrantCheck(plan, ids); gc != nil {
+							try.GrantCheck = gc
+						}
 					}
 					lease, err := m.Acquire(gpulease.ClassMedia, try)
 					if err == nil {

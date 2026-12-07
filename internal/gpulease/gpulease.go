@@ -2171,14 +2171,14 @@ func (m *Manager) withEpochLock(fn func() error) error {
 		if err != nil && (os.IsExist(err) || errors.Is(err, os.ErrPermission)) {
 			if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > epochLockStale {
 				// Safe from stale-break TOCTOU because we hold the kernel lock on osLock.
-				_ = removeClaim(lock)
+				_ = removeFileRetried(lock)
 				f, err = os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 			}
 		}
 		if err == nil {
 			_ = f.Close()
 			defer func() {
-				_ = removeClaim(lock)
+				_ = removeFileRetried(lock)
 				unlockEpochHandle(of)
 				_ = of.Close()
 			}()
@@ -2246,6 +2246,12 @@ func removeClaim(path string) error {
 			return err
 		}
 	}
+	return removeFileRetried(path)
+}
+
+// removeFileRetried deletes a file, retrying transient Windows sharing violations
+// without invoking the lease-claim removal test fault hook.
+func removeFileRetried(path string) error {
 	for attempt := 0; ; attempt++ {
 		err := os.Remove(path)
 		if err == nil || os.IsNotExist(err) {

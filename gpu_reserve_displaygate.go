@@ -52,8 +52,9 @@ type acquireFn func(opts gpulease.Options, wait time.Duration) (*gpulease.Lease,
 type displayHint int
 
 const (
-	// displayUnknown: no table was read against the set (a hand-run holder). The gate reads one; when it cannot, the
-	// set takes its place in the line as it always did, because nothing shows it is the screen's card.
+	// displayUnknown: no table was read against the set (a hand-run holder). The gate reads one; when it cannot,
+	// it fails closed (retrying while --wait lasts and refusing if still unreadable) so an unreadable card table
+	// can never bypass the display card's rule.
 	displayUnknown displayHint = iota
 	// displayClear: the caller's table shows the set clear of the display card: straight to the line, no further read,
 	// so a reserve that never names the screen's card costs nothing more than it did.

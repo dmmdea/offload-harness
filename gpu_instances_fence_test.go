@@ -62,6 +62,7 @@ func TestStopInstancesOfALeaseWeNoLongerHoldStopsNothingAndSaysWhy(t *testing.T)
 // exits without reaching for the instances.
 func TestADetachedHolderWhoseLeaseWasTakenAwayStopsNoInstances(t *testing.T) {
 	cfgPath, _, m := scopedComfyFixture(t)
+	useCardTable(t, "")
 	calls := recordStops(t, m, nil)
 	args := holdArgs("media", 20*time.Second, 0, gpulease.Options{Reason: "kept", Devices: []string{"gpu-test-0"}}, nil, cfgPath)
 	done := make(chan error, 1)
@@ -88,6 +89,7 @@ func TestADetachedHolderWhoseLeaseWasTakenAwayStopsNoInstances(t *testing.T) {
 // it the lease stays and reads overdue, so this case asks for the release.
 func TestADetachedHolderThatEndsAtItsWindowStillStopsItsInstances(t *testing.T) {
 	cfgPath, comfyDir, m := scopedComfyFixture(t)
+	useCardTable(t, "")
 	calls := recordStops(t, m, nil)
 	args := append(holdArgs("media", 1200*time.Millisecond, 0, gpulease.Options{Reason: "kept", Devices: []string{"gpu-test-0"}}, nil, cfgPath), "--release-at-expiry")
 	done := make(chan error, 1)
