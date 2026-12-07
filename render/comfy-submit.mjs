@@ -212,7 +212,7 @@ export async function submitGraph({ api, graph, clientId, cli, fetchImpl = fetch
     const submitOnce = (force) => runCli(
       cli.cmd,
       force ? ["submit", "-", "--json", "--skip-lint", "--force"] : ["submit", "-", "--json", "--skip-lint"],
-      { input, env, spawnImpl },
+      { input, env, killAfterMs: submitTimeoutMs, spawnImpl },
     );
 
     let r = await submitOnce(false);

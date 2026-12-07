@@ -348,31 +348,41 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 	// Step 4 (legacy fallback): drop whole OLDER turns oldest-first, keeping
 	// assistant<->tool pairs together. Build a keep-mask so removal is a single
 	// pass with stable order and no pairing breakage.
+	//
+	// Never split an assistant+tool unit across the recentStart boundary: if
+	// recentStart lands on a tool reply, backtrack dropEnd past the tool replies
+	// to their owning assistant turn so strict --jinja templates never receive
+	// an orphaned tool message (HTTP 400).
+	dropEnd := recentStart
+	for dropEnd > protectedEnd && dropEnd < len(out) && out[dropEnd].Role == "tool" {
+		dropEnd--
+	}
 	keep := make([]bool, len(out))
 	for i := range keep {
 		keep[i] = true
 	}
-	for i := protectedEnd; i < recentStart && estimateTokens(masked(out, keep)) > budget; i++ {
+	for i := protectedEnd; i < dropEnd && estimateTokens(masked(out, keep)) > budget; i++ {
 		if !keep[i] {
 			continue
 		}
 		if out[i].Role == "assistant" && len(out[i].ToolCalls) > 0 {
 			// Drop this assistant turn AND its matching tool results as a unit —
-			// UNLESS a result is pinned (the model re-requested it) or its
-			// remaining content still carries signal lines (the elide rung's
-			// FORCE_PRESERVE residue; bare markers/skeleton prefixes contain no
-			// signal vocabulary, so this test is exactly "residue present").
-			// Skipping a unit can leave the ladder exhausted over budget — the
-			// caller surfaces that honestly (fit telemetry) rather than this
-			// rung force-dropping preserved signal.
+			// UNLESS a result lies in the kept recent tail (j >= dropEnd), is
+			// pinned (the model re-requested it), or its remaining content still
+			// carries signal lines (the elide rung's FORCE_PRESERVE residue; bare
+			// markers/skeleton prefixes contain no signal vocabulary, so this
+			// test is exactly "residue present"). Skipping a unit can leave the
+			// ladder exhausted over budget — the caller surfaces that honestly
+			// (fit telemetry) rather than this rung force-dropping preserved
+			// signal or orphaning a kept tool result.
 			ids := map[string]bool{}
 			for _, c := range out[i].ToolCalls {
 				ids[c.ID] = true
 			}
 			droppable := true
-			for j := i + 1; j < recentStart; j++ {
+			for j := i + 1; j < len(out); j++ {
 				if out[j].Role == "tool" && ids[out[j].ToolCallID] {
-					if pinned[out[j].ToolCallID] || signalLine.MatchString(out[j].Content) {
+					if j >= dropEnd || pinned[out[j].ToolCallID] || signalLine.MatchString(out[j].Content) {
 						droppable = false
 						break
 					}
@@ -382,7 +392,7 @@ func compactWithVerdict(ctx context.Context, msgs []Msg, budget int, keepRecent 
 				continue
 			}
 			keep[i] = false
-			for j := i + 1; j < recentStart; j++ {
+			for j := i + 1; j < dropEnd; j++ {
 				if out[j].Role == "tool" && ids[out[j].ToolCallID] {
 					keep[j] = false
 				}

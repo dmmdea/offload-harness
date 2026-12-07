@@ -301,12 +301,12 @@ type Loop struct {
 	noForcedFinal  bool                              // WithoutForcedFinal: the last step offers tools like any other (D-89)
 	parkHighRisk   bool                              // unattended: park self-flagged high-risk effectful calls (WithParkHighRisk)
 	parkRecord     func(tool, args, risk string)     // durable park record (ask queue); nil = ledger only
-	observer       RunObserver                       // WithObserver: per-step progress for the run registry (gpuactivity); nil = none
-	live           *Monitor                          // WithLiveness: the run's stall/ceiling watch (0.131.0); nil = none
-	prefillSamples []PrefillSample                   // per-call prefill measurements (0.131.1), published on Result
-	batchJudge     bool                              // end-of-run advisory judge pass (WithBatchJudge; batchjudge.go)
-	ctxTokens      int                               // model context window in tokens; input budget derives from it
-	windowRefresh  func(context.Context) (int, bool) // WithWindowRefresh: one-shot re-read of the served window after the first completed call; nil = none
+	observer      RunObserver                       // WithObserver: per-step progress for the run registry (gpuactivity); nil = none
+	live          *Monitor                          // WithLiveness: the run's stall/ceiling watch (0.131.0); nil = none
+	batchJudge    bool                              // end-of-run advisory judge pass (WithBatchJudge; batchjudge.go)
+	ctxTokens     atomic.Int64                      // model context window in tokens; atomic because --serve shares *Loop
+	windowMu      sync.Mutex                        // guards one-shot windowRefresh across concurrent Runs
+	windowRefresh func(context.Context) (int, bool) // WithWindowRefresh: one-shot re-read of the served window after the first completed call; nil = none
 	keepRecent     int                               // most-recent turns kept full during compaction
 	toolTimeout    time.Duration                     // per-tool-call cap; see defaultToolTimeout
 	skeletonPrune  bool                              // enable the skeleton rung of the compaction ladder (zero value off; callers default it ON per ADR 0015)
@@ -551,10 +551,10 @@ func NewLoop(c Client, tools []Tool, maxSteps int) *Loop {
 		maxSteps:    maxSteps,
 		maxTokens:   1024,
 		maxSameTool: defaultMaxSameTool,
-		ctxTokens:   defaultCtxTokens,
 		keepRecent:  defaultKeepRecent,
 		toolTimeout: defaultToolTimeout,
 	}
+	l.ctxTokens.Store(defaultCtxTokens)
 	for _, t := range tools {
 		l.tools[t.Name] = t
 		l.specs = append(l.specs, t.ToolSpec)
@@ -583,6 +583,9 @@ func (l *Loop) WithMemory(m Memory) *Loop { l.mem = m; return l }
 func (l *Loop) WithWorktree(root string) *Loop {
 	l.worktree = root
 	if root != "" {
+		if l.envRules != nil && len(l.envRules.DeniedTools([]string{"update_plan"})) > 0 {
+			return l
+		}
 		if _, exists := l.tools["update_plan"]; !exists {
 			t := updatePlanTool(root)
 			l.tools[t.Name] = t
@@ -809,7 +812,7 @@ func (l *Loop) progressFunc(runTotalBefore int) ProgressFunc {
 // INPUT budget is ctxTokens - maxTokens - compactionMargin (see inputBudget).
 func (l *Loop) WithContextTokens(n int) *Loop {
 	if n > 0 {
-		l.ctxTokens = n
+		l.ctxTokens.Store(int64(n))
 	}
 	return l
 }
@@ -822,7 +825,9 @@ func (l *Loop) WithContextTokens(n int) *Loop {
 // the loop's (as WithContextTokens does) for the rest of the run; when it reports none the run goes on
 // unchanged. A run whose probe answered installs nothing and is untouched.
 func (l *Loop) WithWindowRefresh(fn func(context.Context) (int, bool)) *Loop {
+	l.windowMu.Lock()
 	l.windowRefresh = fn
+	l.windowMu.Unlock()
 	return l
 }
 
@@ -899,7 +904,7 @@ func (l *Loop) WithToolResultCap(n int) *Loop {
 // tiny window can never drive the budget to zero/negative (which would compact
 // everything away).
 func (l *Loop) inputBudget() int {
-	b := l.ctxTokens - l.maxTokens - compactionMargin - int(l.specReserve.Load())
+	b := int(l.ctxTokens.Load()) - l.maxTokens - compactionMargin - int(l.specReserve.Load())
 	if b < 256 {
 		b = 256
 	}
@@ -998,6 +1003,8 @@ type budgetState struct {
 	narrowed bool
 	// kv is the run's KV-slot retention state (kvslot.go): per run, never on the shared Loop.
 	kv kvRun
+	// prefillSamples holds per-call prefill measurements for this Run only (never shared on *Loop).
+	prefillSamples []PrefillSample
 }
 
 // Run executes the loop for objective until the model stops, the step budget is
@@ -1018,7 +1025,7 @@ func (l *Loop) Run(ctx context.Context, objective string) (Result, error) {
 	if l.live != nil {
 		res.SeatRecoveries = l.live.SeatRecoveries()
 	}
-	res.PrefillSamples = l.prefillSamples
+	res.PrefillSamples = bs.prefillSamples
 	return res, err
 }
 
@@ -1035,15 +1042,15 @@ type PrefillSample struct {
 
 // notePrefill records a completed call's prefill sample; a call with no usage,
 // no delta timing or a fully cached prompt contributes nothing.
-func (l *Loop) notePrefill(comp Completion) {
-	if comp.Serve == nil || comp.FirstDeltaMS <= 0 {
+func (l *Loop) notePrefill(bs *budgetState, comp Completion) {
+	if bs == nil || comp.Serve == nil || comp.FirstDeltaMS <= 0 {
 		return
 	}
 	tokens := int64(comp.Serve.UsagePromptTokens - comp.Serve.UsageCachedTokens)
 	if tokens <= 0 {
 		return
 	}
-	l.prefillSamples = append(l.prefillSamples, PrefillSample{Tokens: tokens, MS: comp.FirstDeltaMS})
+	bs.prefillSamples = append(bs.prefillSamples, PrefillSample{Tokens: tokens, MS: comp.FirstDeltaMS})
 }
 
 func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Result, error) {
@@ -1314,11 +1321,15 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 		// token density (ADR 0017). Uncalibrated — first steps, or a backend
 		// that reports no usage — this returns inputBudget() unchanged, so the
 		// behaviour is identical to before calibration existed.
-		if l.windowRefresh != nil && len(calls) > 0 {
+		if len(calls) > 0 {
+			l.windowMu.Lock()
 			refresh := l.windowRefresh
 			l.windowRefresh = nil
-			if n, ok := refresh(ctx); ok {
-				l.WithContextTokens(n)
+			l.windowMu.Unlock()
+			if refresh != nil {
+				if n, ok := refresh(ctx); ok {
+					l.WithContextTokens(n)
+				}
 			}
 		}
 		budget := l.budgetForCompaction()
@@ -1561,7 +1572,7 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 			l.live.SeatAnswered() // the step got its answer: the seat serves, and a later seat-down earns its own wait
 		}
 		noteUsage(comp)
-		l.notePrefill(comp)
+		l.notePrefill(bs, comp)
 		callRec := recordOf(step+1, stepMax, comp)
 		callRec.ForcedFinal = finalStep
 		callRec.Sampling = samp.Summary()
@@ -1825,9 +1836,7 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 					disabledTools[call.Name] = true
 				}
 			} else {
-				tw := l.kvToolWaitBegin(ctx, bs, call, lastPrompt) // a save beside a long tool call, joined below
-				content, isErr, eff, gone = l.dispatchOrThrottle(ctx, call, msgs, exactCalls, sameNameCalls, disabledTools, firstCallID, pinned, reExecuted, reads)
-				l.kvToolWaitEnd(ctx, bs, tw)
+				content, isErr, eff, gone = l.dispatchOrThrottle(ctx, bs, lastPrompt, call, msgs, exactCalls, sameNameCalls, disabledTools, firstCallID, pinned, reExecuted, reads)
 				if gone != nil && rootGone == nil {
 					rootGone = gone
 				}
@@ -1963,7 +1972,7 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 // the model at destroyed bytes with no recovery path — so the call is
 // re-executed ONCE per pair (reExecuted bounds it) and the FRESH result is
 // pinned instead; msgs is the live transcript that check reads.
-func (l *Loop) dispatchOrThrottle(ctx context.Context, call ToolCall, msgs []Msg, exactCalls, sameNameCalls map[string]int, disabledTools map[string]bool, firstCallID map[string]string, pinned map[string]bool, reExecuted map[string]bool, reads *readLedger) (string, bool, EffectStatus, *RootGoneError) {
+func (l *Loop) dispatchOrThrottle(ctx context.Context, bs *budgetState, lastPrompt int, call ToolCall, msgs []Msg, exactCalls, sameNameCalls map[string]int, disabledTools map[string]bool, firstCallID map[string]string, pinned map[string]bool, reExecuted map[string]bool, reads *readLedger) (string, bool, EffectStatus, *RootGoneError) {
 	if disabledTools[call.Name] {
 		return fmt.Sprintf("NOT executed: %s has been disabled for the rest of this task (too many repeated calls). It is no longer offered — use a different tool or your existing results to continue.", call.Name), true, EffectNone, nil
 	}
@@ -2032,14 +2041,19 @@ func (l *Loop) dispatchOrThrottle(ctx context.Context, call ToolCall, msgs []Msg
 		if id != "" && !reExecuted[key] && (resultDestroyed(msgs, id) || (l.reducer != nil && resultIsReceipt(msgs, id))) {
 			reExecuted[key] = true
 			pinned[call.ID] = true
-			return l.dispatch(ctx, call)
+			tw := l.kvToolWaitBegin(ctx, bs, call, lastPrompt)
+			out, isErr, eff, gone := l.dispatch(ctx, call)
+			l.kvToolWaitEnd(ctx, bs, tw)
+			return out, isErr, eff, gone
 		}
 		return fmt.Sprintf("NOT executed: you already called %s with these exact same arguments earlier in this task and you already have that result. Do NOT repeat this call — use the result you already have and move on to the NEXT step of the task.", call.Name), true, EffectNone, nil
 	}
 	if _, seen := firstCallID[key]; !seen {
 		firstCallID[key] = call.ID
 	}
+	tw := l.kvToolWaitBegin(ctx, bs, call, lastPrompt)
 	out, isErr, eff, gone := l.dispatch(ctx, call)
+	l.kvToolWaitEnd(ctx, bs, tw)
 	if page && pageGaveNothing(out, isErr, eff) {
 		// A page that failed, was refused as not performed, or began past the end
 		// of the file is not progress, and it costs the read budget next to
@@ -2091,7 +2105,14 @@ func (l *Loop) dispatch(ctx context.Context, call ToolCall) (string, bool, Effec
 	l.toolPhase(toolCap)
 	defer l.phase(PhaseDecoding, 0)
 	if budget <= 0 {
-		out, err := t.Exec(ctx, call.Args) // capping explicitly disabled
+		out, err := func() (out string, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("tool %s panicked: %v", call.Name, r)
+				}
+			}()
+			return t.Exec(ctx, call.Args) // capping explicitly disabled
+		}()
 		if err != nil {
 			if IsNotPerformed(err) { // refusal: model sees plain content, ledger sees none
 				return err.Error(), false, EffectNone, nil
@@ -2120,8 +2141,14 @@ func (l *Loop) dispatch(ctx context.Context, call ToolCall) (string, bool, Effec
 	}
 	done := make(chan toolResult, 1) // buffered: a late finisher must never block
 	go func() {
-		out, err := t.Exec(tctx, call.Args)
-		done <- toolResult{out, err}
+		var res toolResult
+		defer func() {
+			if r := recover(); r != nil {
+				res = toolResult{err: fmt.Errorf("tool %s panicked: %v", call.Name, r)}
+			}
+			done <- res
+		}()
+		res.out, res.err = t.Exec(tctx, call.Args)
 	}()
 
 	select {

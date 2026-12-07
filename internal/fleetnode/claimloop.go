@@ -148,11 +148,18 @@ func (s *Server) claimOne(ctx context.Context, client *http.Client, holder, node
 		breq.Door = dispatchDoor(breq.Door)
 		breq.Requester = asker
 		breq.OriginSession, breq.RunClass = originSession, runClass
+		settle := func(kind string, data json.RawMessage, errStr string) {
+			// Use a fresh bounded context so a shutdown-cancelled outer claim-loop
+			// ctx does not abort settling a job that already finished or failed.
+			sctx, scancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer scancel()
+			s.settle(sctx, client, holder, cfg, kind, job.ID, nodeID, data, errStr)
+		}
 		// The same stt cap the push door applies (enterSTT): a pulled stt job waits its turn too.
 		releaseSTT, gerr := s.enterSTT(rctx, job.TaskType)
 		if gerr != nil {
 			card.fail("the node shut down while this job waited for the stt slot")
-			s.settle(ctx, client, holder, cfg, "nack", job.ID, nodeID, nil, gerr.Error())
+			settle("nack", nil, gerr.Error())
 			return nil, gerr
 		}
 		defer releaseSTT()
@@ -176,7 +183,7 @@ func (s *Server) claimOne(ctx context.Context, client *http.Client, holder, node
 			s.noteAgentResult(res.Data)
 		}
 		if !res.OK {
-			s.settle(ctx, client, holder, cfg, "ack", job.ID, nodeID, nil, res.Reason)
+			settle("ack", nil, res.Reason)
 			// The class the lane filed rides the job record exactly as the push door files it (classedError,
 			// server.go): the two doors hand-write this sequence and must not drift.
 			return nil, &classedError{msg: res.Reason, class: res.Meta.ErrClass}
@@ -184,7 +191,7 @@ func (s *Server) claimOne(ctx context.Context, client *http.Client, holder, node
 		// The same artifacts the push door adds (server.go's dispatch run closure), computed before
 		// the holder is told so it stores the verified result too.
 		data := withArtifacts(cfg, job.TaskType, res.Data)
-		s.settle(ctx, client, holder, cfg, "ack", job.ID, nodeID, data, "")
+		settle("ack", data, "")
 		return data, nil
 	}
 	// The SAME AcceptSpec the push path builds (server.go's handleDispatch),
@@ -206,8 +213,16 @@ func (s *Server) claimOne(ctx context.Context, client *http.Client, holder, node
 	// Band and Tenant are NOT set: fleetqueue.Job does not carry them, so
 	// there is nothing honest to fill them with. A pulled job therefore rides
 	// the default band, which is what it did before this change.
+	s.cardAdmitMu.Lock()
+	if card != nil {
+		if _, known := s.jobs.Get(job.ID); known {
+			card = nil
+		}
+	}
 	card.queued()
-	if created := s.jobs.Admit(job.ID, spec, run); !created {
+	created := s.jobs.Admit(job.ID, spec, run)
+	s.cardAdmitMu.Unlock()
+	if !created {
 		// card is nil for a job already known (above). A card that is open here means the refusal
 		// was a drain: the job is not ours to run (the lease requeues it), so the card closes failed
 		// instead of staying queued with no terminal frame, as the push path does.

@@ -309,7 +309,10 @@ func seatStuckAfter(cfg config.Config, seat string) time.Duration {
 // caller then fails loud instead (register C-87).
 func unloadSeat(ctx context.Context, client *http.Client, endpoint, model string, protect []string) error {
 	base := strings.TrimRight(endpoint, "/")
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/models/unload/"+url.PathEscape(model), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/models/unload/"+url.PathEscape(model), nil)
+	if err != nil {
+		return fmt.Errorf("unload %s: %w", model, err)
+	}
 	resp, err := client.Do(req)
 	why := ""
 	if err == nil {
@@ -324,7 +327,10 @@ func unloadSeat(ctx context.Context, client *http.Client, endpoint, model string
 	if len(protect) > 0 {
 		return fmt.Errorf("unload %s: the per-model route failed (%s), and the only other route, GET /unload, unloads everything: refused while the memory stack or a seat that must stay (%s) may be resident", model, why, strings.Join(protect, ", "))
 	}
-	req, _ = http.NewRequestWithContext(ctx, http.MethodGet, base+"/unload?model="+url.QueryEscape(model), nil)
+	req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/unload?model="+url.QueryEscape(model), nil)
+	if err != nil {
+		return fmt.Errorf("unload %s: %w", model, err)
+	}
 	resp, err = client.Do(req)
 	if err != nil {
 		return fmt.Errorf("unload %s: %w", model, err)
@@ -476,7 +482,10 @@ type warmAttempt struct {
 // warmBodyRead bytes, so the failure can say what the server said and the retry class can
 // recognise a reload by its words.
 func warmOnce(ctx context.Context, client *http.Client, wu string) warmAttempt {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, wu, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wu, nil)
+	if err != nil {
+		return warmAttempt{err: err}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return warmAttempt{err: err}
@@ -1100,8 +1109,27 @@ func otherResidentModels(ctx context.Context, endpoint, agentSeat string, memory
 			keep[m] = true
 		}
 	}
+	// Resolve agentSeat (and memory stack entries) through llama-swap's roster
+	// best-effort: config binds seats by alias while /running lists canonical IDs.
+	agentNames := map[string]bool{}
+	if a := strings.ToLower(strings.TrimSpace(agentSeat)); a != "" {
+		agentNames[a] = true
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+	roster, rerr := swapclient.FetchRosterWith(rctx, maintenanceClient, endpoint, 3*time.Second)
+	rcancel()
+	if rerr == nil {
+		if canon, ok := roster.Canonical(agentSeat); ok && canon != "" {
+			agentNames[strings.ToLower(strings.TrimSpace(canon))] = true
+		}
+		for _, m := range memoryStack {
+			if canon, ok := roster.Canonical(m); ok && canon != "" {
+				keep[strings.ToLower(strings.TrimSpace(canon))] = true
+			}
+		}
+	}
 	for _, row := range rows {
-		if strings.EqualFold(row.Model, agentSeat) {
+		if agentNames[strings.ToLower(strings.TrimSpace(row.Model))] {
 			continue
 		}
 		switch strings.ToLower(row.State) {

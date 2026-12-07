@@ -291,6 +291,8 @@ type Server struct {
 	sttUploadSlots chan struct{}
 	// mediaJobSlots bounds the media-job bodies in flight on this node (mediaJobInFlightMax).
 	mediaJobSlots chan struct{}
+	// composeUploadSlots bounds the compose-project bundles in flight on this node (composeProjectInFlightMax).
+	composeUploadSlots chan struct{}
 	// chatLane is ChatLaneAdmissible over the RESOLVED listener (C-41b) — the
 	// same one-predicate discipline as agentLane and visionLane: health
 	// publishes `chat_lane` exactly when POST /fleet/chat will admit, because
@@ -564,6 +566,7 @@ func New(runner Runner, jobs *Jobs, opts Options) *Server {
 		sttGate:            newSTTGate(opts.Cfg.EffectiveSTTMaxConcurrent()),
 		sttUploadSlots:     make(chan struct{}, sttUploadInFlightMax),
 		mediaJobSlots:      make(chan struct{}, mediaJobInFlightMax),
+		composeUploadSlots: make(chan struct{}, composeProjectInFlightMax),
 		chatLane:           ChatLaneAdmissible(opts.Cfg, opts.LoopbackListener),
 		rosterServes:       swapRosterServes,
 		rosterServedModels: swapRosterServedModels,
@@ -1774,6 +1777,7 @@ type healthPayload struct {
 // not changed.
 func (p healthPayload) withoutPrivateFields() healthPayload {
 	p.ImageRecipes = nil
+	p.EditRecipes = nil
 	p.MediaRecipes = nil
 	p.Store = nil
 	if p.Lease != nil {
@@ -3510,6 +3514,12 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	fi, statErr := os.Stat(resolved)
+	if statErr != nil || !fi.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	s.extendWrite(w, 30*time.Minute, "media-file")
 	http.ServeFile(w, r, resolved) // sets Content-Type from extension, handles range/HEAD
 }
 

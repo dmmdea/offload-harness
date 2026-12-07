@@ -276,12 +276,12 @@ var lrGolden = map[string]string{
 	"synthetic/mixed-logs/25|gcf+skeleton":  "3ba5e63a4ea28f698cd70ea2c602effc4960e1fcde4b510eb0903618387d258b",
 	"synthetic/server-only/60|base":         "67eb309c2846b8e96f1a911876296b9585631f44a3798e986c5f9d014c8692c0",
 	"synthetic/server-only/60|gcf+skeleton": "3684a199b65b99f53200aab8597f27b55fa674bb82eedec99bd2ccc9d53a8c82",
-	"synthetic/server-only/25|base":         "6f38fc6b23eaa6e77bb0d5fc338cba6a37e0882a7c0f87cd3c4f625977902906",
-	"synthetic/server-only/25|gcf+skeleton": "6f38fc6b23eaa6e77bb0d5fc338cba6a37e0882a7c0f87cd3c4f625977902906",
+	"synthetic/server-only/25|base":         "67eb309c2846b8e96f1a911876296b9585631f44a3798e986c5f9d014c8692c0",
+	"synthetic/server-only/25|gcf+skeleton": "67eb309c2846b8e96f1a911876296b9585631f44a3798e986c5f9d014c8692c0",
 	"synthetic/test-only/60|base":           "210c46a284dd1decf855e4c447e34cd07f4220a7fda9077fc55650fef386638a",
 	"synthetic/test-only/60|gcf+skeleton":   "acbcd72cf8f577221ed741b48889721551ab2c98c0c47335e3ebbe8ce4db128a",
-	"synthetic/test-only/25|base":           "7ea8d83644dc25b9bca009a80a137161286a97d6a45ad09da637bbcf3bf53a91",
-	"synthetic/test-only/25|gcf+skeleton":   "7ea8d83644dc25b9bca009a80a137161286a97d6a45ad09da637bbcf3bf53a91",
+	"synthetic/test-only/25|base":           "210c46a284dd1decf855e4c447e34cd07f4220a7fda9077fc55650fef386638a",
+	"synthetic/test-only/25|gcf+skeleton":   "210c46a284dd1decf855e4c447e34cd07f4220a7fda9077fc55650fef386638a",
 	"synthetic/repeat-only/60|base":         "8885c4d592e2818f18d5f2b6a8af1278baf9a3ef27d9dd6e7a5dd25e3fa7d377",
 	"synthetic/repeat-only/60|gcf+skeleton": "3457dbf81a2e4eb024b8080fe34957007b3548d0b5e6e2bc02ccb213caa41005",
 	"synthetic/repeat-only/25|base":         "8885c4d592e2818f18d5f2b6a8af1278baf9a3ef27d9dd6e7a5dd25e3fa7d377",
@@ -290,12 +290,12 @@ var lrGolden = map[string]string{
 	// captured on the same unmodified ladder (the base commit of this branch).
 	"lookalike/identical/60|base":         "a7f3069217c222498b6520cff1ae7f13689f5cc26193ac7a484450280b7ab964",
 	"lookalike/identical/60|gcf+skeleton": "b2a451aa94be6882d377334690c1b6616b4aac3239a5c1e453880179bc6077da",
-	"lookalike/identical/25|base":         "03029e49d1c14e3833508e6f1e6a1b426b934a47cfcebfcaff9318131b402197",
-	"lookalike/identical/25|gcf+skeleton": "03029e49d1c14e3833508e6f1e6a1b426b934a47cfcebfcaff9318131b402197",
+	"lookalike/identical/25|base":         "e2ee18a91dbe6438a44d04721bda4565f7b21bc5f716bac8d2c474aab9c7606c",
+	"lookalike/identical/25|gcf+skeleton": "e2ee18a91dbe6438a44d04721bda4565f7b21bc5f716bac8d2c474aab9c7606c",
 	"lookalike/distinct/60|base":          "e5036b83640b6838fd34eb9145315c49aed54e766c5284ac5d63a748aca56c2c",
 	"lookalike/distinct/60|gcf+skeleton":  "e79efa867b90b36927555c4544550f7ee0a16a1fa372384a776e3eb873c32ce3",
-	"lookalike/distinct/25|base":          "b91d651386c0d34bd3336c0662e219e5e963eef9eba9f3c70493a9acda7923ca",
-	"lookalike/distinct/25|gcf+skeleton":  "b91d651386c0d34bd3336c0662e219e5e963eef9eba9f3c70493a9acda7923ca",
+	"lookalike/distinct/25|base":          "e5036b83640b6838fd34eb9145315c49aed54e766c5284ac5d63a748aca56c2c",
+	"lookalike/distinct/25|gcf+skeleton":  "e5036b83640b6838fd34eb9145315c49aed54e766c5284ac5d63a748aca56c2c",
 }
 
 // TestLogsRungDefaultLadderBytesPinned replays every fixture through the

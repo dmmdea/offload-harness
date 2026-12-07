@@ -887,8 +887,8 @@ export function installLifecycle({ pollMs = Number(process.env.IGPU_PARENT_POLL_
     d.cleanup();
     d.exit(code);
   };
-  for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]]) {
-    process.on(sig, () => die(code, `received ${sig}`));
+  for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129], ["SIGBREAK", 130]]) {
+    try { process.on(sig, () => die(code, `received ${sig}`)); } catch { /* signal unsupported on this OS */ }
   }
   const parent = process.ppid;
   if (parent > 1) {
@@ -955,7 +955,13 @@ export function runEngine({ bin, args, env, timeoutMs = 0, guard, label = "engin
       windowsHide: true,
     });
     liveEngines.add(child);
-    const chunks = [];
+    // Keep head + rolling tail so very chatty engines never grow RAM unbounded while
+    // retaining both startup placement evidence and final error/OOM lines.
+    const LOG_HEAD_MAX = 2000;
+    const LOG_TAIL_MAX = 6000;
+    const headChunks = [];
+    const tailChunks = [];
+    const allChunks = () => (tailChunks.length ? [...headChunks, ...tailChunks] : headChunks);
     let timer = null;
     let deathTimer = null;
     const finish = (fn, v) => {
@@ -975,7 +981,11 @@ export function runEngine({ bin, args, env, timeoutMs = 0, guard, label = "engin
     };
     const onLine = (line) => {
       if (settled || aborted) return;
-      chunks.push(line);
+      if (headChunks.length < LOG_HEAD_MAX) headChunks.push(line);
+      else {
+        tailChunks.push(line);
+        if (tailChunks.length > LOG_TAIL_MAX) tailChunks.shift();
+      }
       process.stderr.write(line + "\n");
       const hit = guard.scan(line);
       if (hit) abort(hit.kind === GPU_RESET ? gpuResetError(hit, guard.engine) : cpuPlacementError(hit));
@@ -1000,7 +1010,7 @@ export function runEngine({ bin, args, env, timeoutMs = 0, guard, label = "engin
         return finish(reject, new Error(`${ILLEGAL_INSTRUCTION}: ${label} died with SIGILL (exit ${code ?? 132}): the binary uses CPU instructions this machine's CPU lacks (an instruction-set mismatch, e.g. the audio.cpp release build is AVX-512 and a Zen 3 CPU has none). Build the engine on the node instead of using a prebuilt release.`));
       }
       if (signal) {
-        const mem = memoryFailure(chunks);
+        const mem = memoryFailure(allChunks());
         if (mem) return finish(reject, memoryError(label, mem, `died of signal ${signal}`));
         if (signal === "SIGKILL") {
           return finish(reject, new Error(`${label} was killed by signal SIGKILL (SIGKILL on a UMA iGPU box usually means the kernel out-of-memory (OOM) killer)`));
@@ -1014,7 +1024,7 @@ export function runEngine({ bin, args, env, timeoutMs = 0, guard, label = "engin
         const v = guard.verdict();
         if (!v.ok) return finish(reject, noGpuEvidenceError(label, v));
       }
-      finish(resolve, { code, log: chunks.join("\n"), evidence: guard.verdict().evidence });
+      finish(resolve, { code, log: allChunks().join("\n"), evidence: guard.verdict().evidence });
     });
     if (timeoutMs > 0) {
       timer = setTimeout(() => {

@@ -9,16 +9,26 @@ package main
 // the HTTP shell + OpenAI wire format.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/agent"
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/netguard"
+)
+
+const (
+	maxServeBodyBytes  = 4 << 20 // 4 MiB JSON request body cap
+	maxServeConcurrent = 4       // bounded concurrent agent loops behind --serve
 )
 
 // validateListenAddr refuses any --listen host that is not loopback. The server
@@ -90,6 +100,7 @@ func newChatCompletion(id, model, content string, created int64) openAIChatRespo
 // the name advertised to the client (what the user picks in the GUI).
 func openAIMux(loop *agent.Loop, modelID string) *http.ServeMux {
 	mux := http.NewServeMux()
+	sem := make(chan struct{}, maxServeConcurrent)
 
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
@@ -105,14 +116,30 @@ func openAIMux(loop *agent.Loop, modelID string) *http.ServeMux {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		r.Body = http.MaxBytesReader(w, r.Body, maxServeBodyBytes)
 		var req openAIChatRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "bad request json: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		_ = rc.SetReadDeadline(time.Time{})
 		goal := lastUserMessage(req.Messages)
 		if strings.TrimSpace(goal) == "" {
 			http.Error(w, "no user message in request", http.StatusBadRequest)
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "server busy: too many concurrent agent runs", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -164,6 +191,7 @@ func newOpenAIServer(listen string, loop *agent.Loop, modelID, guardMode string)
 		Addr:              listen,
 		Handler:           guardedOpenAIHandler(openAIMux(loop, modelID), guardMode, log.Printf),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 
@@ -189,11 +217,29 @@ func runServe(src config.Source, start func() error) error {
 var listenAndServe = func(srv *http.Server) error { return srv.ListenAndServe() }
 
 // serveOpenAI starts the HTTP server: the OpenAI routes behind the ingress guard (guardMode is
-// fleet_ingress_guard: warn by default, enforce, off).
+// fleet_ingress_guard: warn by default, enforce, off). Shuts down gracefully on SIGINT/SIGTERM
+// so callers can close the hash-chained audit trail cleanly.
 func serveOpenAI(listen string, loop *agent.Loop, modelID, guardMode string) error {
 	srv := newOpenAIServer(listen, loop, modelID, guardMode)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		case <-done:
+		}
+	}()
 	fmt.Printf("[local-agent] OpenAI server on http://%s  (model=%q, fleet_ingress_guard=%s)\n", listen, modelID, guardMode)
-	return listenAndServe(srv)
+	err := listenAndServe(srv)
+	close(done)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

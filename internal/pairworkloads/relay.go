@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
@@ -795,7 +796,22 @@ func RelayJobID(asker, id string) string {
 	h := hex.EncodeToString(sum[:])[:8]
 	head := "relay-" + asker + "-" + id
 	if max := relayIDMax - 1 - len(h); len(head) > max {
-		head = head[:max]
+		// Truncate on a UTF-8 rune boundary so multi-byte characters are never split.
+		cut := 0
+		for i := range head {
+			if i > max {
+				break
+			}
+			cut = i
+		}
+		if cut == 0 && max > 0 {
+			for len(head) > max {
+				_, sz := utf8.DecodeLastRuneInString(head)
+				head = head[:len(head)-sz]
+			}
+		} else {
+			head = head[:cut]
+		}
 	}
 	return head + "-" + h
 }

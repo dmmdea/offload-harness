@@ -628,7 +628,7 @@ export async function reapOwnWedgedInstance(o = {}) {
  * runner's job is live, and the job that ends it stops it too if it fails. Its queue is not asked: a prompt of the failed job's own
  * that hangs looks like anyone's, and a hung instance never reaches its process bound. Never throws.
  */
-export async function stopHarnessInstance({ api, comfyDir = COMFY_DIR, key = "", reason = "the job on it failed", ownHolds = 0, inUse = instanceInUse, readLaunch = readLaunchOwner, systemArgv = fetchSystemArgv, alive = defaultPidAlive, killPid = (pid) => process.kill(pid), clearLaunch = clearLaunchOwner, up = comfyUp, log = (line) => console.error(line), pollMs = 1000, stopPolls = 15, reap = reapOwnWedgedInstance, env = process.env } = {}) {
+export async function stopHarnessInstance({ api, comfyDir = COMFY_DIR, key = "", reason = "the job on it failed", ownHolds = 0, inUse = instanceInUse, readLaunch = readLaunchOwner, systemArgv = fetchSystemArgv, alive = defaultPidAlive, killPid = (pid) => killProcessTree(pid), clearLaunch = clearLaunchOwner, up = comfyUp, log = (line) => console.error(line), pollMs = 1000, stopPolls = 15, reap = reapOwnWedgedInstance, env = process.env } = {}) {
   try {
     const marker = key ? readLaunch(comfyDir, key) : readLaunch(comfyDir);
     // Only a self-bounded instance (one a default runner kept): an operator's explicit --keep-comfy session is theirs to end.
@@ -1260,7 +1260,7 @@ export async function ensureComfy(opts = {}) {
     restampLaunch = restampLaunchOwner,
     clearLaunch = clearLaunchOwner,
     alive = defaultPidAlive,
-    killPid = (pid) => process.kill(pid),
+    killPid = (pid) => killProcessTree(pid),
     portFree = portIsFree,
     // reap: ends this harness's own hung instance that holds the keyed port (reapOwnWedgedInstance); a test injects it.
     reap = reapOwnWedgedInstance,
@@ -1283,12 +1283,12 @@ export async function ensureComfy(opts = {}) {
     // Startup budget: a laptop cold start (custom nodes + models on a slow disk)
     // legitimately exceeds the old hardcoded ~4 min. Default 10 min, env-tunable
     // (COMFY_START_WAIT_SEC) — same pattern as the render polls' COMFY_WAIT_SEC.
-    maxPolls = Math.max(1, Math.ceil(Number(process.env.COMFY_START_WAIT_SEC || 600) * 1000 / 2000)),
+    maxPolls = Math.max(1, Math.ceil(Number((opts.env || process.env).COMFY_START_WAIT_SEC || 600) * 1000 / 2000)),
     stopPolls = 15,
   } = opts;
   // Which instance this is: the default one (key "", today's behaviour) or a keyed
   // per-card one. The api defaults exactly as before (COMFY_API, else the default port).
-  const instance = resolveInstance({ api: apiOpt || process.env.COMFY_API, env });
+  const instance = resolveInstance({ api: apiOpt || env.COMFY_API, env });
   const { api, key } = instance;
   const profile = resolveLaunchProfile(env);
   // The idle bound is for the instances that outlive their runner: a kept one, or a warm session that holds its cache. A launch that is
@@ -1446,7 +1446,7 @@ export async function ensureComfy(opts = {}) {
   // is cuda:0 whatever its nvidia-smi index, and the graph's cuda:0 / cuda:1 are the cards the lease holds.
   const baseSpawnEnv = launch ? { ...env, CUDA_VISIBLE_DEVICES: launch.cudaVisibleDevices, ...(launch.env || {}) }
     : profile.cardUuid ? { ...env, CUDA_VISIBLE_DEVICES: profile.cardUuid }
-    : flags.includes("--cuda-device") ? env : envFor();
+    : flags.includes("--cuda-device") ? env : envFor(env);
   const spawnEnv = keepResident ? { ...baseSpawnEnv, OFFLOAD_KEEP_RESIDENT: "1" } : baseSpawnEnv;
   // A keyed instance with no card is not pinned to anything: it sees every card its
   // environment shows, the display card included. That is the operator's explicit choice
@@ -1458,10 +1458,9 @@ export async function ensureComfy(opts = {}) {
   // "pass --cuda-device all --disable-pinned-memory" — pinned memory with multiple
   // visible devices risks CUDA host-transfer failures on Windows (#15737). We restore
   // visibility via env, so we also carry the second half of that guidance.
-  // Card-only multicard launches (`launch` present) run --gpu-only with read-only mmap
-  // rather than dynamic VRAM host streaming, so forcing --disable-pinned-memory there
-  // throttles GGUF/DisTorch2 multi-card transfers unnecessarily.
-  if (!launch && spawnEnv !== process.env && String(spawnEnv.CUDA_VISIBLE_DEVICES || "").includes(",")
+  // Card-only multicard launches (`launch` present) already add --disable-pinned-memory
+  // via launch.flags (see wan-multicard.mjs); keep this guard for non-launch multi-GPU spawns.
+  if (!launch && spawnEnv !== env && spawnEnv !== process.env && String(spawnEnv.CUDA_VISIBLE_DEVICES || "").includes(",")
       && !flags.includes("--disable-pinned-memory")) {
     flags.push("--disable-pinned-memory");
   }
@@ -1557,6 +1556,7 @@ export async function ensureComfy(opts = {}) {
       return child;
     }
     if (earlyExit) {
+      try { if (key) clearLaunch(comfyDir, key); else clearLaunch(comfyDir); } catch {}
       const tail = tailComfyLog(comfyDir, undefined, key);
       const seeLog = tail
         ? `\nlast ComfyUI console output (${comfyLogPath(comfyDir, key)}):\n${tail}`
@@ -1564,6 +1564,10 @@ export async function ensureComfy(opts = {}) {
       throw new Error(`COMFY-BOOT-FAILED: ${py} main.py in ${comfyDir} ${earlyExit.detail}${seeLog}`);
     }
   }
-  try { child.kill(); } catch {}
+  if (child && typeof child.pid === "number") {
+    try { killPid(child.pid); } catch {}
+  }
+  try { child?.kill?.(); } catch {}
+  try { if (key) clearLaunch(comfyDir, key); else clearLaunch(comfyDir); } catch {}
   throw new Error("ComfyUI did not become ready on " + api + " after ~" + Math.round(maxPolls * pollMs / 60000) + "min (COMFY_START_WAIT_SEC to extend)");
 }

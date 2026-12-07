@@ -265,7 +265,7 @@ export async function satisfyModels(models, deps) {
       return defer("MODEL_DOWNLOAD_FAILED", m.path, `the publisher could not be reached to read the file's digest (${pub.reason}); not downloading a file that cannot be checked`);
     }
     // Download beside the destination, check, then rename. The destination never holds a partial file.
-    const part = target + ".part";
+    const part = typeof deps.partPath === "function" ? deps.partPath(target) : target + ".part";
     let gotSize = null, gotHash = null, bad = true;
     for (let attempt = 0; attempt < 2 && bad; attempt++) {
       beat(`manifest: downloading ${m.path}`);
@@ -555,7 +555,8 @@ function track(c) {
 }
 import { existsSync, writeFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, renameSync } from "node:fs";
 import { writeFileAtomic } from "./atomic-out.mjs";
-import { createHash } from "node:crypto";
+import { killProcessTree } from "./comfy-ownership.mjs";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
@@ -672,25 +673,75 @@ export function buildHostConstraints(freezeText) {
     });
 }
 
+const DEFAULT_RUN_TIMEOUT_MS = 600_000;
+const DEFAULT_RUN_OUT_TIMEOUT_MS = 120_000;
+const DOWNLOAD_HEADER_TIMEOUT_MS = 60_000;
+const DOWNLOAD_MAX_REDIRECTS = 10;
+
+function stopSpawnedTree(c) {
+  try {
+    if (c && typeof c.pid === "number") killProcessTree(c.pid);
+    else c?.kill?.();
+  } catch {
+    try { c?.kill?.(); } catch { /* already gone */ }
+  }
+}
+
 async function run(cmd, opts = {}) {
+  const { timeoutMs = DEFAULT_RUN_TIMEOUT_MS, ...spawnOpts } = opts;
   return new Promise((resolve, reject) => {
-    const c = track(nodeSpawn(cmd[0], cmd.slice(1), { stdio: "pipe", ...opts, windowsHide: true }));
-    let err = "";
-    c.stderr.on("data", (d) => (err += d));
-    c.on("error", reject);
-    c.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`${cmd[0]} exit ${code}: ${err.slice(-300)}`))));
+    // Discard stdout ("ignore") instead of piping without a reader so noisy pip/uv/git
+    // invocations cannot fill the OS pipe buffer (~64 KB) and deadlock forever.
+    const c = track(nodeSpawn(cmd[0], cmd.slice(1), { stdio: ["ignore", "ignore", "pipe"], ...spawnOpts, windowsHide: true }));
+    let err = "", settled = false, timedOut = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(val);
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      stopSpawnedTree(c);
+      finish(reject, new Error(`${cmd[0]} timed out after ${timeoutMs}ms: ${err.slice(-300)}`));
+    }, timeoutMs) : null;
+    if (timer && typeof timer.unref === "function") timer.unref();
+    if (c.stderr) c.stderr.on("data", (d) => { err = (err + d).slice(-16384); });
+    c.on("error", (e) => finish(reject, e));
+    c.on("close", (code) => {
+      if (timedOut) return;
+      if (code === 0) finish(resolve);
+      else finish(reject, new Error(`${cmd[0]} exit ${code}: ${err.slice(-300)}`));
+    });
   });
 }
 
 // runOut: like run() but resolves with trimmed stdout (used to read `git rev-parse HEAD`).
 async function runOut(cmd, opts = {}) {
+  const { timeoutMs = DEFAULT_RUN_OUT_TIMEOUT_MS, ...spawnOpts } = opts;
   return new Promise((resolve, reject) => {
-    const c = track(nodeSpawn(cmd[0], cmd.slice(1), { stdio: ["ignore", "pipe", "pipe"], ...opts, windowsHide: true }));
-    let out = "", err = "";
-    c.stdout.on("data", (d) => (out += d));
-    c.stderr.on("data", (d) => (err += d));
-    c.on("error", reject);
-    c.on("exit", (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`${cmd[0]} exit ${code}: ${err.slice(-300)}`))));
+    const c = track(nodeSpawn(cmd[0], cmd.slice(1), { stdio: ["ignore", "pipe", "pipe"], ...spawnOpts, windowsHide: true }));
+    let out = "", err = "", settled = false, timedOut = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(val);
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      stopSpawnedTree(c);
+      finish(reject, new Error(`${cmd[0]} timed out after ${timeoutMs}ms: ${err.slice(-300)}`));
+    }, timeoutMs) : null;
+    if (timer && typeof timer.unref === "function") timer.unref();
+    if (c.stdout) c.stdout.on("data", (d) => { out += d; });
+    if (c.stderr) c.stderr.on("data", (d) => { err = (err + d).slice(-16384); });
+    c.on("error", (e) => finish(reject, e));
+    c.on("close", (code) => {
+      if (timedOut) return;
+      if (code === 0) finish(resolve, out.trim());
+      else finish(reject, new Error(`${cmd[0]} exit ${code}: ${err.slice(-300)}`));
+    });
   });
 }
 
@@ -880,7 +931,7 @@ export function defaultSatisfyDeps({ comfyDir, comfyPy, api }) {
     // The pack satisfier's hard tool is uv (unified resolve): beside the venv's python, else on PATH (resolveUv).
     satisfierAvailable: () => existsSync(comfyPy) && !!resolveUv(comfyPy),
     comfyVersion: async () => {
-      try { const r = await fetch(`${api}/system_stats`); const j = await r.json(); return j?.system?.comfyui_version || j?.comfyui_version || null; }
+      try { const r = await fetch(`${api}/system_stats`, { signal: AbortSignal.timeout(10_000) }); const j = await r.json(); return j?.system?.comfyui_version || j?.comfyui_version || null; }
       catch { return null; }
     },
     // ComfyUI resolves models across extra_model_paths.yaml; so must presence-checking, or
@@ -922,9 +973,31 @@ export function defaultSatisfyDeps({ comfyDir, comfyPy, api }) {
     statFile: (p) => { const st = statSync(p); return { size: st.size, mtimeMs: st.mtimeMs }; },
     rename: (from, to) => renameSync(from, to),
     remove: (p) => rmSync(p, { force: true }),
+    partPath: (p) => `${p}.part.${process.pid}.${randomBytes(4).toString("hex")}`,
     publisherDigest,
     download: async (url, dest) => {
-      const r = await fetch(url); if (!r.ok) throw new Error(`${r.status}`);
+      let cur = new URL(url);
+      const startedHttps = cur.protocol === "https:";
+      let r = null;
+      for (let hop = 0; hop <= DOWNLOAD_MAX_REDIRECTS; hop++) {
+        r = await fetch(cur.href, { redirect: "manual", signal: AbortSignal.timeout(DOWNLOAD_HEADER_TIMEOUT_MS) });
+        if (r.status >= 300 && r.status < 400) {
+          const loc = r.headers.get("location");
+          try { await r.body?.cancel?.(); } catch { /* best effort */ }
+          if (!loc) throw new Error(`redirect ${r.status} with no Location header`);
+          const next = new URL(loc, cur);
+          if (startedHttps && next.protocol !== "https:") {
+            throw new Error(`refused HTTPS->${next.protocol} redirect downgrade while downloading ${url}`);
+          }
+          cur = next;
+          continue;
+        }
+        break;
+      }
+      if (!r || !r.ok) {
+        try { await r?.body?.cancel?.(); } catch { /* best effort */ }
+        throw new Error(`${r ? r.status : "no response"}`);
+      }
       mkdirSync(dirname(dest), { recursive: true });
       // Stream the body straight to disk. Buffer.from(await r.arrayBuffer()) buffered the WHOLE
       // file in memory and threw a ">2GB length" RangeError on Node's Buffer/ArrayBuffer cap, so

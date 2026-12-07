@@ -99,7 +99,8 @@ export function checkInheritedLease(lease, read = readLease, readRecord = readEp
   if (rec) {
     if (Number(rec.epoch) !== Number(lease.epoch)) return false;
     if (rec.state !== "active") return false; // still being granted, or not a lease
-    for (const d of Array.isArray(rec.devices) ? rec.devices : []) {
+    if (!Array.isArray(rec.devices) || rec.devices.length === 0) return false; // v2 record must name at least one card
+    for (const d of rec.devices) {
       if (typeof d !== "string" || !DEVICE_ID.test(d)) return false;
       const c = readClaim(lease.dir, d);
       if (!c || Number(c.epoch) !== Number(lease.epoch)) return false;
@@ -329,7 +330,7 @@ export async function quiesceLlamaSwap(ids, {
   // non-exposition body, a timeout), which the caller names unknown.
   const metricsBusy = async (id) => {
     try {
-      const r = await fetchImpl(`${api}/upstream/${id}/metrics`, { signal: withTimeout(requestTimeoutMs) });
+      const r = await fetchImpl(`${api}/upstream/${encodeURIComponent(id)}/metrics`, { signal: withTimeout(requestTimeoutMs) });
       if (!r.ok) return null;
       const n = parseInflightMetrics(await r.text());
       return n === null ? null : n > 0;
@@ -345,7 +346,7 @@ export async function quiesceLlamaSwap(ids, {
       return false;
     }
     try {
-      const r = await fetchImpl(`${api}/upstream/${id}/slots`, { signal: withTimeout(requestTimeoutMs) });
+      const r = await fetchImpl(`${api}/upstream/${encodeURIComponent(id)}/slots`, { signal: withTimeout(requestTimeoutMs) });
       if (r.status === 404 || r.status === 501) {
         // Loaded but no /slots route (vLLM, whisper, any non-llama.cpp backend): read
         // the exposition instead; a seat that answers neither is unknown, never idle.
@@ -483,7 +484,7 @@ export async function freeLlamaSwap(api = process.env.LLAMA_SWAP_API || "http://
   const failures = [];
   await Promise.all(loaded.map(async (id) => {
     try {
-      const r = await fetch(api + "/api/models/unload/" + id, { method: "POST", signal: withTimeout(requestTimeoutMs) });
+      const r = await fetch(api + "/api/models/unload/" + encodeURIComponent(id), { method: "POST", signal: withTimeout(requestTimeoutMs) });
       if (!r.ok) failures.push(id);
     } catch (e) {
       log(`freeLlamaSwap: unload ${id} failed: ${e && e.message}`);
@@ -650,7 +651,7 @@ export async function withGpuSlot(opts, fn) {
   const instance = comfyManaged ? resolveInstance({ api, env: instanceEnv }) : null;
   const instanceKey = instance ? instance.key : "";
   // Keep after a good job: asked explicitly (--keep-comfy), or the default whenever the launch can carry a process bound (ADR 0097).
-  const exitSecs = comfyManaged && keepComfy !== true && keepComfy !== false ? resolveExit(process.env, (line) => console.error(line)) : 0;
+  const exitSecs = comfyManaged && keepComfy !== true && keepComfy !== false ? resolveExit(instanceEnv, (line) => console.error(line)) : 0;
   const keep = comfyManaged && (keepComfy === true || exitSecs > 0);
 
   let comfyChild = null;
@@ -658,6 +659,7 @@ export async function withGpuSlot(opts, fn) {
   let report = null;
   let failed = false;
   let cleaning = false;
+  let cleanupPromise = null;
   // The watch during the render: its stop function, the tick in flight and the lines it has already said.
   let stopWatch = () => {};
   let tickRun = null;
@@ -682,30 +684,34 @@ export async function withGpuSlot(opts, fn) {
       ticking = false;
     }
   };
-  const cleanup = async () => {
-    if (cleaning) return; cleaning = true;
-    stopWatch();
-    if (tickRun) { try { await tickRun; } catch {} }
-    if (comfyManaged && !(keepResident && !failed)) {
-      // ALWAYS (unless keepResident succeeded and intentionally retains weights bounded by COMFY_IDLE_FREE_SEC):
-      // a kept instance outlives this runner, and what it still holds is what the next lease's family is loaded
-      // beside. Only a free that reported failure leaves the family recorded (the next runner then tries again);
-      // a fake that returns nothing counts as done.
-      let freed;
-      try { freed = await (instanceKey || api ? freeCfy(instance.api) : freeCfy()); } catch { freed = false; }
-      if (freed !== false && family) releaseFamily({ comfyDir, key: instanceKey });
-    }
-    if (comfyChild) {
-      // Left running only when it ends itself (its pack reported the process bound) and the job went well, or when the caller
-      // asked for it explicitly. Otherwise it goes, as every launch did before ADR 0097.
-      const leave = keepComfy === true || (keep && !failed && Number(comfyChild.offloadIdleExitSec) > 0);
-      if (!leave) await endLaunchedComfy(comfyChild, { instance, instanceEnv, treeKill, waitFree });
-    } else if (comfyManaged && failed && keep && keepComfy !== true && report && report.selfBounded) {
-      // A job that failed on a self-bounded instance an earlier job kept: stop it (stopHarnessInstance proves it ours again first,
-      // and leaves it to another runner that holds it; this runner's own hold is still open here).
-      await stopFailed({ api: instance.api, comfyDir, key: instanceKey, ownHolds: held && held.state === "held" ? 1 : 0 });
-    }
-    try { held?.release(); } catch {}
+  const cleanup = () => {
+    if (cleanupPromise) return cleanupPromise;
+    cleaning = true;
+    cleanupPromise = (async () => {
+      stopWatch();
+      if (tickRun) { try { await tickRun; } catch {} }
+      if (comfyManaged && !(keepResident && !failed)) {
+        // ALWAYS (unless keepResident succeeded and intentionally retains weights bounded by COMFY_IDLE_FREE_SEC):
+        // a kept instance outlives this runner, and what it still holds is what the next lease's family is loaded
+        // beside. Only a free that reported failure leaves the family recorded (the next runner then tries again);
+        // a fake that returns nothing counts as done.
+        let freed;
+        try { freed = await (instanceKey || api ? freeCfy(instance.api) : freeCfy()); } catch { freed = false; }
+        if (freed !== false && family) releaseFamily({ comfyDir, key: instanceKey });
+      }
+      if (comfyChild) {
+        // Left running only when it ends itself (its pack reported the process bound) and the job went well, or when the caller
+        // asked for it explicitly. Otherwise it goes, as every launch did before ADR 0097.
+        const leave = keepComfy === true || (keep && !failed && Number(comfyChild.offloadIdleExitSec) > 0);
+        if (!leave) await endLaunchedComfy(comfyChild, { instance, instanceEnv, treeKill, waitFree });
+      } else if (comfyManaged && failed && keep && keepComfy !== true && report && report.selfBounded) {
+        // A job that failed on a self-bounded instance an earlier job kept: stop it (stopHarnessInstance proves it ours again first,
+        // and leaves it to another runner that holds it; this runner's own hold is still open here).
+        await stopFailed({ api: instance.api, comfyDir, key: instanceKey, ownHolds: held && held.state === "held" ? 1 : 0 });
+      }
+      try { held?.release(); } catch {}
+    })();
+    return cleanupPromise;
   };
   const onSig = async () => { failed = true; await cleanup(); process.exit(130); };
   for (const sig of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(sig, onSig);

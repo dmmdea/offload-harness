@@ -210,6 +210,7 @@ func start(cmd *exec.Cmd, opts Options) (*Tree, error) {
 	if err != nil {
 		// A suspended child that cannot be resumed is a hung job: stop it and say so.
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		_ = job.Close()
 		return nil, fmt.Errorf("proctree: the suspended command (pid %d) could not be opened to resume it: %w", cmd.Process.Pid, err)
 	}
@@ -219,6 +220,7 @@ func start(cmd *exec.Cmd, opts Options) (*Tree, error) {
 			// The caller asked for a guarantee this command cannot get: a refusal, as when the job could not be created,
 			// not a render that outlives the wrapper while the operator believes it dies with it.
 			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 			_ = job.Close()
 			return nil, fmt.Errorf("proctree: the command (pid %d) could not be put in a job object, so --die-with-wrapper cannot be honoured: %w", cmd.Process.Pid, aerr)
 		}
@@ -230,6 +232,7 @@ func start(cmd *exec.Cmd, opts Options) (*Tree, error) {
 	}
 	if rerr := resumeProcess(h); rerr != nil {
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		_ = t.p.close()
 		return nil, fmt.Errorf("proctree: the command (pid %d) could not be resumed: %w", cmd.Process.Pid, rerr)
 	}

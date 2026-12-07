@@ -265,6 +265,13 @@ func (p *Pipeline) runVideoWatch(ctx context.Context, req core.Request, built ta
 		log.Printf("video_watch: gpu busy: %d window(s) skipped after the first reported it", skipped)
 	}
 	meta.TokensIn, meta.TokensOut = tokIn, tokOut
+	if err := ctx.Err(); err != nil && len(notes) < len(windows) {
+		meta.LatencyMs = time.Since(start).Milliseconds()
+		reason := fmt.Sprintf("video_watch cancelled after %d/%d windows: %v", len(notes), len(windows), err)
+		meta.ErrClass = classifyErr(err)
+		p.recordVideoWatchCall(req.Task, meta, len(req.Input), true, reason, ranIn, cachedIn, 0)
+		return core.Deferf(reason, "", meta)
+	}
 	if deferred == len(notes) {
 		meta.LatencyMs = time.Since(start).Milliseconds()
 		// The most recent window's reason, not the first's: a gpu-busy reason

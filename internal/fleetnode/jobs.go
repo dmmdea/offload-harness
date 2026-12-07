@@ -912,6 +912,11 @@ func (j *Jobs) execute(id string, run func(context.Context) (json.RawMessage, er
 		j.cond.Broadcast() // a slot freed
 		j.mu.Unlock()
 	}()
+	defer func() {
+		if r := recover(); r != nil {
+			j.finish(id, nil, fmt.Sprintf("job panicked: %v", r), "")
+		}
+	}()
 	data, err := run(j.ctx)
 	if err != nil {
 		var ce *classedError
@@ -1207,11 +1212,15 @@ func (j *Jobs) DrainAndStop(timeout time.Duration) {
 		case JobRunning:
 			jb.state = JobError
 			jb.err = ErrInterrupted
-			jb.terminalAt = j.now()
+			now := j.now()
+			jb.terminalAt = now
+			jb.finishedAt = now
 		case JobAccepted:
 			jb.state = JobError
 			jb.err = ErrNeverStarted
-			jb.terminalAt = j.now()
+			now := j.now()
+			jb.terminalAt = now
+			jb.finishedAt = now
 			// This job's run closure will never execute, so the cleanup parked
 			// inside it never fires. Release here or the materialized request
 			// leaks for good — for run-graph that is a file in the OS temp dir

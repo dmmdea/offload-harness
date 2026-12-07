@@ -46,7 +46,7 @@ type Budget struct {
 	spent      time.Duration
 	attempts   int
 	lastStatus int
-	sleeping   bool // a reserved sleep is in progress (Sleep on this budget)
+	sleeping   int // count of active reserved sleeps in progress (Sleep on this budget)
 	gate       SeatGate
 }
 
@@ -332,18 +332,20 @@ func (b *Budget) Sleeping() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.sleeping
+	return b.sleeping > 0
 }
 
-// Sleep is Sleep with the in-flight flag kept on this budget for the duration.
+// Sleep is Sleep with the in-flight counter kept on this budget for the duration.
 func (b *Budget) Sleep(ctx context.Context, d time.Duration) error {
 	if b != nil {
 		b.mu.Lock()
-		b.sleeping = true
+		b.sleeping++
 		b.mu.Unlock()
 		defer func() {
 			b.mu.Lock()
-			b.sleeping = false
+			if b.sleeping > 0 {
+				b.sleeping--
+			}
 			b.mu.Unlock()
 		}()
 	}
@@ -364,7 +366,7 @@ func (b *Budget) CausedTimeout(wall time.Duration) bool {
 	if b.lastStatus == 0 {
 		return false
 	}
-	return b.sleeping || (wall > 0 && b.spent*2 >= wall)
+	return b.sleeping > 0 || (wall > 0 && b.spent*2 >= wall)
 }
 
 // Sleep waits d, or until ctx ends, whichever comes first.

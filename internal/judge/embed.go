@@ -56,9 +56,11 @@ func (e *Embedder) Embed(text string) ([]float64, error) {
 	return vecs[0], nil
 }
 
-// post is one embeddings request: the status and the whole body, whatever the status.
-func (e *Embedder) post(url string, body []byte) (status int, answer []byte, err error) {
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+const maxEmbedResponseBytes = 16 << 20 // 16 MiB cap on /v1/embeddings response body
+
+// post is one embeddings request: the status and the bounded body, whatever the status.
+func (e *Embedder) post(ctx context.Context, url string, body []byte) (status int, answer []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -68,9 +70,12 @@ func (e *Embedder) post(url string, body []byte) (status int, answer []byte, err
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	answer, err = io.ReadAll(resp.Body)
+	answer, err = io.ReadAll(io.LimitReader(resp.Body, maxEmbedResponseBytes+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("embed: read body: %w", err)
+	}
+	if len(answer) > maxEmbedResponseBytes {
+		return 0, nil, fmt.Errorf("embed: response exceeds %d bytes", maxEmbedResponseBytes)
 	}
 	return resp.StatusCode, answer, nil
 }
@@ -101,7 +106,7 @@ func (e *Embedder) embed(inputs []string) ([][]float64, error) {
 			return nil, again.Err(fmt.Errorf("embed: %w", err))
 		}
 		sentAt := time.Now()
-		status, b, err := e.post(u, body)
+		status, b, err := e.post(ctx, u, body)
 		if err != nil {
 			return nil, again.Err(err)
 		}
@@ -127,10 +132,15 @@ func (e *Embedder) embed(inputs []string) ([][]float64, error) {
 		return nil, err
 	}
 	vecs := make([][]float64, len(out.Data))
+	seen := make([]bool, len(out.Data))
 	for _, d := range out.Data {
 		if d.Index < 0 || d.Index >= len(out.Data) {
 			return nil, fmt.Errorf("embed: index %d out of range (n=%d)", d.Index, len(out.Data))
 		}
+		if seen[d.Index] {
+			return nil, fmt.Errorf("embed: duplicate index %d", d.Index)
+		}
+		seen[d.Index] = true
 		vecs[d.Index] = d.Embedding
 	}
 	return vecs, nil

@@ -139,11 +139,18 @@ func ParseResidency(text []byte) (Residency, error) {
 	}
 	r := Residency{canon: map[string]string{}}
 	// Ids first, aliases second: an id always names its own model, even when
-	// some other entry lists the same string as an alias.
+	// some other entry lists the same string as an alias. Sort keys so case-folded
+	// collisions and duplicate aliases resolve deterministically.
+	modelIDs := make([]string, 0, len(doc.Models))
 	for id := range doc.Models {
+		modelIDs = append(modelIDs, id)
+	}
+	sort.Strings(modelIDs)
+	for _, id := range modelIDs {
 		r.canon[fold(id)] = id
 	}
-	for id, m := range doc.Models {
+	for _, id := range modelIDs {
+		m := doc.Models[id]
 		for _, a := range m.Aliases {
 			if k := fold(a); k != "" {
 				if _, taken := r.canon[k]; !taken {
@@ -195,8 +202,13 @@ func (r *Residency) buildMatrix(mx *matrixDoc) error {
 	// read a served config differently. Model ids fold the same way, for the
 	// same reason the rest of the harness matches seat names case-insensitively.
 	vars := make(map[string]string, len(mx.Vars))
-	for v, id := range mx.Vars {
-		vars[fold(v)] = r.Canonical(id)
+	varKeys := make([]string, 0, len(mx.Vars))
+	for v := range mx.Vars {
+		varKeys = append(varKeys, v)
+	}
+	sort.Strings(varKeys)
+	for _, v := range varKeys {
+		vars[fold(v)] = r.Canonical(mx.Vars[v])
 	}
 	// A var takes precedence when its name is also a model id (llama-swap's
 	// rule); anything else resolves through the model table.
@@ -221,8 +233,13 @@ func (r *Residency) buildMatrix(mx *matrixDoc) error {
 		}
 	}
 	r.costs = make(map[string]int, len(mx.EvictCosts))
-	for k, v := range mx.EvictCosts {
-		r.costs[fold(resolve(k))] = v
+	costKeys := make([]string, 0, len(mx.EvictCosts))
+	for k := range mx.EvictCosts {
+		costKeys = append(costKeys, k)
+	}
+	sort.Strings(costKeys)
+	for _, k := range costKeys {
+		r.costs[fold(resolve(k))] = mx.EvictCosts[k]
 	}
 	return nil
 }
@@ -231,7 +248,13 @@ func (r *Residency) buildGroups(groups map[string]groupDoc) {
 	r.engine = engineGroup
 	r.groups = map[string]groupRule{defaultGroup: {swap: true, exclusive: true}}
 	r.memberOf = map[string]string{}
-	for name, g := range groups {
+	groupNames := make([]string, 0, len(groups))
+	for name := range groups {
+		groupNames = append(groupNames, name)
+	}
+	sort.Strings(groupNames)
+	for _, name := range groupNames {
+		g := groups[name]
 		rule := groupRule{swap: true, exclusive: true, persistent: g.Persistent}
 		if g.Swap != nil {
 			rule.swap = *g.Swap

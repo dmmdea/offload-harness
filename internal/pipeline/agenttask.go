@@ -365,6 +365,7 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	// moves out by the time spent in line, so the pre-flight, the cold load
 	// and the probes below keep their whole budget. A slot that never frees
 	// is a capacity defer, re-placeable, never a refusal.
+	var seatLineWaited time.Duration
 	if reg, rerr := gpuactivity.Open(p.cfg.GPULockPath, p.cfg.StateDir); rerr == nil {
 		capStart := time.Now()
 		capEnd := modelaffinity.SeatCapDeadline(ctx, capStart, wall, admissionEnd)
@@ -376,7 +377,8 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 			admitNote = "held at the seat cap for the run's wall"
 			return deferWire(core.DeferClassCapacity, "seat busy: "+serr.Error())
 		}
-		admissionEnd = admissionEnd.Add(time.Since(capStart))
+		seatLineWaited = time.Since(capStart)
+		admissionEnd = admissionEnd.Add(seatLineWaited)
 	}
 	admitted = cordonWait(cordonStart)
 	// Admission pre-flight (2026-09-02): the wall must not pay for ANOTHER
@@ -441,7 +443,7 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	var coldLoaded bool        // the warm-up ATTEMPTED a load this run (D-118 reads this, never coldLoad > 0: a sub-tick load measures 0)
 	act.Phase("cold-load")
 	var warmSt warmStatus
-	warmed, warmNote, warmAttempted, warmLoaded := warmSeatWith(ctx, p.cfg.Endpoint, seat, admissionBudget(p.cfg.AgentAdmissionWaitSec)-(admitted-hostWaited), &warmSt)
+	warmed, warmNote, warmAttempted, warmLoaded := warmSeatWith(ctx, p.cfg.Endpoint, seat, admissionBudget(p.cfg.AgentAdmissionWaitSec)-(admitted-hostWaited-seatLineWaited), &warmSt)
 	warmEnd := time.Now()
 	// Admission time whether or not a load was attempted: a warm-up held behind
 	// a GPU lease (2026-09-22) spends the budget waiting and loads nothing. Every
@@ -530,8 +532,8 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	// stays honest: it is admission, not run time, and the wire says so.
 	if CoherenceProbeWanted(p.cfg, coldLoaded) {
 		act.Phase("coherence-probe")
-		// Less the patient host wait, like the warm-up: that wait moved the admission deadline out, it did not spend the budget.
-		v := ProbeSeatCoherence(ctx, p.cfg, seat, admissionBudget(p.cfg.AgentAdmissionWaitSec)-(admitted-hostWaited))
+		// Less the patient host wait and seat-line wait, like the warm-up: those waits moved the admission deadline out, they did not spend the budget.
+		v := ProbeSeatCoherence(ctx, p.cfg, seat, admissionBudget(p.cfg.AgentAdmissionWaitSec)-(admitted-hostWaited-seatLineWaited))
 		admitted += v.Spent
 		RememberCoherence(p.cfg.Endpoint, seat, v)
 		if v.Ran {

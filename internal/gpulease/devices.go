@@ -50,6 +50,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -145,8 +146,13 @@ type cardClaim struct {
 // readCardClaim parses a claim. ok is false for a missing or unparseable file. A bare
 // decimal is accepted too: the claim only has to NAME an epoch.
 func readCardClaim(leaseDir, device string) (cardClaim, bool) {
-	b, err := os.ReadFile(cardClaimPath(leaseDir, device))
+	f, err := OpenShared(cardClaimPath(leaseDir, device))
 	if err != nil {
+		return cardClaim{}, false
+	}
+	b, rerr := io.ReadAll(f)
+	_ = f.Close()
+	if rerr != nil {
 		return cardClaim{}, false
 	}
 	return parseCardClaim(b)

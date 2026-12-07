@@ -584,6 +584,33 @@ function killTree(child) {
 }
 
 const OUTPUT_CAP = 8 << 20;
+const LIVE_CHILDREN = new Set();
+const ACTIVE_WORK_DIRS = new Set();
+const STALE_WORK_MS = 24 * 60 * 60 * 1000;
+
+function killLiveChildrenAndWork() {
+  for (const child of [...LIVE_CHILDREN]) {
+    killTree(child);
+  }
+  for (const dir of [...ACTIVE_WORK_DIRS]) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    ACTIVE_WORK_DIRS.delete(dir);
+  }
+}
+
+function sweepStaleWorkDirs(workRoot) {
+  try {
+    const cutoff = Date.now() - STALE_WORK_MS;
+    for (const entry of readdirSync(workRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith("job-")) continue;
+      const p = join(workRoot, entry.name);
+      if (ACTIVE_WORK_DIRS.has(p)) continue;
+      try {
+        if (statSync(p).mtimeMs < cutoff) rmSync(p, { recursive: true, force: true });
+      } catch { /* best effort */ }
+    }
+  } catch { /* best effort */ }
+}
 
 // runProcess spawns one child with a deadline; it never throws — the caller classifies.
 export function runProcess(exe, args, { cwd, env, deadline }) {
@@ -596,6 +623,7 @@ export function runProcess(exe, args, { cwd, env, deadline }) {
       resolveP({ code: -1, stdout: "", stderr: "", spawnError: e });
       return;
     }
+    LIVE_CHILDREN.add(child);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -604,10 +632,12 @@ export function runProcess(exe, args, { cwd, env, deadline }) {
     const timer = setTimeout(() => { timedOut = true; killTree(child); }, ms);
     child.on("error", (e) => {
       clearTimeout(timer);
+      LIVE_CHILDREN.delete(child);
       resolveP({ code: -1, stdout, stderr, spawnError: e, timedOut });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      LIVE_CHILDREN.delete(child);
       resolveP({ code: code ?? -1, stdout, stderr, timedOut });
     });
   });
@@ -893,8 +923,10 @@ export async function runCompose(argv, { log = (s) => process.stdout.write(s + "
   const tempDir = join(ctx.cacheDir, "tmp");
   const extractCacheDir = join(ctx.cacheDir, "extract");
   for (const d of [workRoot, tempDir, extractCacheDir]) mkdirSync(d, { recursive: true });
+  sweepStaleWorkDirs(workRoot);
   const work = mkdtempSync(join(workRoot, "job-"));
   const keep = !!f["keep-work"];
+  if (!keep) ACTIVE_WORK_DIRS.add(work);
   // the `try` opens right after the folder exists: anything that throws from here on (the freshness check,
   // the child environment) still removes it
   try {
@@ -1057,6 +1089,7 @@ export async function runCompose(argv, { log = (s) => process.stdout.write(s + "
     // A work dir that cannot be removed (a handle held a moment longer than the CLI) is not a failed render:
     // the output already passed its gate, so say so and leave the dir for the next sweep.
     if (!keep) {
+      ACTIVE_WORK_DIRS.delete(work);
       try {
         rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch (e) {
@@ -1097,5 +1130,15 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+  let dying = false;
+  const onSig = (code) => () => {
+    if (dying) return;
+    dying = true;
+    killLiveChildrenAndWork();
+    process.exit(code);
+  };
+  for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGBREAK", 130]]) {
+    try { process.on(sig, onSig(code)); } catch { /* signal unsupported */ }
+  }
   main().then((code) => { process.exitCode = code; });
 }

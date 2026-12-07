@@ -72,6 +72,14 @@ const composeProjectClosed = "compose-project is not open on this node (it needs
 // timeouts would cut a large bundle on an ordinary link: 85 MiB on the wire in 30 s needs 23 Mbit/s.
 const composeProjectWindow = 15 * time.Minute
 
+// composeProjectInFlightMax bounds concurrent compose-project uploads in flight so
+// concurrent large base64 bundles cannot multiply memory pressure (same discipline as
+// mediaJobInFlightMax).
+const composeProjectInFlightMax = 2
+
+// composeProjectSlotWait is a var only so a test can shorten it.
+var composeProjectSlotWait = 30 * time.Second
+
 // nodeSideError marks a BuildRequest failure that is this node's own (a directory it could not create, a
 // disk that filled), never the request's: admission answers it 500, so the caller reports an
 // infrastructure failure instead of a refused bundle.
@@ -94,10 +102,18 @@ func (s *Server) handleComposeProject(w http.ResponseWriter, r *http.Request) {
 	if !s.admitsScope(w, r, ComposeProjectTask) {
 		return
 	}
+	limit := ComposeProjectBodyCap(s.opts.Cfg)
+	if r.ContentLength > limit {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body too large (limit %d bytes: fleet_compose_bundle_max_mb)", limit))
+		return
+	}
+	if !s.takeUploadSlot(w, r, s.composeUploadSlots, composeProjectSlotWait, "compose-project uploads") {
+		return
+	}
+	defer func() { <-s.composeUploadSlots }()
 	// Only a token holder gets the longer window; everyone else met the blanket timeouts above.
 	s.extendRead(w, composeProjectWindow, "the compose-project door")
 	s.extendWrite(w, composeProjectWindow, "the compose-project door")
-	limit := ComposeProjectBodyCap(s.opts.Cfg)
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		if mt, _, err := mime.ParseMediaType(ct); err != nil || mt != "application/json" {

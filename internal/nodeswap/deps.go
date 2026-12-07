@@ -250,8 +250,13 @@ func extractTarGz(tarGzPath, destDir string) (int, error) {
 		return 0, fmt.Errorf("opening gzip stream: %w", err)
 	}
 	defer gz.Close()
+	const (
+		maxTarFileBytes  int64 = 128 << 20
+		maxTarTotalBytes int64 = 512 << 20
+	)
 	tr := tar.NewReader(gz)
 	n := 0
+	var totalWritten int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -284,17 +289,34 @@ func extractTarGz(tarGzPath, destDir string) (int, error) {
 				return n, err
 			}
 		case tar.TypeReg:
+			if hdr.Size > maxTarFileBytes {
+				return n, fmt.Errorf("tar entry %q exceeds per-file limit (%d > %d)", hdr.Name, hdr.Size, maxTarFileBytes)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return n, err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			// Mask off special bits (SUID/SGID/sticky) and ensure owner-writable so future swaps can replace it.
+			mode := (os.FileMode(hdr.Mode) & 0o777) | 0o200
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 			if err != nil {
 				return n, err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
+			remain := maxTarTotalBytes - totalWritten
+			limit := maxTarFileBytes
+			if remain < limit {
+				limit = remain
+			}
+			written, err := io.Copy(out, io.LimitReader(tr, limit+1))
+			if err != nil {
 				out.Close()
 				return n, err
 			}
+			if written > limit {
+				out.Close()
+				_ = os.Remove(target)
+				return n, fmt.Errorf("tar entry %q exceeds extraction size cap", hdr.Name)
+			}
+			totalWritten += written
 			if err := out.Close(); err != nil {
 				return n, err
 			}

@@ -756,7 +756,7 @@ func runFleetServe(args []string) error {
 	stopReloader := p.StartReloader(0)
 	defer stopReloader()
 
-	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
 	// Multi-GPU fix: on a working nvidia-smi node, the ONGOING health sampler
@@ -1075,33 +1075,39 @@ func doctorRunChecked(cfg config.Config, routes []mediacap.Route, w io.Writer, d
 		defer tcancel()
 		return rosterprobe.CheckToken(tctx, base, cfg.FleetAuthToken)
 	})
-	roster, err := swapclient.FetchRoster(ctx, cfg.Endpoint, 10*time.Second)
-	if err != nil {
-		fmt.Fprintln(w, "roster:     FAIL - cannot list /v1/models:", err)
-		return err
-	}
 	missing := 0
-	for _, a := range modelAliases(cfg) {
-		switch {
-		case a.Alias == "":
-			fmt.Fprintf(w, "%-18s (unset)\n", a.Key+":")
-		case roster.Serves(a.Alias):
-			fmt.Fprintf(w, "%-18s OK    %s\n", a.Key+":", a.Alias)
-		default:
-			fmt.Fprintf(w, "%-18s FAIL  %s — not in the live /v1/models roster\n", a.Key+":", a.Alias)
-			missing++
+	if !hasLocalModel(cfg) {
+		fmt.Fprintln(w, "roster:     SKIP - no local model is configured (a delegation client)")
+	} else {
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		roster, err := swapclient.FetchRoster(rctx, cfg.Endpoint, 10*time.Second)
+		rcancel()
+		if err != nil {
+			fmt.Fprintln(w, "roster:     FAIL - cannot list /v1/models:", err)
+			return err
 		}
-	}
-	// The escalation head is one semantic verdict, not just an alias row: a cascade whose escalation_model is
-	// empty or the workhorse itself has nowhere to escalate to, so the confidence gate is inert. Informational
-	// for UNAVAILABLE (a deliberate single-model box is not a broken one); a BROKEN alias is already counted above.
-	switch {
-	case cfg.EscalationModel == "" || cfg.EscalationModel == cfg.Model:
-		fmt.Fprintf(w, "%-18s UNAVAILABLE  single-model cascade - the confidence gate is inert\n", "escalation:")
-	case !roster.Serves(cfg.EscalationModel):
-		fmt.Fprintf(w, "%-18s BROKEN  %s - not in the live /v1/models roster\n", "escalation:", cfg.EscalationModel)
-	default:
-		fmt.Fprintf(w, "%-18s OK    %s\n", "escalation:", cfg.EscalationModel)
+		for _, a := range modelAliases(cfg) {
+			switch {
+			case a.Alias == "":
+				fmt.Fprintf(w, "%-18s (unset)\n", a.Key+":")
+			case roster.Serves(a.Alias):
+				fmt.Fprintf(w, "%-18s OK    %s\n", a.Key+":", a.Alias)
+			default:
+				fmt.Fprintf(w, "%-18s FAIL  %s — not in the live /v1/models roster\n", a.Key+":", a.Alias)
+				missing++
+			}
+		}
+		// The escalation head is one semantic verdict, not just an alias row: a cascade whose escalation_model is
+		// empty or the workhorse itself has nowhere to escalate to, so the confidence gate is inert. Informational
+		// for UNAVAILABLE (a deliberate single-model box is not a broken one); a BROKEN alias is already counted above.
+		switch {
+		case cfg.EscalationModel == "" || cfg.EscalationModel == cfg.Model:
+			fmt.Fprintf(w, "%-18s UNAVAILABLE  single-model cascade - the confidence gate is inert\n", "escalation:")
+		case !roster.Serves(cfg.EscalationModel):
+			fmt.Fprintf(w, "%-18s BROKEN  %s - not in the live /v1/models roster\n", "escalation:", cfg.EscalationModel)
+		default:
+			fmt.Fprintf(w, "%-18s OK    %s\n", "escalation:", cfg.EscalationModel)
+		}
 	}
 	if missing > 0 {
 		return fmt.Errorf("%d configured model alias(es) missing from %s/v1/models", missing, cfg.Endpoint)

@@ -66,6 +66,7 @@ type progressReporter struct {
 	events chan delegate.ProgressEvent
 	quit   chan struct{}
 	done   chan struct{}
+	cancel context.CancelFunc
 	closed atomic.Bool
 	warn   sync.Once
 
@@ -107,7 +108,9 @@ func (s *Server) startBatchProgress(ctx context.Context, req *mcp.CallToolReques
 		return nil, func() {}
 	}
 	p.noteRefused(len(batch.Rejections))
-	go p.run(ctx)
+	pctx, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	go p.run(pctx)
 	return batch.MapProgress(p.observe), p.stop
 }
 
@@ -125,7 +128,9 @@ func (s *Server) startHeartbeat(ctx context.Context, req *mcp.CallToolRequest, l
 	if p == nil {
 		return func() {}
 	}
-	go p.run(ctx)
+	pctx, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	go p.run(pctx)
 	return p.stop
 }
 
@@ -168,11 +173,20 @@ func (p *progressReporter) stop() {
 	select {
 	case <-p.done:
 	case <-time.After(progressStopWait):
+		if p.cancel != nil {
+			p.cancel()
+		}
+	}
+	if p.cancel != nil {
+		p.cancel()
 	}
 }
 
 func (p *progressReporter) run(ctx context.Context) {
 	defer close(p.done)
+	if p.cancel != nil {
+		defer p.cancel()
+	}
 	tick := time.NewTicker(progressHeartbeat)
 	defer tick.Stop()
 	// The opening always goes out, even when the call ends before this goroutine

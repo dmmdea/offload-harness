@@ -39,6 +39,7 @@ import { pathToFileURL } from "node:url";
 import { ALLOWED_NODE_PACKS } from "./node-packs.mjs";
 import { packNameFromRepo } from "./manifest.mjs";
 import { comfyUp, comfyApi, resolveComfyDir, resolveComfyPy } from "./comfy-lifecycle.mjs";
+import { killProcessTree } from "./comfy-ownership.mjs";
 import { defaultSatisfyDeps, recordPackInstall, readPackRecord, buildHostConstraints, NETWORK, BUSY, freezeDigest, SATISFY_LIVE } from "./manifest-satisfy.mjs";
 import { writeFileAtomic } from "./atomic-out.mjs";
 
@@ -119,7 +120,16 @@ export function sameFreeze(a, b) {
 // exec: run a command to its end. Never rejects: {code, out, err, timedOut, spawnError}.
 const LIVE = new Set();
 // killLive stops this script's children and the pip/uv children of the satisfy it called, before an undo touches the venv.
-export function killLive() { for (const c of [...LIVE, ...SATISFY_LIVE]) { try { c.kill(); } catch { /* already gone */ } } }
+export function killLive() {
+  for (const c of [...LIVE, ...SATISFY_LIVE]) {
+    try {
+      if (c && typeof c.pid === "number") killProcessTree(c.pid);
+      else c?.kill?.();
+    } catch {
+      try { c?.kill?.(); } catch { /* already gone */ }
+    }
+  }
+}
 export function exec(cmd, { cwd, env, timeoutMs = 0 } = {}) {
   return new Promise((resolve) => {
     let out = "", err = "", timedOut = false, done = false;
@@ -389,11 +399,13 @@ export async function updatePacks(deps) {
   const fail = (kind, reason, code, failed = []) => { failure = failure || { kind, reason, code, failed }; };
   try { await d.satisfy.resolveDeps(allPacks); }
   catch (e) {
+    if (aborting) return park();
     const msg = String(e && e.message || e);
     if (e && (e.syscall && String(e.syscall).startsWith("spawn") || /^spawn\b/.test(msg))) fail("error", "the resolve could not start: " + msg, "SATISFIER_SPAWN_FAILED");
     else if (NETWORK.test(msg)) fail("inconclusive", "the dependency resolve lost the network: " + msg, "RESOLVE_NETWORK");
     else fail("reject", "dependency resolve or install failed: " + msg, "RESOLVE_FAILED");
   }
+  if (aborting) return park();
   if (!failure) {
     const chk = await py(["-m", "pip", "check"]);
     if (chk.spawnError) fail("error", "pip check could not start: " + chk.spawnError.message, "SATISFIER_SPAWN_FAILED");
@@ -409,6 +421,7 @@ export async function updatePacks(deps) {
   if (!failure) {
     log("comfy-packs: gate: python main.py --quick-test-for-ci");
     const q = await d.exec([comfyPy, "main.py", "--quick-test-for-ci"], { cwd: comfyDir, timeoutMs: d.quickTestTimeoutMs, env: { PYTHONIOENCODING: "utf-8" } });
+    if (aborting) return park();
     quick = judgeQuickTest({ code: q.code, out: q.out + "\n" + q.err, timedOut: q.timedOut, spawnError: q.spawnError }, applied.map((m) => m.it.pack.name));
     if (quick.otherFailures) notes.push(`import failed for ${quick.otherFailures.join(", ")} (not moved by this run)`);
     for (const m of applied) if (!quick.listed.includes(m.it.pack.name)) notes.push(`${m.it.pack.name} is not listed in the import block`);
@@ -513,6 +526,9 @@ export async function updatePacks(deps) {
   // undo: put the packs and the venv back to the baseline, then say why. The journal goes once the baseline is back; a pack
   // that had local modifications is not reset (see restoreState) and the run ends 2.
   async function undo(done, f) {
+    // A signal handler owns restoreState() once aborting is set; never run a
+    // second concurrent restore or record false rejected[] entries from killed subprocesses.
+    if (aborting) return park();
     const moves = done.map((m) => ({ name: m.it.pack.name, dir: m.it.dir, from: m.from, to: m.to }));
     const res = await restoreState({ moves, freeze: base.out, checkCode: baseCheck.code === 0 ? 0 : 1, checkOut: baseText });
     if (res.problems.length) {

@@ -680,11 +680,13 @@ func RawLines(output string) []string {
 func jsonFindingLines(output string) []string {
 	off := 0
 	for _, ln := range strings.SplitAfter(output, "\n") {
+		lineStart := off
+		off += len(ln)
 		t := strings.TrimLeft(ln, " \t")
 		if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
 			var doc any
-			if json.NewDecoder(strings.NewReader(output[off+len(ln)-len(t):])).Decode(&doc) != nil {
-				return nil
+			if json.NewDecoder(strings.NewReader(output[lineStart+len(ln)-len(t):])).Decode(&doc) != nil {
+				continue
 			}
 			var items []any
 			switch d := doc.(type) {
@@ -706,9 +708,10 @@ func jsonFindingLines(output string) []string {
 					lines = append(lines, line)
 				}
 			}
-			return lines
+			if len(lines) > 0 {
+				return lines
+			}
 		}
-		off += len(ln)
 	}
 	return nil
 }
