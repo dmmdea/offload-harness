@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+const epochLockHasKernelLock = true
+
 // tryLockEpochHandle takes a non-blocking exclusive flock on f. The kernel
 // drops the lock automatically when the descriptor closes or its process dies,
 // eliminating stale-lock break races between concurrent processes.

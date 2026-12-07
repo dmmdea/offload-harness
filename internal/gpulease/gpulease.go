@@ -2123,6 +2123,16 @@ type errEpochLockBusy struct {
 
 func (e *errEpochLockBusy) Error() string { return e.msg }
 
+const epochLockOSMarker = "oslock"
+
+func isCrashedOSLockSentinel(lock string) bool {
+	if !epochLockHasKernelLock {
+		return false
+	}
+	b, err := os.ReadFile(lock)
+	return err == nil && strings.TrimSpace(string(b)) == epochLockOSMarker
+}
+
 // withEpochLock runs fn while holding a kernel-enforced advisory lock on
 // epoch.lock.os alongside the legacy epoch.lock sentinel file.
 //
@@ -2130,6 +2140,11 @@ func (e *errEpochLockBusy) Error() string { return e.msg }
 // race (two processes cannot break and overwrite each other's lock file) and
 // releases immediately if a holder crashes, while preserving the epoch.lock
 // sentinel for interoperability with older binaries and lock-observation tests.
+// On platforms with a real kernel advisory lock, epoch.lock carries the
+// "oslock" marker so that once we exclusively hold epoch.lock.os, any leftover
+// "oslock" sentinel from a SIGKILLed holder is reclaimed immediately instead of
+// stalling callers for epochLockStale (30s); empty legacy/test sentinels are
+// still respected until cleared or aged past epochLockStale.
 func (m *Manager) withEpochLock(fn func() error) error {
 	lock := m.epochLockPath()
 	osLock := lock + ".os"
@@ -2165,17 +2180,29 @@ func (m *Manager) withEpochLock(fn func() error) error {
 		}
 
 		// We exclusively hold the kernel advisory lock. Now create the epoch.lock
-		// sentinel; if a legacy process or test holds epoch.lock without epoch.lock.os,
-		// respect it until it clears or ages past epochLockStale.
+		// sentinel; if an oslock-marked sentinel was left behind by a crashed
+		// holder, reclaim it immediately (no other oslock holder can exist while
+		// we hold osLock). If a legacy process or test holds an unmarked
+		// epoch.lock without epoch.lock.os, respect it until it clears or ages
+		// past epochLockStale.
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 		if err != nil && (os.IsExist(err) || errors.Is(err, os.ErrPermission)) {
-			if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > epochLockStale {
+			reclaim := isCrashedOSLockSentinel(lock)
+			if !reclaim {
+				if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > epochLockStale {
+					reclaim = true
+				}
+			}
+			if reclaim {
 				// Safe from stale-break TOCTOU because we hold the kernel lock on osLock.
 				_ = removeFileRetried(lock)
 				f, err = os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 			}
 		}
 		if err == nil {
+			if epochLockHasKernelLock {
+				_, _ = f.WriteString(epochLockOSMarker + "\n")
+			}
 			_ = f.Close()
 			defer func() {
 				_ = removeFileRetried(lock)

@@ -9,6 +9,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const epochLockHasKernelLock = true
+
 // tryLockEpochHandle takes a non-blocking exclusive OS advisory lock on f.
 // LockFileEx locks belong to the handle and are released automatically by the
 // kernel when the handle closes or its process dies, eliminating stale-lock
