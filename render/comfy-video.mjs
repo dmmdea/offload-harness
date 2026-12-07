@@ -548,7 +548,7 @@ export function planRun(argv, { env = process.env, comfyDir = COMFY_DIR, planFn 
   // Under keepResident, do NOT force keepComfy: true (which zeroes COMFY_IDLE_EXIT_SEC and orphans ComfyUI);
   // leave keepComfy to explicit --keep-comfy so ADR 0097's self-bounded idle exit reaps ComfyUI cleanly.
   const slot = {
-    noLock: flags["no-lock"], ...(flags["keep-comfy"] ? { keepComfy: true } : {}), comfyManaged: true, api, reserveVram: flags["reserve-vram"],
+    noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api, reserveVram: flags["reserve-vram"],
     ...(keepResident ? { warm: true, keepResident: true } : {}),
     family: familySignature("video-" + (flags.model || "wan"), flags.transformer || flags["high-unet"]),
     ...(multicard ? { launch: multicard.launch, instanceEnv: multicard.env } : {}),

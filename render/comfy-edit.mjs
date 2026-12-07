@@ -353,7 +353,7 @@ async function main() {
   const render = () => renderEdit({ out, API, plan, placement, inputDir });
 
   await withGpuSlot(
-    { noLock: flags["no-lock"], ...(flags["keep-comfy"] ? { keepComfy: true } : {}), comfyManaged: true, api: API, reserveVram: flags["reserve-vram"],
+    { noLock: flags["no-lock"], keepComfy: flags["keep-comfy"], comfyManaged: true, api: API, reserveVram: flags["reserve-vram"],
       family: familySignature(flags.family || EDIT_DEFAULT_FAMILY, flags.unet || process.env.COMFY_EDIT_UNET),
       ...lifecycleOptions(placement) },
     render,
