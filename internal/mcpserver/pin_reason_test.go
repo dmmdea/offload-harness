@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,9 +40,9 @@ func pinServer(t *testing.T, local func(context.Context, core.AgentContract, del
 	return s
 }
 
-func passingSeat(calls *int) func(context.Context, core.AgentContract, delegate.LocalOptions) (core.AgentWireResult, error) {
+func passingSeat(calls *atomic.Int64) func(context.Context, core.AgentContract, delegate.LocalOptions) (core.AgentWireResult, error) {
 	return func(_ context.Context, _ core.AgentContract, _ delegate.LocalOptions) (core.AgentWireResult, error) {
-		*calls++
+		calls.Add(1)
 		return core.AgentWireResult{SchemaVersion: core.AgentWireSchemaVersion, NodeID: "this-box", Seat: "fake-seat",
 			Output: "done", Structured: json.RawMessage(`{"answer":"42"}`), StopReason: "done"}, nil
 	}
@@ -186,7 +187,7 @@ func TestBothDelegationToolDescriptionsSayAPinNeedsAReason(t *testing.T) {
 // context file that does not exist; had the door prepared contracts before checking the reason, the answer would be
 // about the file. Nothing runs, and the reason lists the valid set.
 func TestAgentDelegateRefusesABadPinReasonBeforeReadingAnyContext(t *testing.T) {
-	var calls int
+	var calls atomic.Int64
 	s := pinServer(t, passingSeat(&calls))
 	sub := `[{"goal":"g","context_paths":["no-such-file.txt"]}]`
 	for _, tc := range []struct{ name, args string }{
@@ -213,8 +214,8 @@ func TestAgentDelegateRefusesABadPinReasonBeforeReadingAnyContext(t *testing.T) 
 			}
 		})
 	}
-	if calls != 0 {
-		t.Errorf("the local seat ran %d time(s) for refused calls", calls)
+	if got := calls.Load(); got != 0 {
+		t.Errorf("the local seat ran %d time(s) for refused calls", got)
 	}
 	if st := s.pins.Snapshot(); st.Hints != 0 || st.Unreasoned != 0 {
 		t.Errorf("tally %+v: a refused call counted", st)
@@ -260,7 +261,7 @@ func TestOffloadResearchRefusesABadPinReasonBeforeFetchingAnyPage(t *testing.T) 
 // authoritative and its result carries the reason; the same route without one is a hint, placed as auto, and its
 // result says so. The server's tally counts both.
 func TestAgentDelegateRecordsTheReasonOfAPinAndSaysWhatBecameOfAHint(t *testing.T) {
-	var calls int
+	var calls atomic.Int64
 	s := pinServer(t, passingSeat(&calls))
 	call := func(extra string) map[string]any {
 		t.Helper()
@@ -287,8 +288,8 @@ func TestAgentDelegateRecordsTheReasonOfAPinAndSaysWhatBecameOfAHint(t *testing.
 	if placement, _ := hinted["placement"].(string); !strings.HasPrefix(placement, "route=local was a hint (no pin_reason), honoured: placed on the local seat") {
 		t.Errorf("hinted placement = %q, want it to say the hint was honoured", placement)
 	}
-	if calls != 2 {
-		t.Errorf("the local seat ran %d times, want 2", calls)
+	if got := calls.Load(); got != 2 {
+		t.Errorf("the local seat ran %d times, want 2", got)
 	}
 	if st := s.pins.Snapshot(); st.Reasoned["privacy"] != 1 || st.Hints != 1 || st.HintsOverridden != 0 || st.Unreasoned != 0 {
 		t.Errorf("tally %+v, want 1 subtask pinned under privacy and 1 hint, none overridden", st)
@@ -339,7 +340,7 @@ func TestOffloadStatusPublishesThePinAccountingOfThisServer(t *testing.T) {
 	}
 
 	// a pinned call and a hinted call through the real handler change the published counts, and only by what ran
-	calls := 0
+	var calls atomic.Int64
 	s.localAgent = passingSeat(&calls)
 	for _, args := range []string{
 		`{"subtasks":[{"goal":"a"},{"goal":"b"}],"route":"local","pin_reason":"measurement"}`,
