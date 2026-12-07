@@ -663,7 +663,7 @@ func TestTheNoticeIsTheStaleBinaryNoteVerbatim(t *testing.T) {
 func TestAStalledReadOfTheInstalledImageDoesNotHoldAnOtherDoorAndTheNextCallCarriesTheVerdict(t *testing.T) {
 	s, _, path := serverOnInstalledImage(t, "0.183.0")
 	swapImage(t, path, imageBody("0.183.0")) // equal bytes: once the read lands the server is fresh
-	release, _ := stalledHashes(t, 1500*time.Millisecond)
+	release, _ := stalledHashes(t, s, 1500*time.Millisecond)
 	cs := doorSession(t, s)
 
 	began := time.Now()

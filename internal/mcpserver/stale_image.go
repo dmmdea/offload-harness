@@ -139,6 +139,17 @@ type installedRead struct {
 	settled          bool
 }
 
+// waitInFlight blocks until any currently running background image read finishes.
+// Used by tests so cleanup never races with an in-flight read goroutine.
+func (c *installedImages) waitInFlight() {
+	c.mu.Lock()
+	run := c.run
+	c.mu.Unlock()
+	if run != nil {
+		<-run.done
+	}
+}
+
 // check compares the installed file at the startup path with the startup identity. A moved file is read (hash, build marker) in
 // the background and waited for at most installedReadWait: a stalled read (an antivirus scan of the freshly renamed file, a
 // slow mount) must not hold the answer of a door whose results already exist, so past the wait the check gives no verdict, says

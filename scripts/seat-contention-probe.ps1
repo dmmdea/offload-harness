@@ -1,4 +1,4 @@
-# seat-contention-probe.ps1 — the mechanism probe behind ADR 0032.
+﻿# seat-contention-probe.ps1 — the mechanism probe behind ADR 0032.
 #
 # Fires N concurrent 1-token chat calls at one llama-swap seat and records, per call, the HTTP
 # status, Retry-After, the body's code/src and the wall — so the "what does llama-swap actually
@@ -14,7 +14,7 @@ param(
   [string]$Endpoint = "http://127.0.0.1:11436",
   [string]$Model = "qwen3.8-27b",
   [int]$N = 14,
-  [string]$Out = "$PSScriptRoot\..\seat-contention-probe.json"
+  [string]$Out = (Join-Path $env:TEMP "seat-contention-probe.json")
 )
 $ErrorActionPreference = "Continue"
 $body = @{ model = $Model; messages = @(@{ role = "user"; content = "Reply with one word." }); max_tokens = 1; stream = $false } | ConvertTo-Json -Depth 5

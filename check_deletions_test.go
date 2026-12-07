@@ -171,6 +171,37 @@ func TestDeletionGuardRefusesAnUndeclaredDeletion(t *testing.T) {
 			t.Fatalf("a behind branch that deletes a file of main's passed, or the failure does not name it:\n%s", out)
 		}
 	})
+
+	t.Run("a deleted file whose path contains spaces", func(t *testing.T) {
+		repo := newSynthRepo(t)
+		spaced := "dir with space/Open Local Agent.cmd"
+		if err := os.MkdirAll(filepath.Join(repo.dir, "dir with space"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo.write(spaced, "@echo off\n")
+		repo.git("add", "-A")
+		repo.git("commit", "-m", "base")
+		base := repo.rev("HEAD")
+
+		repo.git("checkout", "-q", "-b", "drop-spaced")
+		repo.rm(spaced)
+		repo.git("commit", "-am", "drop spaced file")
+
+		// Undeclared: must be refused and name the full path intact (not split on whitespace).
+		out, err := repo.run(script, base, "HEAD")
+		if err == nil {
+			t.Fatalf("undeclared deletion of spaced path passed:\n%s", out)
+		}
+		if !strings.Contains(out, spaced) {
+			t.Errorf("failure output split or omitted spaced path %q:\n%s", spaced, out)
+		}
+
+		// Declared via PR_BODY Deletes: line: must pass.
+		repo.env = append(repo.env, "PR_BODY=Deletes: "+spaced+"\n")
+		if out, err := repo.run(script, base, "HEAD"); err != nil {
+			t.Fatalf("declared deletion of spaced path was refused:\n%s", out)
+		}
+	})
 }
 
 // scriptPath returns the guard's absolute path, skipping when this host has no

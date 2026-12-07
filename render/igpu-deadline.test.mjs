@@ -180,7 +180,7 @@ test("sdcpp-animate main: the budget spent after each step refuses the next one,
   for (const [jump, step] of [
     ["spawnSync:force_original_aspect_ratio:1", "depth-anything"], // after the frame extraction
     ["spawn:da3-cli:5", "depth frame conversion"], // after the last of the 5 depth frames
-    ["spawnSync:bicubic:1", "sd-cli"], // after the RGB conversion
+    ["spawn:bicubic:1", "sd-cli"], // after the RGB conversion
     ["spawn:sd-cli:1", "frame count"], // after sd-cli
     ["spawnSync:nb_read_frames:1", "ffmpeg mp4 encode"], // after the ffprobe frame count
     ["spawnSync:libx264:1", "clip check"], // after the encode

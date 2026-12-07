@@ -15,8 +15,10 @@
 # over "search the web, build, upload" — the search leg is what blows context on
 # broad topics; edit+upload alone completes in ~25s reliably.
 set -u
+SCRIPT_DIR="$(cd "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WS="${LOCAL_AGENT_WORKSPACE:-$HOME/local-agent-workspace}"
-BIN="${LOCAL_AGENT_BIN:-/mnt/d/repos/local-offload/bin/local-agent-linux}"
+BIN="${LOCAL_AGENT_BIN:-$REPO_ROOT/bin/local-agent-linux}"
 MODEL="${LOCAL_AGENT_MODEL:-qwythos}"
 CAPS="${LOCAL_AGENT_CAPS:--allow-write -allow-overwrite -allow-search -allow-github}"
 MAX_STEPS="${LOCAL_AGENT_MAX_STEPS:-12}"
@@ -26,13 +28,16 @@ mkdir -p "$WS"
 if ! curl -sf http://127.0.0.1:18800/v1/models >/dev/null 2>&1; then
   echo "starting agent server on :18800 (model=$MODEL, workspace=$WS)"
   # GitHub creds live in a gitignored env file so the token never enters the repo.
+  # Sourced inside a subshell so GITHUB_TOKEN is scoped to local-agent and never leaks into OpenWebUI.
   # Contents: export GITHUB_TOKEN=ghp_...   and   export GITHUB_REPO=owner/name
-  [ -f "$HOME/.local-agent-github.env" ] && . "$HOME/.local-agent-github.env"
-  nohup "$BIN" -serve -listen 127.0.0.1:18800 \
-    $CAPS \
-    -base http://127.0.0.1:11436 -model "$MODEL" -max-tokens 4096 -max-same-tool "$MAX_SAME_TOOL" \
-    -root "$WS" -worktree "$WS" -max-steps "$MAX_STEPS" -timeout 180 \
-    > /tmp/agent-server.log 2>&1 &
+  (
+    trap '' HUP
+    [ -f "$HOME/.local-agent-github.env" ] && . "$HOME/.local-agent-github.env"
+    exec "$BIN" -serve -listen 127.0.0.1:18800 \
+      $CAPS \
+      -base http://127.0.0.1:11436 -model "$MODEL" -max-tokens 4096 -max-same-tool "$MAX_SAME_TOOL" \
+      -root "$WS" -worktree "$WS" -max-steps "$MAX_STEPS" -timeout 180
+  ) </dev/null > /tmp/agent-server.log 2>&1 &
 fi
 
 if ! curl -sf http://127.0.0.1:8081/health >/dev/null 2>&1; then

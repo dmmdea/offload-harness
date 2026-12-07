@@ -35,7 +35,7 @@ for (const name of ["spawn", "spawnSync"]) {
   cp[name] = function wrapped(...args) {
     const result = orig.apply(this, args);
     const line = JSON.stringify(args.filter((a) => typeof a === "string" || Array.isArray(a)));
-    if (record && name === "spawnSync") {
+    if (record && (name === "spawnSync" || (name === "spawn" && /\b(?:ffmpeg|ffprobe)\b/i.test(String(args[0]))))) {
       const opts = args.find((a) => a && typeof a === "object" && !Array.isArray(a));
       fs.appendFileSync(record, JSON.stringify({ cmd: String(args[0]), line, timeout: opts && opts.timeout !== undefined ? opts.timeout : null }) + "\n");
     }

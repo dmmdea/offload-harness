@@ -116,7 +116,9 @@ def main() -> int:
             code, r = _req(port, "POST", "/v1/classify", {"image_path": "/x.jpg"})
             check("wrong-bytes model -> 200 model_sha_mismatch (refused, not loaded)",
                   code == 200 and r.get("error") == "model_sha_mismatch", str((code, r)))
-            code, r = _req(port, "POST", "/v1/semantic_segment", {"image_path": "/x.jpg"})
+            # Use a writable temp path for semantic_segment so out_path writability passes and model_missing is reached.
+            seg_img = os.path.join(models_dir, "x.jpg")
+            code, r = _req(port, "POST", "/v1/semantic_segment", {"image_path": seg_img})
             check("absent model -> 200 model_missing", code == 200 and r.get("error") == "model_missing", str((code, r)))
         finally:
             p.kill()

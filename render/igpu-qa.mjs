@@ -97,7 +97,12 @@ export function assertRgbFrames(dir, { count, width, height }) {
 // so ffmpeg / ffprobe never stall /offload/hold or reclear timers.
 export function defaultRunAsync(cmd, args, { timeoutMs = 0 } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const spawnOpts = { stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
+    if (timeoutMs > 0) {
+      spawnOpts.timeout = timeoutMs;
+      spawnOpts.killSignal = "SIGKILL";
+    }
+    const child = spawn(cmd, args, spawnOpts);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -117,8 +122,8 @@ export function defaultRunAsync(cmd, args, { timeoutMs = 0 } = {}) {
       try { child.kill("SIGKILL"); } catch { /* ignore */ }
     }, timeoutMs) : null;
     child.on("error", (err) => finish({ status: null, stdout, stderr, error: err }));
-    child.on("close", (code) => {
-      if (timedOut) {
+    child.on("close", (code, signal) => {
+      if (timedOut || (timeoutMs > 0 && code === null && signal === "SIGKILL")) {
         const err = new Error(`${cmd} timed out after ${timeoutMs}ms`);
         err.code = "ETIMEDOUT";
         return finish({ status: code, stdout, stderr, error: err });

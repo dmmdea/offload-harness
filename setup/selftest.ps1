@@ -1,4 +1,4 @@
-# setup/selftest.ps1 - verification + machine-readable RECEIPT gate for the offload-harness stack.
+﻿# setup/selftest.ps1 - verification + machine-readable RECEIPT gate for the offload-harness stack.
 #
 # This is THE product of the installer: a receipt that both an autonomous agent and a skeptical
 # human can trust. It stands up a TRANSIENT llama-swap on a test port (18801) against the stack
@@ -174,11 +174,63 @@ function Stop-ProbeServer {
   [void](Wait-PortFree $Port)
 }
 
-# The servers the transient swap started, by parent process. An install-path filter also matched the owner's live seats
-# on :11436, which run from the same install, so a selftest on a working box killed them.
+# The servers the transient swap started, walking the full descendant tree (children + grandchildren)
+# so engines launched via wrapper shells never outlive teardown. An install-path filter also matched
+# the owner's live seats on :11436, which run from the same install, so a selftest on a working box killed them.
 function Get-SwapChildren {
   if (-not $script:swapProc) { return @() }
-  return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($script:swapProc.Id)" -ErrorAction SilentlyContinue)
+  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  if ($all.Count -eq 0) { return @() }
+  $byParent = @{}
+  foreach ($p in $all) {
+    $ppid = [int]$p.ParentProcessId
+    if (-not $byParent.ContainsKey($ppid)) { $byParent[$ppid] = New-Object System.Collections.Generic.List[object] }
+    $byParent[$ppid].Add($p)
+  }
+  $rootPid = [int]$script:swapProc.Id
+  $seen = New-Object System.Collections.Generic.HashSet[int]
+  [void]$seen.Add($rootPid)
+  $queue = New-Object System.Collections.Generic.Queue[int]
+  $queue.Enqueue($rootPid)
+  $desc = New-Object System.Collections.Generic.List[object]
+  while ($queue.Count -gt 0) {
+    $cur = $queue.Dequeue()
+    if (-not $byParent.ContainsKey($cur)) { continue }
+    foreach ($child in $byParent[$cur]) {
+      $cid = [int]$child.ProcessId
+      if ($seen.Add($cid)) {
+        $desc.Add($child)
+        $queue.Enqueue($cid)
+      }
+    }
+  }
+  return @($desc)
+}
+
+# Quote one argv token for Windows CommandLineToArgvW (Start-Process -ArgumentList string):
+# empty strings become "", embedded quotes and preceding backslashes are escaped accurately.
+function Format-WinArgvToken {
+  param([AllowEmptyString()][string]$Token)
+  if ($null -eq $Token -or $Token.Length -eq 0) { return '""' }
+  if ($Token -notmatch '[\s"]') { return $Token }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  for ($i = 0; $i -lt $Token.Length; $i++) {
+    $ch = $Token[$i]
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2); $bsCount = 0 }
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
 }
 
 # Write a file as UTF-8 WITHOUT a BOM. Windows PowerShell 5.1's `-Encoding UTF8`
@@ -1747,8 +1799,7 @@ Asia-Pacific market for the first time. Leadership asked the team to prioritize 
         $benchOut = Join-Path $env:TEMP ("offload-selftest-bench-{0}.json" -f $PID)
         $benchList = @('-m', (Join-Path $modelDir $cnResidentSpec.file), '-p', '512', '-n', '128', '-o', 'json')
         if ($backend -ne 'cpu' -and [int]$script:ProbeExpertSpill -gt 0 -and $cnResidentSpec.id -eq 'gemma4-26b-a4b') { $benchList += @('--n-cpu-moe', "$($script:ProbeExpertSpill)") }
-        $benchArgs = ($benchList |
-                       ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        $benchArgs = ($benchList | ForEach-Object { Format-WinArgvToken $_ }) -join ' '
         $benchProc = Start-Process -FilePath $benchExe -ArgumentList $benchArgs -PassThru -NoNewWindow `
                        -RedirectStandardOutput $benchOut -RedirectStandardError "$benchOut.err"
         $benchRaw = ''
@@ -1911,7 +1962,8 @@ Asia-Pacific market for the first time. Leadership asked the team to prioritize 
   }
 
   # --- J2: media selftest leg - sd.cpp reference render + gpu-vae promotion trial ------------
-  # Independent section (own try/catch; never changes the verdict rule). Gate: the sd.cpp
+  # Independent section (own try/catch; a failed reference render fails the verdict, while the
+  # optional gpu_vae promotion trial never degrades the verdict). Gate: the sd.cpp
   # media tier is installed (install.ps1 Step 5b lays down sdcpp/sd-cli.exe + the roster).
   # The bindings come from the active profile's config_seed (token-expanded) so model
   # names live in ONE place; a non-seeded box (e.g. forced OFFLOAD_WITH_MEDIA=1 on
@@ -1982,10 +2034,10 @@ Asia-Pacific market for the first time. Leadership asked the team to prioritize 
                                     '-W', '512', '-H', '512', '-s', '42', '-o', $OutPng))
         foreach ($e in $Extras) { if ($e) { $rArgs.Add($e) } }
         $logF = Join-Path $env:TEMP ("offload-selftest-sdcpp-{0}.log" -f $PID)
-        # Start-Process does NOT quote space-containing ArgumentList elements (review
+        # Start-Process does NOT quote space/quote-containing ArgumentList elements (review
         # CRITICAL: the prompt arrived as 11 argv tokens on both engines) - build one
-        # explicitly-quoted argument string instead.
-        $argStr = ($rArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        # CommandLineToArgvW-safe quoted argument string instead.
+        $argStr = ($rArgs | ForEach-Object { Format-WinArgvToken $_ }) -join ' '
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $proc = $null
         try {
@@ -2076,14 +2128,17 @@ Asia-Pacific market for the first time. Leadership asked the team to prioritize 
   }
 
   # --- Verdict (R4.4 rule) ------------------------------------------------------------------
-  # fail iff harness_smoke=fail OR agent_smoke=fail OR ALL tiers failed. A single non-26b tier
-  # failing, or the 26b failing to load (it is never remediated), is WARN (partial capability). The canary
-  # failing degrades to WARN too (machine-local crash signal, not an install-integrity failure).
+  # fail iff harness_smoke=fail OR agent_smoke=fail OR ALL tiers failed OR the executed media
+  # reference render failed. A single non-26b tier failing, the 26b failing to load (it is never
+  # remediated), the main canary failing, or any executed H3 canary failing degrades to WARN.
   $allTiersFailed = ($receipt.tiers.Count -gt 0) -and (-not ($receipt.tiers | Where-Object { $_.status -ne 'fail' }))
   $anyTierWarnOrFail = [bool]($receipt.tiers | Where-Object { $_.status -ne 'pass' })
-  if ($receipt.harness_smoke -eq 'fail' -or $receipt.agent_smoke -eq 'fail' -or $allTiersFailed) {
+  $mediaRenderFailed = ($receipt.media.ran -eq $true) -and ($receipt.media.render.status -eq 'fail')
+  $h3CanaryKeys = @('fa_q8kv','moe_full_offload','ctx_sweep','bench','swap_leak','embedder','whisper','vision')
+  $anyH3CanaryFailed = ($receipt.canaries.ran -eq $true) -and [bool]($h3CanaryKeys | Where-Object { $receipt.canaries[$_].status -eq 'fail' })
+  if ($receipt.harness_smoke -eq 'fail' -or $receipt.agent_smoke -eq 'fail' -or $allTiersFailed -or $mediaRenderFailed) {
     $receipt.verdict = 'fail'
-  } elseif ($anyTierWarnOrFail -or $receipt.canary.status -ne 'pass' -or $receipt.harness_smoke -eq 'defer') {
+  } elseif ($anyTierWarnOrFail -or $receipt.canary.status -ne 'pass' -or $receipt.harness_smoke -eq 'defer' -or $anyH3CanaryFailed) {
     $receipt.verdict = 'warn'
   } else {
     $receipt.verdict = 'pass'

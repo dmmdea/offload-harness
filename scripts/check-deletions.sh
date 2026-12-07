@@ -67,37 +67,58 @@ if merged="$(git merge-tree --write-tree "$base" "$head_ref" 2>/dev/null)" && [ 
 elif mb="$(git merge-base "$base" "$head_ref" 2>/dev/null)" && [ -n "$mb" ]; then
 	base="$mb"
 fi
-deleted="$(git diff --name-status --diff-filter=D "$base" "$compare_to" | cut -f2-)"
+deleted="$(git -c core.quotepath=false diff --name-status --diff-filter=D "$base" "$compare_to" | cut -f2-)"
 if [ -z "$deleted" ]; then
 	echo "check-deletions: $base..$head_ref deletes no file (merge result compared) — OK"
 	exit 0
 fi
 
-# Everything a human declared, one path per line. `Deletes:` lines may be
-# comma-separated; whitespace splits the rest.
+# Everything a human declared, one path per line.
+#   * DELETIONS lists one path per line (internal spaces preserved).
+#   * Deletes: lines are comma-separated (internal spaces preserved); for backward
+#     compatibility with space-separated `Deletes: a.txt b.txt` (no comma), a comma-item
+#     that is not itself an exact deleted path is also split on whitespace.
+trim_and_norm() {
+	sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^\./##' -e 's#^/##'
+}
+
 declarations() {
 	if [ -f DELETIONS ]; then
-		sed -e 's/#.*$//' DELETIONS
+		sed -e 's/#.*$//' DELETIONS | trim_and_norm | grep -v '^$' || true
 	fi
 	# The PR body and the commit messages, restricted to their Deletes: lines.
 	{
 		printf '%s\n' "${PR_BODY:-}"
 		git log --format=%B "$base..$head_ref"
-	} | sed -n -e 's/^[[:space:]]*[-*]\{0,1\}[[:space:]]*Deletes:[[:space:]]*//p' | tr ',' ' '
+	} | sed -n -e 's/^[[:space:]]*[-*]\{0,1\}[[:space:]]*Deletes:[[:space:]]*//p' \
+	  | tr ',' '\n' \
+	  | trim_and_norm \
+	  | while IFS= read -r item; do
+		[ -z "$item" ] && continue
+		printf '%s\n' "$item"
+		case "$item" in
+			*[[:space:]]*)
+				if ! printf '%s\n' "$deleted" | grep -qxF -- "$item"; then
+					printf '%s\n' "$item" | tr -s '[:space:]' '\n' | trim_and_norm | grep -v '^$' || true
+				fi
+				;;
+		esac
+	done
 }
 
-declared="$(declarations | tr -s '[:space:]' '\n' | sed -e 's#^\./##' -e 's#^/##' | grep -v '^$' || true)"
+declared="$(declarations | grep -v '^$' || true)"
 
 undeclared=""
 declared_count=0
-for path in $deleted; do
+while IFS= read -r path; do
+	[ -z "$path" ] && continue
 	if printf '%s\n' "$declared" | grep -qxF -- "$path"; then
 		declared_count=$((declared_count + 1))
 		continue
 	fi
 	undeclared="$undeclared$path
 "
-done
+done <<< "$deleted"
 
 if [ -z "$undeclared" ]; then
 	echo "check-deletions: $declared_count deletion(s) against $base, all declared — OK"

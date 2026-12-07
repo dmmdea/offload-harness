@@ -107,3 +107,8 @@ seat-contention-probe.json
 # Evaluation output (generated images from a scoring run), never source: 220 PNGs (363 MB) were tracked by
 # mistake in 0.9x and removed from the tree in 0.205.x; the files stay on the box that produced them.
 /runs/
+
+# Local Hyperframes compose-lane installs & browser trees (hundreds of MB to >1 GB incl. chrome-headless-shell),
+# never source.
+/hyperframes/
+/hyperframes-versions/

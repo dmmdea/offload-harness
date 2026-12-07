@@ -1,4 +1,4 @@
-# setup/install.ps1 - idempotent cross-vendor installer for the offload-harness stack.
+﻿# setup/install.ps1 - idempotent cross-vendor installer for the offload-harness stack.
 # Populates $OFFLOAD_HOME with llama.cpp, llama-swap, Gemma-4 models, rendered llama-swap
 # config, and the built Go harness+agent; installs the harness config to ~/.local-offload.
 # Every step is idempotent: satisfied steps print SKIP and do no work. Re-running is safe.
@@ -630,14 +630,30 @@ function Get-Verified {
       $bits = $null
       if ($PSVersionTable.PSEdition -eq 'Desktop') { $bits = Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue }
       if ($bits) {
+        $bitsName = "offload-download-$PID-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+        $job = $null
         try {
           # BITS runs as an async job; poll it every <=60s and print bytes/percent so the
-          # transcript never reads as a hang on a large (multi-GB) file.
-          $job = Start-BitsTransfer -Source $Url -Destination $tmp -Asynchronous -DisplayName 'offload-download'
+          # transcript never reads as a hang on a large (multi-GB) file. Enforce a stall
+          # timeout so a stuck Connecting/Transferring job falls back instead of hanging forever.
+          $job = Start-BitsTransfer -Source $Url -Destination $tmp -Asynchronous -DisplayName $bitsName
+          $lastBytes = [int64]-1
+          $lastProgressAt = Get-Date
+          $stallTimeoutSec = 180
           while ($job.JobState -in @('Connecting','Transferring','Transient Error')) {
             Start-Sleep -Seconds 20
             $job = Get-BitsTransfer -JobId $job.JobId -ErrorAction SilentlyContinue
             if (-not $job) { break }
+            if ([int64]$job.BytesTransferred -gt $lastBytes) {
+              $lastBytes = [int64]$job.BytesTransferred
+              $lastProgressAt = Get-Date
+            } elseif (((Get-Date) - $lastProgressAt).TotalSeconds -ge $stallTimeoutSec) {
+              $stalledState = $job.JobState
+              $stalledBytes = "$($job.BytesTransferred)/$($job.BytesTotal)"
+              Remove-BitsTransfer -BitsJob $job -ErrorAction SilentlyContinue
+              $job = $null
+              throw "BITS job stalled for ${stallTimeoutSec}s (state: $stalledState, $stalledBytes bytes)"
+            }
             if ($job.BytesTotal -gt 0) {
               $pct = [math]::Round(100 * $job.BytesTransferred / $job.BytesTotal, 1)
               Write-Host "      ... $($job.BytesTransferred)/$($job.BytesTotal) bytes ($pct%)" -ForegroundColor DarkGray
@@ -645,16 +661,22 @@ function Get-Verified {
           }
           if ($job -and $job.JobState -eq 'Transferred') {
             Complete-BitsTransfer -BitsJob $job
+            $job = $null
           } elseif ($job -and $job.JobState -eq 'Error') {
             Remove-BitsTransfer -BitsJob $job -ErrorAction SilentlyContinue
+            $job = $null
             throw "BITS job errored"
           } else {
-            throw "BITS job did not complete (state: $(if($job){$job.JobState}else{'unknown'}))"
+            $badState = if ($job) { $job.JobState } else { 'unknown' }
+            if ($job) { Remove-BitsTransfer -BitsJob $job -ErrorAction SilentlyContinue; $job = $null }
+            throw "BITS job did not complete (state: $badState)"
           }
         } catch {
-          # PowerShell 7 reaches BITS through a compatibility session whose cmdlets may lack these parameters: the
-          # cleanup is best-effort and must never stop the plain-stream fallback below from running.
-          try { Get-BitsTransfer -DisplayName 'offload-download' -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue } catch { }
+          # Clean up ONLY this call's BITS job (never cancel unrelated concurrent transfers).
+          try {
+            if ($job) { Remove-BitsTransfer -BitsJob $job -ErrorAction SilentlyContinue }
+            else { Get-BitsTransfer -Name $bitsName -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue }
+          } catch { }
           Invoke-WebRequestWithProgress -Url $Url -Dest $tmp
         }
       } else {
@@ -1911,6 +1933,22 @@ function Install-Hyperframes {
           if (-not (& $atLeast $newVer $floor)) { throw "npm resolved hyperframes $newVer, below the floor $floor in setup/floors.json; the live install is unchanged" }
           & npm audit signatures
           if ($LASTEXITCODE -ne 0) { throw "npm audit signatures FAILED for the hyperframes install - registry signature or provenance check did not pass; refusing to bind the compose lane" }
+          # Verify the resolved tarball's SRI integrity in package-lock.json matches registry dist.integrity.
+          $stagedLock = Join-Path $stage 'package-lock.json'
+          $regIntegrity = ("$(& npm view "hyperframes@$newVer" dist.integrity 2>$null)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $regIntegrity) {
+            throw "npm audit signatures FAILED: could not read dist.integrity for hyperframes@$newVer from registry"
+          }
+          $lockIntegrity = ''
+          if (Test-Path $stagedLock) {
+            $lockDoc = Get-Content -Raw $stagedLock | ConvertFrom-Json
+            if ($lockDoc.packages -and $lockDoc.packages.PSObject.Properties['node_modules/hyperframes']) {
+              $lockIntegrity = [string]$lockDoc.packages.'node_modules/hyperframes'.integrity
+            }
+          }
+          if (-not $lockIntegrity -or $lockIntegrity -ne $regIntegrity) {
+            throw "npm audit signatures FAILED: hyperframes@$newVer dist.integrity mismatch (lock='$lockIntegrity', registry='$regIntegrity')"
+          }
         } finally { Pop-Location }
         # Each move is one whole rename (Move-DirAtomic; Move-Item would split a tree a render holds a file in) and the
         # swap stops on the first one refused: a render holding a file leaves the live install as it was, and a
@@ -3565,7 +3603,9 @@ Step 'harness config -> ~/.local-offload/config.json' `
     # A fresh config points at THIS stack's swap (the template names the default port).
     $cfgText = Set-ConfigTextEndpointPort -Text $cfgText -Port $swapPort
     $noBomCfg = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($cfgDest, $cfgText, $noBomCfg)
+    $cfgTmp = "$cfgDest.tmp.$PID"
+    [System.IO.File]::WriteAllText($cfgTmp, $cfgText, $noBomCfg)
+    Move-Item -LiteralPath $cfgTmp -Destination $cfgDest -Force
   }
 
 # An EXISTING config is kept as it is, with two exceptions that follow a setting given on purpose: its endpoint follows
@@ -3583,7 +3623,11 @@ if ($cfgExisted -and (Test-Path $cfgDest)) {
     $cfgNew = [regex]::Replace($cfgNew, '("agent_ctx_tokens"\s*:\s*)\d+', ('${1}' + [int]$agentCtxTokens))
     Write-Host "      $cfgDest : agent_ctx_tokens $($Matches[1]) -> $agentCtxTokens (OFFLOAD_CTX_SIZE is set)" -ForegroundColor Yellow
   }
-  if ($cfgNew -ne $cfgNow) { [System.IO.File]::WriteAllText($cfgDest, $cfgNew, $noBomCfg2) }
+  if ($cfgNew -ne $cfgNow) {
+    $cfgTmp2 = "$cfgDest.tmp.$PID"
+    [System.IO.File]::WriteAllText($cfgTmp2, $cfgNew, $noBomCfg2)
+    Move-Item -LiteralPath $cfgTmp2 -Destination $cfgDest -Force
+  }
 }
 
 # An EXISTING config is never rewritten, so a box whose config names no home is told

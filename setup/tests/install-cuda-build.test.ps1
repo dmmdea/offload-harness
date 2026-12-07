@@ -35,14 +35,14 @@ Assert (-not $r.refuse) 'blackwell-16/13.3 not refused'
 Assert ($r.component -eq 'llama-cuda13') 'blackwell-16/13.3 component=llama-cuda13'
 Assert (($r.keys -contains 'llama-cuda13') -and ($r.keys -contains 'llama-cudart13')) 'blackwell-16/13.3 installs build + cudart13'
 Assert ($r.tier -eq 'serves') 'blackwell-16/13.3 tier=serves'
-Assert (($r.report -join ' ') -match 'cuBLAS')  'blackwell-16/13.3 report explains the perf tier'
-Assert (($r.report -join ' ') -notmatch 'available on this box now') 'blackwell-16/13.3 no peak-toolkit note without a toolkit'
+Assert (($r.report -join ' ') -match 'full speed|CUDA-13\.4 prebuilt')  'blackwell-16/13.3 report explains the perf tier'
+Assert (($r.report -join ' ') -notmatch 'available on this box') 'blackwell-16/13.3 no peak-toolkit note without a toolkit'
 
 Write-Host "== Select-CudaBuild: 12.8 toolkit alongside a 13.x driver -> peak source-build noted =="
 $r = Select-CudaBuild -ProfileId 'blackwell-16' -CudaDriver '13.3' -CudaToolkit '12.8'
 Assert (-not $r.refuse) 'blackwell-16/13.3+tk12.8 not refused'
 Assert ($r.component -eq 'llama-cuda13') 'blackwell-16/13.3+tk12.8 still serves on 13.4 prebuilt'
-Assert (($r.report -join ' ') -match 'available on this box now') 'blackwell-16/13.3+tk12.8 peak source-build noted'
+Assert (($r.report -join ' ') -match 'available on this box') 'blackwell-16/13.3+tk12.8 peak source-build noted'
 
 Write-Host "== Select-CudaBuild: blackwell-8 keys the same family =="
 $r = Select-CudaBuild -ProfileId 'blackwell-8' -CudaDriver '13.3' -CudaToolkit $null

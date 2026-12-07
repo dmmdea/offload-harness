@@ -146,13 +146,14 @@ var removeFn = os.Remove
 // collision window is sub-millisecond, so a few backed-off retries close it.
 // The retry is off the caller's path: Release is on every text request.
 func remove(path string) {
-	if err := removeFn(path); err == nil || os.IsNotExist(err) {
+	rm := removeFn
+	if err := rm(path); err == nil || os.IsNotExist(err) {
 		return
 	}
 	go func() {
 		for i := 0; i < removeRetries; i++ {
 			time.Sleep(removeBackoff)
-			if err := removeFn(path); err == nil || os.IsNotExist(err) {
+			if err := rm(path); err == nil || os.IsNotExist(err) {
 				return
 			}
 		}
