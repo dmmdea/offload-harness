@@ -19,18 +19,15 @@ import (
 
 // stalledHashes makes every read of the installed image wait for release (and counts the reads), for at most max: a
 // stalled read that would never return must not hang the test run when a fix is missing. The cleanup lets the read go and
-// waits for it, before the seam is restored, so no read outlives its test.
-func stalledHashes(t *testing.T, max time.Duration) (release func(), reads *atomic.Int64) {
+// waits for the server's in-flight read goroutine to exit before restoring seams or removing the temp directory.
+func stalledHashes(t *testing.T, s *Server, max time.Duration) (release func(), reads *atomic.Int64) {
 	t.Helper()
 	real := hashInstalledImage
 	realWait := installedReadWait
 	gate := make(chan struct{})
 	var once sync.Once
-	var running sync.WaitGroup
 	reads = new(atomic.Int64)
 	hashInstalledImage = func(p string) (string, error) {
-		running.Add(1)
-		defer running.Done()
 		reads.Add(1)
 		select {
 		case <-gate:
@@ -41,7 +38,7 @@ func stalledHashes(t *testing.T, max time.Duration) (release func(), reads *atom
 	installedReadWait = 100 * time.Millisecond
 	release = func() { once.Do(func() { close(gate) }) }
 	t.Cleanup(func() { hashInstalledImage, installedReadWait = real, realWait })
-	t.Cleanup(func() { release(); running.Wait() })
+	t.Cleanup(func() { release(); s.installed.waitInFlight() })
 	return release, reads
 }
 
@@ -50,7 +47,7 @@ func stalledHashes(t *testing.T, max time.Duration) (release func(), reads *atom
 func TestAStalledReadOfTheInstalledImageDoesNotHoldTheAnswer(t *testing.T) {
 	s, _, path := serverOnInstalledImage(t, "0.183.0")
 	swapImage(t, path, imageBody("0.183.0"))
-	stalledHashes(t, 1500*time.Millisecond)
+	stalledHashes(t, s, 1500*time.Millisecond)
 
 	began := time.Now()
 	note := s.staleBinaryNote(buildinfo.Version)
@@ -67,7 +64,7 @@ func TestAStalledReadOfTheInstalledImageDoesNotHoldTheAnswer(t *testing.T) {
 func TestAStalledReadIsOneReadNoMatterHowManyAnswersWaitOnIt(t *testing.T) {
 	s, _, path := serverOnInstalledImage(t, "0.183.0")
 	swapImage(t, path, imageBody("0.183.0"))
-	release, reads := stalledHashes(t, 1500*time.Millisecond)
+	release, reads := stalledHashes(t, s, 1500*time.Millisecond)
 
 	for i := 0; i < 3; i++ {
 		if note := s.staleBinaryNote(buildinfo.Version); !strings.Contains(note, "did not finish") {
@@ -100,7 +97,7 @@ func TestAStalledReadIsOneReadNoMatterHowManyAnswersWaitOnIt(t *testing.T) {
 func TestAStalledReadAlsoDoesNotHoldTheStatusDoor(t *testing.T) {
 	s, _, path := serverOnInstalledImage(t, "0.183.0")
 	swapImage(t, path, imageBody("0.183.0"))
-	stalledHashes(t, 1500*time.Millisecond)
+	stalledHashes(t, s, 1500*time.Millisecond)
 
 	began := time.Now()
 	staleImage, _ := bothSignals(t, s)
