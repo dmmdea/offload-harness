@@ -83,6 +83,17 @@ type Spec struct {
 	// SpecK is the draft length K (`qwen4_mtp_spec` / `--spec`). Default 3 when
 	// MTP is present, 2 for plain EngineGGUF decode.
 	SpecK int `json:"spec_k,omitempty"`
+	// VisionMMProj is the optional multimodal projector GGUF inside ModelDir
+	// (e.g. "mmproj-BF16.gguf") for EngineGGUF seats. Active only when both the
+	// projector file and `strata-vision[.exe]` exist on disk.
+	VisionMMProj string `json:"vision_mmproj,omitempty"`
+	// VisionGPU runs the multimodal projector on GPU (~700 MiB VRAM reserve)
+	// when true, or on CPU (0 VRAM, default) when false.
+	VisionGPU bool `json:"vision_gpu,omitempty"`
+	// VisionMaxTokens caps image tokens emitted by strata-vision (default 1024).
+	VisionMaxTokens int `json:"vision_max_tokens,omitempty"`
+	// VisionThreads sets CPU threads for strata-vision when VisionGPU is false (default 8).
+	VisionThreads int `json:"vision_threads,omitempty"`
 	// MaxContext is the served context window in tokens (`--max-context` on
 	// EngineGGUF, `--max-ctx` on EnginePack).
 	MaxContext int `json:"max_context"`
@@ -471,6 +482,41 @@ func (s Spec) RunConfig(rt Runtime) (map[string]any, error) {
 	}
 	args = append(args, s.ExtraArgs...)
 
+	var visionBlock map[string]any
+	if s.VisionMMProj != "" && s.Engine == EngineGGUF {
+		mmprojFull := slashJoin(modelRoot, s.VisionMMProj)
+		vexeFull := slashJoin(strataDir, "strata-vision"+ext)
+		localOS := rt.targetOS() == runtime.GOOS
+		if !localOS || (fileExists(filepath.FromSlash(mmprojFull)) && fileExists(filepath.FromSlash(vexeFull))) {
+			hasVisionFlag := false
+			for _, a := range args {
+				if a == "--vision" {
+					hasVisionFlag = true
+					break
+				}
+			}
+			if !hasVisionFlag {
+				args = append(args, "--vision")
+			}
+			maxTok := s.VisionMaxTokens
+			if maxTok <= 0 {
+				maxTok = 1024
+			}
+			threads := s.VisionThreads
+			if threads <= 0 {
+				threads = 8
+			}
+			visionBlock = map[string]any{
+				"exe":        vexeFull,
+				"mmproj":     mmprojFull,
+				"model":      modelPath,
+				"gpu":        s.VisionGPU,
+				"max_tokens": maxTok,
+				"threads":    threads,
+			}
+		}
+	}
+
 	effort := s.EffectiveEffort()
 	thinkSwitch := "on"
 	if effort == "off" {
@@ -498,6 +544,9 @@ func (s Spec) RunConfig(rt Runtime) (map[string]any, error) {
 	}
 	if s.Parallel > 1 {
 		cfg["parallel"] = s.Parallel
+	}
+	if visionBlock != nil {
+		cfg["vision"] = visionBlock
 	}
 	if s.MTPPath != "" {
 		mtpFull := slashJoin(modelRoot, s.MTPPath)

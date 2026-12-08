@@ -302,7 +302,7 @@ func decide(req Request, layers []config.LayerSpec, live Live, only string) Deci
 	case ClassOCR:
 		return t.byRole(LayerSingle, RoleOCR, "ocr → the single layer's ocr seat")
 	case ClassVision:
-		return t.byRole(LayerPair, RoleVision, "vision → the pair's vision seat")
+		return t.vision()
 	case ClassAgent:
 		return t.agent()
 	}
@@ -531,8 +531,8 @@ func (t table) agent() Decision {
 	// deferring as it always did.
 	home := t.agentHome()
 	_, hasHome := findLayer(t.layers, home)
-	if t.only != "" && t.only != home && !(t.only == LayerSingle && hasHome) {
-		if l, s, ok := t.seat(t.only, RoleAgent); ok {
+	if t.only != "" && t.only != home {
+		if l, s, ok := t.seat(t.only, RoleAgent); ok && !(t.only == LayerSingle && hasHome && s.MaxInflight == 0) {
 			return t.requestedAgent(l, s, need)
 		}
 	}
@@ -561,6 +561,25 @@ func (t table) agent() Decision {
 				return d
 			}
 			st := t.occupancy(l.Name, RoleAgent)
+			// Row 5d: dynamic multi-tier flexibility when the home seat is cold.
+			// (1) If a heavy non-agent seat (e.g. a single-card OCR seat) is already loaded on
+			//     a card of the home layer, pick the first free fallback layer whose cards do
+			//     not collide with it so we don't evict active utility work.
+			// (2) If a fallback agent seat is already warm and unsaturated (and holds the
+			//     contract's window), reuse it instead of paying a cold swap; once saturated,
+			//     fall through to home (e.g. scaling up from 2-card pair to 3-card triple).
+			if t.only == "" && !(st.Known && st.Loaded) {
+				if conflict, ok := t.heavyLoadedConflict(l.Name, s); ok {
+					if fb, ok := t.conflictFallback(l, s, need, conflict); ok {
+						return fb
+					}
+				}
+				if st.Known {
+					if fb, ok := t.warmFallback(l, s, need); ok {
+						return fb
+					}
+				}
+			}
 			if st.Known && st.Loaded && s.MaxInflight > 0 && st.Inflight >= s.MaxInflight {
 				reason += fmt.Sprintf("; %s at %d/%d in flight — queued in the seat (recorded, not re-placed: no other layer can hold this contract beside a loaded %s)", l.Name, st.Inflight, s.MaxInflight, l.Name)
 			}
@@ -637,6 +656,183 @@ func (t table) heldFallback(home config.LayerSpec, homeSeat config.LayerSeat, ne
 		return Decision{Placed: core.Placed{Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleAgent, Seat: c.Seat.Model, Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
 			Reason: fmt.Sprintf("agent contract (~%d tokens): the %s's agent seat %s is on held cards (%s), so the fallback is the %s layer's agent seat %s on device %s, whose cards are free (window %d)",
 				need, home.Name, homeSeat.Model, why, c.Layer.Name, c.Seat.Model, c.Seat.Device, c.Seat.CtxTokens)}}, true
+	}
+	return Decision{}, false
+}
+
+// vision places a multimodal (ClassVision) call across declared RoleVision seats.
+// When only one layer declares RoleVision (the classic pair-only layout), behavior
+// is identical to byRole(LayerPair, RoleVision). When multiple layers declare
+// RoleVision (e.g. triple + pair + single vision-capable Strata seats), free choice
+// prefers an already-loaded seat on free cards (zero cold swap, zero eviction), then
+// the highest-priority free layer without lease or heavy-seat contention.
+func (t table) vision() Decision {
+	if t.only != "" {
+		return t.byRole(t.only, RoleVision, fmt.Sprintf("vision → the %s layer's vision seat", t.only))
+	}
+	var cands []ChainSeat
+	home := t.agentHome()
+	if l, s, ok := t.seat(home, RoleVision); ok {
+		cands = append(cands, ChainSeat{Layer: l, Seat: s})
+	}
+	for _, l := range t.layers {
+		if l.Name == home || l.OptIn || l.Dormant {
+			continue
+		}
+		if s, ok := findSeat(l, RoleVision); ok {
+			cands = append(cands, ChainSeat{Layer: l, Seat: s})
+		}
+	}
+	if len(cands) == 0 {
+		return deferContract("", t.restricted("no layer serves role vision on this box"))
+	}
+	if len(cands) == 1 {
+		c := cands[0]
+		return Decision{Placed: core.Placed{
+			Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleVision, Seat: c.Seat.Model,
+			Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+			Reason: fmt.Sprintf("vision → the %s's vision seat (%s on device %s)", c.Layer.Name, c.Seat.Model, c.Seat.Device),
+		}}
+	}
+	// 1. Prefer any already-loaded vision seat (or same-model agent seat) on unheld cards.
+	for _, c := range cands {
+		if held, _ := t.cardsHeld(c.Seat); held {
+			continue
+		}
+		st := t.occupancy(c.Layer.Name, RoleVision)
+		if !(st.Known && st.Loaded) {
+			if as, ok := findSeat(c.Layer, RoleAgent); ok && strings.EqualFold(as.Model, c.Seat.Model) {
+				st = t.occupancy(c.Layer.Name, RoleAgent)
+			}
+		}
+		if st.Known && st.Loaded {
+			return Decision{Placed: core.Placed{
+				Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleVision, Seat: c.Seat.Model,
+				Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+				Reason: fmt.Sprintf("vision → warm %s layer's vision seat (%s on device %s, already loaded)", c.Layer.Name, c.Seat.Model, c.Seat.Device),
+			}}
+		}
+	}
+	// 2. Otherwise pick the highest-priority vision seat with unheld cards and no heavy loaded conflict.
+	for _, c := range cands {
+		if held, _ := t.cardsHeld(c.Seat); held {
+			continue
+		}
+		if _, conflict := t.heavyLoadedConflict(c.Layer.Name, c.Seat); conflict {
+			continue
+		}
+		return Decision{Placed: core.Placed{
+			Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleVision, Seat: c.Seat.Model,
+			Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+			Reason: fmt.Sprintf("vision → the %s's vision seat (%s on device %s)", c.Layer.Name, c.Seat.Model, c.Seat.Device),
+		}}
+	}
+	// 3. Fallback: first unheld layer, else the home vision candidate.
+	for _, c := range cands {
+		if held, _ := t.cardsHeld(c.Seat); !held {
+			return Decision{Placed: core.Placed{
+				Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleVision, Seat: c.Seat.Model,
+				Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+				Reason: fmt.Sprintf("vision → the %s's vision seat (%s on device %s)", c.Layer.Name, c.Seat.Model, c.Seat.Device),
+			}}
+		}
+	}
+	c := cands[0]
+	return Decision{Placed: core.Placed{
+		Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleVision, Seat: c.Seat.Model,
+		Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+		Reason: fmt.Sprintf("vision → the %s's vision seat (%s on device %s)", c.Layer.Name, c.Seat.Model, c.Seat.Device),
+	}}
+}
+
+// heavyLoadedConflict reports whether a loaded non-agent heavy seat (footprint >= 4 GiB,
+// e.g. a dedicated OCR VLM) currently occupies any card of `seat`.
+func (t table) heavyLoadedConflict(layerName string, seat config.LayerSeat) (string, bool) {
+	pins := seat.DeviceList()
+	if len(pins) == 0 || t.live.Seat == nil {
+		return "", false
+	}
+	pinSet := map[string]bool{}
+	for _, p := range pins {
+		pinSet[p] = true
+	}
+	for _, l := range t.layers {
+		for _, other := range l.Seats {
+			if other.Role == RoleAgent || other.Role == RoleRouter || other.Model == "" {
+				continue
+			}
+			if strings.EqualFold(other.Model, seat.Model) {
+				continue
+			}
+			if other.FootprintGiB < 4.0 {
+				continue
+			}
+			overlaps := false
+			for _, op := range other.DeviceList() {
+				if pinSet[op] {
+					overlaps = true
+					break
+				}
+			}
+			if !overlaps {
+				continue
+			}
+			st := t.occupancy(l.Name, other.Role)
+			if st.Known && st.Loaded {
+				return fmt.Sprintf("%s seat %s is loaded on device %s", other.Role, other.Model, other.Device), true
+			}
+		}
+	}
+	return "", false
+}
+
+// conflictFallback picks the next free layer in AgentChain whose cards neither carry
+// a lease nor overlap a loaded heavy utility seat.
+func (t table) conflictFallback(home config.LayerSpec, homeSeat config.LayerSeat, need int, why string) (Decision, bool) {
+	for _, c := range AgentChain(t.layers, "", need) {
+		if c.Layer.Name == home.Name {
+			continue
+		}
+		if held, _ := t.cardsHeld(c.Seat); held {
+			continue
+		}
+		if _, conflict := t.heavyLoadedConflict(c.Layer.Name, c.Seat); conflict {
+			continue
+		}
+		return Decision{Placed: core.Placed{
+			Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleAgent, Seat: c.Seat.Model,
+			Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+			Reason: fmt.Sprintf("agent contract (~%d tokens): %s's agent seat %s conflicts with active utility work (%s), so using %s layer's agent seat %s on device %s (window %d)",
+				need, home.Name, homeSeat.Model, why, c.Layer.Name, c.Seat.Model, c.Seat.Device, c.Seat.CtxTokens),
+		}}, true
+	}
+	return Decision{}, false
+}
+
+// warmFallback reuses an already-loaded, unsaturated fallback layer seat instead of
+// cold-swapping into home. Once the warm seat reaches MaxInflight, returns false so
+// traffic can scale up to home.
+func (t table) warmFallback(home config.LayerSpec, homeSeat config.LayerSeat, need int) (Decision, bool) {
+	for _, c := range AgentChain(t.layers, "", need) {
+		if c.Layer.Name == home.Name {
+			continue
+		}
+		if held, _ := t.cardsHeld(c.Seat); held {
+			continue
+		}
+		st := t.occupancy(c.Layer.Name, RoleAgent)
+		if !(st.Known && st.Loaded) {
+			continue
+		}
+		if c.Seat.MaxInflight > 0 && st.Inflight >= c.Seat.MaxInflight {
+			continue
+		}
+		return Decision{Placed: core.Placed{
+			Tier: c.Layer.Tier, Layer: c.Layer.Name, Role: RoleAgent, Seat: c.Seat.Model,
+			Devices: c.Seat.DeviceList(), CtxTokens: c.Seat.CtxTokens,
+			Reason: fmt.Sprintf("agent contract (~%d tokens): reusing warm %s layer's agent seat %s on device %s (already loaded, %d/%d in flight; avoids cold swap to %s)",
+				need, c.Layer.Name, c.Seat.Model, c.Seat.Device, st.Inflight, c.Seat.MaxInflight, home.Name),
+		}}, true
 	}
 	return Decision{}, false
 }

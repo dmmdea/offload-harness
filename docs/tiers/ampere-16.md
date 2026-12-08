@@ -47,6 +47,7 @@ vLLM and llama.cpp for `agent_model`.
 | kv_type | `int8` | `--kv` precision |
 | parallel | 2 | concurrent slots and llama-swap `concurrencyLimit` |
 | mtp | `mtp-rt-blk40` | optional speculative draft layer (`qwen4_mtp`) |
+| vision | `mmproj-BF16.gguf` (CPU (0 VRAM)) | multimodal projector (`strata-vision` + `--vision`) |
 | ttl | 300 | idle window before llama-swap stops the engine and frees VRAM (INV-2) |
 | fallback | `qwen3.5-4b-agent` | seat served when Strata or weights are absent |
 

@@ -3,7 +3,7 @@
   "_fields": {
     "cache_ram_mib_by_ram_tier": "TOP-LEVEL, and optionally per tier (a tier may carry a map of the same shape; a band it names wins. amd-rdna3 and amd-gcn do for mid: on a unified-memory box the 26B seat (about 17 GiB) and the prompt cache share the host RAM, so 16384 there could reach the memory the owner works in, and the tier keeps the server default 8192, which the floor rule allows; chosen 2026-11-10, not measured against a contract stream): llama-server host-RAM prompt cache (--cache-ram, MiB) rendered into every llama.cpp seat by RAM tier. The server parks evicted slots' KV in RAM and restores them on a prefix match (agent-loop steps, re-delegated docs). llama-server default is 8192 on every build; these values replace it per box. The FLOOR RULE (2026-09-21): llama-server's own default is 8192 MiB on every build, so this map may only hand a box LESS than that where its RAM genuinely cannot carry it (min = a 4 GB laptop), and otherwise hands the bigger boxes what they actually have. The first cut broke that rule in the losing direction — 2048 on the 32 GB nodes and 6144 on the 64 GB one, i.e. a silent cut below the default they had been running on. Values are still unmeasured against a contract stream; Task 3a of plans/2026-09-20-llamacpp-prompt-cache-tiers.md sets them from measurement. A full 32k slot costs ~1.1 GB, so these hold roughly 1 / 7 / 15 / 22 of them. vLLM seats keep LMCache and never get this flag.",
     "ctx_size": "--ctx-size served window (tokens).",
-  "alt_backends": "optional: extra serving backends this tier renders BESIDE its primary one on the same box (the renderer knows one family, [\"cpu\"]: the tier's chat weights as <id>-cpu entries run by a CPU llama-server build, joined to the interactive set; rendered only when `install render --llama-bin-cpu <dir>` is given). NO tier declares it: amd-gcn's [\"cpu\"] was withdrawn 2026-09-24 by operator order, because no model may run on CPU (ADR 0054 amendment). Declared per tier and MEASURED before it ships.",
+    "alt_backends": "optional: extra serving backends this tier renders BESIDE its primary one on the same box (the renderer knows one family, [\"cpu\"]: the tier's chat weights as <id>-cpu entries run by a CPU llama-server build, joined to the interactive set; rendered only when `install render --llama-bin-cpu <dir>` is given). NO tier declares it: amd-gcn's [\"cpu\"] was withdrawn 2026-09-24 by operator order, because no model may run on CPU (ADR 0054 amendment). Declared per tier and MEASURED before it ships.",
     "long_ctx_size": "optional: the LONG window a tier serves on a dedicated opt-in twin seat (the `-262k` entry the template renders with a literal --ctx-size), for tiers whose extra cards buy context. 0/absent = no long twin. The composite tier routes window overflow to it.",
     "kv_type": "q8_0|f16 -> --cache-type-k/--cache-type-v (kept symmetric; q8_0 V requires flash-attn on).",
     "agent_ctx_tokens": "value for the agent's -ctx-tokens (compaction budget); matches ctx_size.",
@@ -153,7 +153,12 @@
       "notes": "An AX650-class NPU on an M.2 card, 4 GB of card memory of which 2944 MiB is the CMM pool models load into; AXCL host runtime. Models measured on the card: see docs/systems/accelerators.md. The sidecar (accelerators/axera/server.py) speaks the Coral's contract (harness-spawned on demand over loopback, self-exits idle) and serves nine capabilities: classify_image, object_detect, semantic_segment, segment, image_embed, text_embed, zero_shot, depth and pose, plus an ocr tool reached only through offload_ocr engine:npu when the box lists no Hailo. Models live in the card's own memory, never in host RAM or VRAM. The names it shares with the Hailo, the Coral or the RKNPU follow the shared-name rule (ADR 0037): the first listed owner takes each. Its image and text embeddings share one 768-d space named in every result; vectors from another device are never comparable. `<axera_sidecar_cmd> --telemetry` prints one JSON document of card telemetry (temperature, loads, clocks, link, CMM use) without starting the sidecar; offload_status and /fleet/health use it while the sidecar is down. Linux only."
     }
   },
-  "cache_ram_mib_by_ram_tier": { "min": 1024, "low": 8192, "mid": 16384, "high": 24576 },
+  "cache_ram_mib_by_ram_tier": {
+    "min": 1024,
+    "low": 8192,
+    "mid": 16384,
+    "high": 24576
+  },
   "profiles": {
     "blackwell-16": {
       "strata_seat": {
@@ -169,7 +174,7 @@
         "pack_dir": "pack-GSQ-RCO-IQ3_XXS",
         "ple_file": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
         "expert_profile": "expert-profile-40x256.bin",
-        "mtp_path": "mtp-rt-blk40",
+        "mtp_path": "mtp-rt-blk40-gsq",
         "spec_k": 3,
         "max_context": 131072,
         "kv_type": "int8",
@@ -182,7 +187,18 @@
         "fallback_ctx": 32768,
         "agent_timeout_sec": 900,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, ~14.0 GiB GPU trunk + Q8_0 PLE table in host RAM + native blk.40 MTP drafter) served natively by Strata on a single 16 GB Blackwell card. PROJECTED from upstream Strata/ISTA-DASLab 16 GB fits; takes over the agent-pool lane from Qwen3.8-27B 3-bit GSQ vLLM when Strata and prepared weights are installed."
+        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, Q8_0 PLE table via --ple-io mmap, native blk.40 MTP drafter, CPU strata-vision mmproj-BF16) served natively by Strata on a single 16 GB Blackwell card. MEASURED on a single 16 GB RTX 5060 Ti (even over OCuLink Gen3x4): 13.4 GiB VRAM (1,476 MiB free, 90.5% expert cache hit rate), 18.8-29.7 tok/s decode with 89-91% MTP accept, 4.5-6.1 s native vision VQA/JSON (+26 MiB VRAM), verified tool calling and response_format JSON schema.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "extra_args": [
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
+        ],
+        "extra_env": {
+          "STRATA_PREFILL_WARM": "0"
+        }
       },
       "ctx_size": 32768,
       "kv_type": "q8_0",
@@ -424,7 +440,7 @@
         "model_dir": "qwen4-35b-a3b",
         "model_file": "trunk40.gguf",
         "pack_dir": "pack-UD-Q4_K_XL",
-        "ple_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "ple_file": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
         "expert_profile": "expert-profile-40x256.bin",
         "mtp_path": "mtp-rt-blk40",
         "spec_k": 3,
@@ -436,14 +452,23 @@
         "device": "0,1",
         "effort": "high",
         "extra_args": [
-          "--trim-stage-weights"
+          "--trim-stage-weights",
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
         ],
         "ttl": 300,
         "fallback": "qwen3.8-27b",
         "fallback_ctx": 131072,
         "agent_timeout_sec": 600,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B UD-Q4_K_XL (35B MoE / 3B active, 40 layers, IQ4_NL PLE table in host RAM, native blk.40 MTP drafter) served directly by Strata on native Windows/Linux CUDA without WSL2. MEASURED on a 2x16 GB Blackwell RTX 5060 Ti pair: 13.0 + 14.4 GiB VRAM at 262,144 int8 KV (--layer-split auto --trim-stage-weights --batch 4), ~78 tok/s solo decode with MTP (62-96% accept), ~819 tok/s prefill at 4.4K prompt, verified tool calling and strict response_format JSON schema output."
+        "notes": "Qwen4-35B-A3B UD-Q4_K_XL (35B MoE / 3B active, 40 layers, Q8_0 PLE table via --ple-io mmap, native blk.40 MTP drafter, CPU strata-vision mmproj-BF16) served directly by Strata on native Windows/Linux CUDA without WSL2. MEASURED on a 2x16 GB Blackwell RTX 5060 Ti pair: 12.3-13.0 + 13.0-14.4 GiB VRAM at 262,144 int8 KV (--layer-split auto --trim-stage-weights --batch 4), up to ~78 tok/s solo decode with MTP (62-96% accept), ~819 tok/s prefill at 4.4K prompt, verified native vision VQA/JSON (+6 MiB VRAM), tool calling, and strict response_format JSON schema output.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "extra_env": {
+          "STRATA_PREFILL_WARM": "0"
+        }
       },
       "ctx_size": 131072,
       "kv_type": "q8_0",
@@ -625,7 +650,7 @@
         "model_dir": "qwen4-35b-a3b",
         "model_file": "trunk40.gguf",
         "pack_dir": "pack-UD-Q4_K_XL",
-        "ple_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "ple_file": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
         "expert_profile": "expert-profile-40x256.bin",
         "mtp_path": "mtp-rt-blk40",
         "spec_k": 3,
@@ -637,14 +662,23 @@
         "device": "0,2",
         "effort": "high",
         "extra_args": [
-          "--trim-stage-weights"
+          "--trim-stage-weights",
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
         ],
         "ttl": 300,
         "fallback": "qwen3.8-27b",
         "fallback_ctx": 131072,
         "agent_timeout_sec": 600,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B UD-Q4_K_XL on the headless 2x16 GB Blackwell pair (devices 0,2, leaving the display card untouched). MEASURED on a 2x16 GB Blackwell RTX 5060 Ti pair: 13.0 + 14.4 GiB VRAM at 262,144 int8 KV (--layer-split auto --trim-stage-weights --batch 4), ~78 tok/s solo decode with MTP, ~819 tok/s prefill at 4.4K prompt; replaces Qwen3.8-27B vLLM on agent-pool when Strata and prepared weights are installed."
+        "notes": "Qwen4-35B-A3B UD-Q4_K_XL on the headless 2x16 GB Blackwell pair (devices 0,2, leaving the display card untouched) with Q8_0 PLE table via --ple-io mmap and CPU strata-vision mmproj-BF16. MEASURED on a 2x16 GB Blackwell RTX 5060 Ti pair: 12.3-13.0 + 13.0-14.4 GiB VRAM at 262,144 int8 KV (--layer-split auto --trim-stage-weights --batch 4), up to ~78 tok/s solo decode with MTP, ~819 tok/s prefill at 4.4K prompt, verified native vision VQA/JSON (+6 MiB VRAM); replaces Qwen3.8-27B vLLM on agent-pool when Strata and prepared weights are installed.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "extra_env": {
+          "STRATA_PREFILL_WARM": "0"
+        }
       },
       "ctx_size": 131072,
       "long_ctx_size": 262144,
@@ -966,7 +1000,7 @@
         "model_dir": "qwen4-35b-a3b",
         "model_file": "trunk40.gguf",
         "pack_dir": "pack-UD-Q4_K_XL",
-        "ple_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "ple_file": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
         "expert_profile": "expert-profile-40x256.bin",
         "mtp_path": "mtp-rt-blk40",
         "spec_k": 3,
@@ -978,14 +1012,23 @@
         "device": "0,2",
         "effort": "high",
         "extra_args": [
-          "--trim-stage-weights"
+          "--trim-stage-weights",
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
         ],
         "ttl": 300,
         "fallback": "qwen3.8-27b",
         "fallback_ctx": 131072,
         "agent_timeout_sec": 600,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B UD-Q4_K_XL on the headless internal 2x16 GB Blackwell pair (leaving the display card and utility card untouched). MEASURED on the 4-card Blackwell workstation's internal 2x RTX 5060 Ti pair: 13.0 + 14.4 GiB VRAM at 262,144 int8 KV (--layer-split auto --trim-stage-weights --batch 4), ~78 tok/s solo decode with MTP (62-96% accept), ~819 tok/s prefill at 4.4K prompt; replaces Qwen3.8-27B vLLM on agent-pool when Strata and prepared weights are installed."
+        "notes": "Qwen4-35B-A3B UD-Q4_K_XL (pair seat) with Q8_0 PLE (--ple-io mmap) and CPU strata-vision mmproj-BF16 on the internal 2x16 GB Blackwell pair, extensible to a dynamic 3-tier composite layout across all three compute 5060 Ti cards (leaving the display card untouched): triple UD-Q5_K_XL (--layer-split 15,29 --batch 4, MEASURED 66.5-69.2 tok/s decode, 98.2% expert hit rate, 2.56 s vision JSON), pair UD-Q4_K_XL, and single GSQ-RCO-IQ3_XXS (MEASURED 18.8-29.7 tok/s, 13.4 GiB VRAM).",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "extra_env": {
+          "STRATA_PREFILL_WARM": "0"
+        }
       },
       "ctx_size": 131072,
       "long_ctx_size": 262144,
@@ -1572,7 +1615,15 @@
         "fallback_ctx": 131072,
         "agent_timeout_sec": 900,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, ~14.0 GiB GPU trunk + Q8_0 PLE table in host RAM + native blk.40 MTP drafter) served natively by Strata on a 16 GB Ampere card. PROJECTED from upstream Strata/ISTA-DASLab 16 GB fits; takes over a2-pool from Qwen3.8-27B 3-bit GSQ vLLM when Strata and prepared weights are installed."
+        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, ~14.0 GiB GPU trunk + Q8_0 PLE table in host RAM + native blk.40 MTP drafter) served natively by Strata on a 16 GB Ampere card. PROJECTED from upstream Strata/ISTA-DASLab 16 GB fits; takes over a2-pool from Qwen3.8-27B 3-bit GSQ vLLM when Strata and prepared weights are installed.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "extra_args": [
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
+        ]
       },
       "disable_cuda_graphs": true,
       "vllm_seat": {
@@ -1786,7 +1837,11 @@
         "device": "0,1",
         "effort": "high",
         "extra_args": [
-          "--trim-stage-weights"
+          "--trim-stage-weights",
+          "--ple-io",
+          "mmap",
+          "--conversation-cache-mib",
+          "4096"
         ],
         "extra_env": {
           "STRATA_SPEC_COST": "1"
@@ -1796,7 +1851,9 @@
         "fallback_ctx": 65536,
         "agent_timeout_sec": 900,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (ISTA-DASLab 3.50 bpw, ~15.1 GiB GPU trunk split across the 2x16 GB Ampere pair via --layer-split auto + Q8_0 PLE table in host RAM + native blk.40 MTP with STRATA_SPEC_COST=1) served natively by Strata. PROJECTED; takes over the agent lane from llama.cpp qwen38-27b-pool when Strata and prepared weights are installed."
+        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (ISTA-DASLab 3.50 bpw, ~15.1 GiB GPU trunk split across the 2x16 GB Ampere pair via --layer-split auto + Q8_0 PLE table in host RAM + native blk.40 MTP with STRATA_SPEC_COST=1) served natively by Strata. PROJECTED; takes over the agent lane from llama.cpp qwen38-27b-pool when Strata and prepared weights are installed.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024
       },
       "disable_cuda_graphs": true,
       "ctx_size": 131072,
@@ -2337,7 +2394,14 @@
             "sdcpp_model_kind": "diffusion",
             "sdcpp_vae": "__OFFLOAD_HOME__/models/zimage_ae.safetensors",
             "sdcpp_llm": "__OFFLOAD_HOME__/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            "sdcpp_extra_args": ["--vae-tiling", "--offload-to-cpu", "--flash-attn", "off,diffusion=on", "--max-vram", "6.5"],
+            "sdcpp_extra_args": [
+              "--vae-tiling",
+              "--offload-to-cpu",
+              "--flash-attn",
+              "off,diffusion=on",
+              "--max-vram",
+              "6.5"
+            ],
             "imagegen_steps": 8,
             "imagegen_cfg": 1
           },
@@ -2508,7 +2572,13 @@
             "sdcpp_model": "__OFFLOAD_HOME__/models/flux3-klein/flux3-image-klein-Q4_K.gguf",
             "sdcpp_llm": "__OFFLOAD_HOME__/models/flux3-klein/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
             "sdcpp_vae": "__OFFLOAD_HOME__/models/flux3-klein/flux2-vae.safetensors",
-            "sdcpp_extra_args": ["--params-backend", "disk", "--flash-attn", "on", "--vae-tiling"]
+            "sdcpp_extra_args": [
+              "--params-backend",
+              "disk",
+              "--flash-attn",
+              "on",
+              "--vae-tiling"
+            ]
           }
         },
         "agent_model": "qwen3.5-4b-agent",
@@ -2603,7 +2673,11 @@
         {
           "kind": "vision",
           "name": "gemma4-e2b-vision",
-          "aliases": ["vision", "vlm", "gemma4-vision"],
+          "aliases": [
+            "vision",
+            "vlm",
+            "gemma4-vision"
+          ],
           "model": "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
           "mmproj": "mmproj-gemma-4-E2B-it-Q8_0.gguf",
           "ctx_size": 8192,
@@ -2615,7 +2689,12 @@
         {
           "kind": "stt",
           "name": "whisper-stt",
-          "aliases": ["stt", "whisper", "transcribe", "whisper-turbo"],
+          "aliases": [
+            "stt",
+            "whisper",
+            "transcribe",
+            "whisper-turbo"
+          ],
           "bin": "__OFFLOAD_HOME__/build/whisper.cpp/build/bin/whisper-server__EXE__",
           "lib_dir": "__OFFLOAD_HOME__/build/whisper.cpp/build/bin",
           "model": "ggml-large-v3-turbo-q8_0.bin",
@@ -2637,7 +2716,9 @@
       "moe_26b": "gpu",
       "flash_attn": "on",
       "backend": "vulkan",
-      "cache_ram_mib_by_ram_tier": { "mid": 8192 },
+      "cache_ram_mib_by_ram_tier": {
+        "mid": 8192
+      },
       "config_seed": {
         "compose_script": "render/compose-hyperframes.mjs",
         "imagegen_engine": "sdcpp",
@@ -2847,7 +2928,9 @@
       "moe_26b": "drop",
       "flash_attn": "on",
       "backend": "vulkan",
-      "cache_ram_mib_by_ram_tier": { "mid": 8192 },
+      "cache_ram_mib_by_ram_tier": {
+        "mid": 8192
+      },
       "include_qwen35_4b": true,
       "include_mimo_9b": true,
       "config_seed": {
@@ -2947,7 +3030,16 @@
             "sdcpp_model": "__OFFLOAD_HOME__/models/flux3-klein/flux3-image-klein-Q8_0.gguf",
             "sdcpp_llm": "__OFFLOAD_HOME__/models/flux3-klein/Qwen3VL-4B-Instruct-Q8_0.gguf",
             "sdcpp_vae": "__OFFLOAD_HOME__/models/flux3-klein/flux2-vae.safetensors",
-            "sdcpp_extra_args": ["--backend", "vulkan0", "--flash-attn", "on", "--vae-tiling", "--conv-direct", "auto,vae=off", "-v"]
+            "sdcpp_extra_args": [
+              "--backend",
+              "vulkan0",
+              "--flash-attn",
+              "on",
+              "--vae-tiling",
+              "--conv-direct",
+              "auto,vae=off",
+              "-v"
+            ]
           }
         }
       },
