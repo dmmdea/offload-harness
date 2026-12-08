@@ -12,7 +12,9 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/backendchain"
 	"github.com/dmmdea/offload-harness/internal/config"
+	"github.com/dmmdea/offload-harness/internal/fleetnode"
 	"github.com/dmmdea/offload-harness/internal/servingtmpl"
+	"github.com/dmmdea/offload-harness/internal/tierseed"
 )
 
 // The active-backend section of `doctor`: for every lane and every seat, which serving engine
@@ -171,24 +173,81 @@ func writeBackendRows(w io.Writer, rep backendchain.Report, probeCompletion bool
 }
 
 // tierVLLMSeat is the tier-table reader backendchain's lane plan uses: when the tier this box is
-// installed as declares a vLLM agent seat and agentSeat is that seat or its llama.cpp fallback, the seat
-// and its fallback. It is the same reading the capacity row makes (vllmTierOf), so doctor, the capacity
-// row and /fleet/health agree on which tier a box is.
+// installed as declares a Strata and/or vLLM agent seat and agentSeat is one of those seats or the
+// llama.cpp fallback, return the ordered chain (strata > vllm > llama.cpp).
 func tierVLLMSeat(cfg config.Config, agentSeat string) (backendchain.TierSeat, bool) {
-	// The capacity row breaks a tie between two tiers that both explain agentSeat by the serving config's
-	// own entry for it; read the same file here, so both readers settle on the same tier. An unset or
-	// unreadable file leaves the entry empty, and the tier_profile-then-manifest order decides.
 	entry := ""
 	if path := strings.TrimSpace(cfg.ServingConfigPath); path != "" {
 		if text, err := os.ReadFile(path); err == nil {
 			entry = servingtmpl.SeatEntryName(string(text), agentSeat)
 		}
 	}
+	var ids []string
+	if cfg.TierProfile != "" {
+		ids = append(ids, cfg.TierProfile)
+	}
+	if info, err := fleetnode.ReadInstalledInfo(fleetnode.InstalledJSONPath()); err == nil && info.Profile != "" {
+		found := false
+		for _, existing := range ids {
+			if existing == info.Profile {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ids = append(ids, info.Profile)
+		}
+	}
+	if profiles, err := tierseed.Parse(embeddedProfiles); err == nil {
+		for _, id := range ids {
+			p, ok := profiles[id]
+			if !ok || p.StrataSeat == nil {
+				continue
+			}
+			st := *p.StrataSeat
+			matches := strings.EqualFold(agentSeat, st.ID) || strings.EqualFold(agentSeat, st.Fallback)
+			if !matches {
+				for _, a := range st.Aliases {
+					if strings.EqualFold(agentSeat, a) {
+						matches = true
+						break
+					}
+				}
+			}
+			if !matches && p.VLLMSeat != nil {
+				matches = strings.EqualFold(agentSeat, p.VLLMSeat.ID) || strings.EqualFold(agentSeat, p.VLLMSeat.Fallback)
+				for _, a := range p.VLLMSeat.Aliases {
+					if strings.EqualFold(agentSeat, a) {
+						matches = true
+						break
+					}
+				}
+			}
+			if !matches {
+				continue
+			}
+			ts := backendchain.TierSeat{
+				Engine:   backendchain.EngineStrata,
+				ID:       st.ID,
+				Aliases:  st.Aliases,
+				Fallback: st.Fallback,
+			}
+			if p.VLLMSeat != nil {
+				ts.SecondaryEngine = backendchain.EngineVLLM
+				ts.SecondaryID = p.VLLMSeat.ID
+				ts.SecondaryAliases = p.VLLMSeat.Aliases
+				if p.VLLMSeat.Fallback != "" {
+					ts.Fallback = p.VLLMSeat.Fallback
+				}
+			}
+			return ts, true
+		}
+	}
 	t := vllmTierOf(cfg, agentSeat, entry)
 	if !t.serving && !t.fallback {
 		return backendchain.TierSeat{}, false
 	}
-	return backendchain.TierSeat{ID: t.seat.ID, Aliases: t.seat.Aliases, Fallback: t.seat.Fallback}, true
+	return backendchain.TierSeat{Engine: backendchain.EngineVLLM, ID: t.seat.ID, Aliases: t.seat.Aliases, Fallback: t.seat.Fallback}, true
 }
 
 // init installs the reader: the tier table is embedded in this package, and /fleet/health

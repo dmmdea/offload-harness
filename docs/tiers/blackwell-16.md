@@ -16,6 +16,28 @@
 
 ## Agent seat
 
+This tier declares a primary **Strata** agent seat (`strata_seat`) — native Windows and Linux
+CUDA binaries spawned directly by llama-swap (`local-offload install strata-seat --profile <tier>`
+writes its run config). When Strata and its model weights are installed, it takes precedence over
+vLLM and llama.cpp for `agent_model`.
+
+| setting | value | what it controls |
+|---|---|---|
+| id | `qwen4-35b-a3b-strata` | the llama-swap model id and `strata_seats` entry |
+| aliases | `agent-pool`, `qwen4`, `qwen4-35b-a3b` | aliases llama-swap serves; `agent_model` binds the first |
+| engine | `strata` | Strata binary (`strata` for GGUF / multi-GPU, `strata-q4-lite` for `.strata` packs) |
+| model | `qwen4-35b-a3b/trunk40-GSQ-RCO-IQ3_XXS.gguf` | primary weights under `models_dir` |
+| ple_file | `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | Per-Layer Embedding n-gram table (`--ple-gguf`, kept in RAM/SSD) |
+| cards | `0` | `CUDA_VISIBLE_DEVICES`, in PCI order |
+| max_context | 131072 | served context window (`--max-context` / `--max-ctx`) |
+| kv_type | `int8` | `--kv` precision |
+| parallel | 2 | concurrent slots and llama-swap `concurrencyLimit` |
+| mtp | `mtp-rt-blk40` | optional speculative draft layer (`qwen4_mtp`) |
+| ttl | 300 | idle window before llama-swap stops the engine and frees VRAM (INV-2) |
+| fallback | `gemma-4-26b-agent` | seat served when Strata or weights are absent |
+
+### Secondary vLLM seat
+
 This tier declares a persistent **vLLM** agent seat, and the installer RENDERS it — the
 llama-swap entry, the start/stop wrappers and the harness `agent_model` binding all derive from
 one declaration, so the seat and the lane routing to it cannot disagree.

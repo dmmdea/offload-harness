@@ -133,6 +133,8 @@ func isInstallerKey(component, key string) bool {
 		return key == SDCpp || strings.HasPrefix(key, "sdcpp-")
 	case Whisper:
 		return key == Whisper || strings.HasPrefix(key, "whisper-")
+	case Strata:
+		return key == Strata || strings.HasPrefix(key, "strata-")
 	}
 	return key == component
 }

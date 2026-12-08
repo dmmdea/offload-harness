@@ -160,6 +160,10 @@ type chatReq struct {
 	// pass WithJSONSchema; the two fields are mutually exclusive by
 	// construction (genOpts.grammarFor).
 	StructuredOutputs *structuredOutputs `json:"structured_outputs,omitempty"`
+	// ResponseFormat is Strata's OpenAI structured-output field (`json_schema`),
+	// absent (nil) on every llama.cpp and vLLM call. Mutually exclusive with
+	// `grammar` via genOpts.grammarFor.
+	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 	// ChatTemplateKwargs is nil for every call that does not ask for it, and
 	// `omitempty` on a POINTER means the key is then absent from the body
 	// entirely — a plain bool field would have serialized `false` into every
@@ -207,6 +211,10 @@ type mmChatReq struct {
 	// multimodal request carries the field rather than leaving the vision
 	// path on a constraint vLLM ignores.
 	StructuredOutputs *structuredOutputs `json:"structured_outputs,omitempty"`
+	// ResponseFormat is Strata's OpenAI structured-output field (`json_schema`),
+	// absent (nil) on every llama.cpp and vLLM call. Mutually exclusive with
+	// `grammar` via genOpts.grammarFor.
+	ResponseFormat *responseFormat `json:"response_format,omitempty"`
 	// ChatTemplateKwargs: same contract as chatReq — nil (key absent) unless a
 	// caller passed WithoutThinking(). A THINKING vision template (Qwen3.5-VL and
 	// friends) otherwise spends the whole max_tokens budget in reasoning_content
@@ -323,6 +331,7 @@ func (c *Client) Generate(ctx context.Context, req GenRequest, opts ...GenOption
 		// TestGenerateWithoutOptionOmitsChatTemplateKwargs).
 		ChatTemplateKwargs: o.templateKwargs(),
 		StructuredOutputs:  o.structured(),
+		ResponseFormat:     o.responseFormat(),
 		FrequencyPenalty:   o.frequencyPenaltyPtr(),
 	}
 	if topLogprobs > 0 {
@@ -535,6 +544,7 @@ func (c *Client) GenerateVision(ctx context.Context, req VisionRequest, opts ...
 		Messages:           []mmMsg{},
 		ChatTemplateKwargs: o.templateKwargs(),
 		StructuredOutputs:  o.structured(),
+		ResponseFormat:     o.responseFormat(),
 	}
 	if topLogprobs > 0 {
 		body.Logprobs = true
@@ -591,6 +601,7 @@ func (c *Client) GenerateVisionInterleaved(ctx context.Context, req InterleavedR
 		Messages:           []mmMsg{},
 		ChatTemplateKwargs: o.templateKwargs(),
 		StructuredOutputs:  o.structured(),
+		ResponseFormat:     o.responseFormat(),
 	}
 	if topLogprobs > 0 {
 		body.Logprobs = true

@@ -55,6 +55,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
 )
 
@@ -188,8 +189,10 @@ type ParamsBasis struct {
 	VLLMSeat          *vllmseat.Spec    `json:"vllm_seat"`
 	// ExtraVLLMSeats is omitted when empty, so every tier that declares none keeps the
 	// spec hash it had before the field existed (RknpuHome and AltCPULlamaBin do the same).
-	ExtraVLLMSeats []*vllmseat.Spec `json:"extra_vllm_seats,omitempty"`
-	VLLMRuntime    vllmseat.Runtime `json:"vllm_runtime"`
+	ExtraVLLMSeats []*vllmseat.Spec    `json:"extra_vllm_seats,omitempty"`
+	VLLMRuntime    vllmseat.Runtime    `json:"vllm_runtime"`
+	StrataSeat     *strataseat.Spec    `json:"strata_seat,omitempty"`
+	StrataRuntime  strataseat.Runtime  `json:"strata_runtime,omitzero"`
 	// OmitE4B is omitted when false, so every tier that keeps its workhorse hashes as it
 	// did before the field existed (the 3 GB band is the only tier that sets it).
 	OmitE4B bool `json:"omit_e4b,omitempty"`
@@ -212,6 +215,7 @@ func BasisOf(p Params) ParamsBasis {
 		Seats: p.Seats, Home: p.Home, GOOS: p.GOOS, SlotSave: p.SlotSave, RknpuHome: p.RknpuHome, DisplayLayer: p.DisplayLayer, GPUEnv: p.GPUEnv,
 		Backend: p.Backend, AltCPULlamaBin: p.AltCPULlamaBin, DisableCUDAGraphs: p.DisableCUDAGraphs,
 		VLLMSeat: p.VLLMSeat, ExtraVLLMSeats: p.ExtraVLLMSeats, VLLMRuntime: p.VLLMRuntime,
+		StrataSeat: p.StrataSeat, StrataRuntime: p.StrataRuntime,
 		OmitE4B: p.OmitE4B, OmitEmbed300M: p.OmitEmbed300M,
 		HeavyCard: p.HeavyCard, UtilityCard: p.UtilityCard, StartPort: p.StartPort,
 	}
@@ -231,6 +235,7 @@ func (b ParamsBasis) Params() Params {
 		Seats: b.Seats, Home: b.Home, GOOS: b.GOOS, SlotSave: b.SlotSave, RknpuHome: b.RknpuHome, DisplayLayer: b.DisplayLayer, GPUEnv: b.GPUEnv,
 		Backend: b.Backend, AltCPULlamaBin: b.AltCPULlamaBin, DisableCUDAGraphs: b.DisableCUDAGraphs,
 		VLLMSeat: b.VLLMSeat, ExtraVLLMSeats: b.ExtraVLLMSeats, VLLMRuntime: b.VLLMRuntime,
+		StrataSeat: b.StrataSeat, StrataRuntime: b.StrataRuntime,
 		OmitE4B: b.OmitE4B, OmitEmbed300M: b.OmitEmbed300M,
 		HeavyCard: b.HeavyCard, UtilityCard: b.UtilityCard, StartPort: b.StartPort,
 	}

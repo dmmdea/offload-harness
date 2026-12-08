@@ -7,6 +7,8 @@ type SeatFacts struct {
 	// DeclaredVLLM: the box (vllm_seats) or the tier table says a vLLM engine serves the seat. A vLLM
 	// entry runs through a wrapper script, so its command cannot name the engine.
 	DeclaredVLLM bool
+	// DeclaredStrata: the box (strata_seats) or the tier table says a Strata engine serves the seat.
+	DeclaredStrata bool
 	// Cmd is the seat's command line from the serving config, macros expanded, or the command llama-swap
 	// reports it spawned when the seat is loaded; empty when neither is known.
 	Cmd string
@@ -29,7 +31,12 @@ var engineRules = []struct {
 	kind  string
 	match func(SeatFacts) bool
 }{
+	{EngineStrata, func(f SeatFacts) bool { return f.DeclaredStrata }},
 	{EngineVLLM, func(f SeatFacts) bool { return f.DeclaredVLLM }},
+	{EngineStrata, func(f SeatFacts) bool {
+		low := strings.ToLower(f.Cmd)
+		return strings.Contains(low, "strata.py") || strings.Contains(low, "strata-q4-lite") || strings.Contains(low, "/strata ") || strings.Contains(low, `\strata `) || strings.Contains(low, "/strata.cmd") || strings.Contains(low, `\strata.cmd`)
+	}},
 	{EngineLlamaCpp, cmdNames("llama-server")},
 	{EngineRKLLM, cmdNames("rkllm")},
 	{EngineWhisperCpp, cmdNames("whisper-server")},

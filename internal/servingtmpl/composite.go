@@ -48,8 +48,9 @@ type ComposedTier struct {
 	// supported outcome the renderer prints a NOTE for). The composition claim
 	// survives EITHER: what must never happen is neither being served, which
 	// would mean the composite cannot run that tier's agent lane at all.
-	VLLMSeatID string
-	FallbackID string
+	StrataSeatID string
+	VLLMSeatID   string
+	FallbackID   string
 }
 
 // CheckComposite refuses a composite render in which a layer seat is undefined,
@@ -164,12 +165,13 @@ func CheckComposite(rendered string, decl CompositeDecl, composed []ComposedTier
 				problems = append(problems, fmt.Sprintf("composes %s, which binds a %s seat this tier does not declare", c.ID, k))
 			}
 		}
-		if c.VLLMSeatID != "" {
-			_, engine := byName[strings.ToLower(c.VLLMSeatID)]
+		if c.StrataSeatID != "" || c.VLLMSeatID != "" {
+			_, strataOK := byName[strings.ToLower(c.StrataSeatID)]
+			_, vllmOK := byName[strings.ToLower(c.VLLMSeatID)]
 			_, fallback := byName[strings.ToLower(c.FallbackID)]
-			if !engine && !fallback {
-				problems = append(problems, fmt.Sprintf("composes %s, whose agent seat is in the rendered config under neither its engine id %q nor its fallback %q",
-					c.ID, c.VLLMSeatID, c.FallbackID))
+			if (c.StrataSeatID == "" || !strataOK) && (c.VLLMSeatID == "" || !vllmOK) && !fallback {
+				problems = append(problems, fmt.Sprintf("composes %s, whose agent seat is in the rendered config under neither its strata id %q, vllm id %q, nor its fallback %q",
+					c.ID, c.StrataSeatID, c.VLLMSeatID, c.FallbackID))
 			}
 		}
 	}
@@ -383,7 +385,7 @@ const (
 // that declares a display layer against a template that has no fences, and one
 // whose model_map names a twin the rendered config does not define — the
 // silent-capability-loss rule every other gated seat here follows.
-func renderDisplayLayer(out string, layer *config.LayerSpec, vllmSeatID string) (string, error) {
+func renderDisplayLayer(out string, layer *config.LayerSpec, agentSeatIDs []string) (string, error) {
 	lines := strings.Split(out, "\n")
 	hasFence := false
 	for _, l := range lines {
@@ -402,11 +404,20 @@ func renderDisplayLayer(out string, layer *config.LayerSpec, vllmSeatID string) 
 			layer.Name, displayTwinsBegin)
 	}
 	out = uncommentFences(lines)
-	varID := ""
-	if vllmSeatID != "" {
-		if id, ok := matrixVarFor(out, vllmSeatID); ok {
-			varID = id + " & "
+	var vars []string
+	for _, seatID := range agentSeatIDs {
+		if seatID == "" {
+			continue
 		}
+		if id, ok := matrixVarFor(out, seatID); ok {
+			vars = append(vars, id)
+		}
+	}
+	varID := ""
+	if len(vars) == 1 {
+		varID = vars[0] + " & "
+	} else if len(vars) > 1 {
+		varID = "(" + strings.Join(vars, " | ") + ") & "
 	}
 	out = strings.ReplaceAll(out, vllmVarToken, varID)
 	for _, s := range layer.Seats {

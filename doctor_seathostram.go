@@ -38,19 +38,23 @@ func writeSeatHostRAMSection(w io.Writer, cfg config.Config) {
 	if seat == "" {
 		return
 	}
+	kind := "vLLM"
+	if cfg.DeclaresStrataSeat(seat) {
+		kind = "Strata"
+	}
 	// The harness measures every cold load of the seat it starts (internal/pipeline/seatmeasure.go). Once it holds one, the row
 	// states the measured need and the run count, and the config's figures as the seed they are.
 	if need, runs := pipeline.SeatNeedFor(cfg); runs > 0 && need.Source == hostneed.SourceMeasured {
-		fmt.Fprintf(w, "seat ram:   OK    vLLM seat %s: %s; a cold load is judged by %.1f GiB touched and %.1f GiB of commit (agent_seat_host_ram_gib and agent_seat_host_commit_gib are the seed for a seat that has not been measured)\n", seat, need.Detail, need.GiB, need.CommitGiB)
+		fmt.Fprintf(w, "seat ram:   OK    %s seat %s: %s; a cold load is judged by %.1f GiB touched and %.1f GiB of commit (agent_seat_host_ram_gib and agent_seat_host_commit_gib are the seed for a seat that has not been measured)\n", kind, seat, need.Detail, need.GiB, need.CommitGiB)
 		return
 	}
 	const operatorsWord = "it is the operator's statement and is not compared with a live reading here (the seat log's `host rss` line is the staging buffer's share at start, the loaded seat holds more)"
 	if g := cfg.AgentSeatHostRAMGiB; g > 0 {
 		if c := cfg.AgentSeatHostCommitGiB; c > 0 {
-			fmt.Fprintf(w, "seat ram:   OK    agent_seat_host_ram_gib %g GiB and agent_seat_host_commit_gib %g GiB are declared for vLLM seat %s; the commit is judged against the OS commit limit where the OS enforces one (always on Windows; on Linux with vm.overcommit_memory=2), and in Linux mode 0 or 1 a stated commit is not judged, so only the touched set is; %s\n", g, c, seat, operatorsWord)
+			fmt.Fprintf(w, "seat ram:   OK    agent_seat_host_ram_gib %g GiB and agent_seat_host_commit_gib %g GiB are declared for %s seat %s; the commit is judged against the OS commit limit where the OS enforces one (always on Windows; on Linux with vm.overcommit_memory=2), and in Linux mode 0 or 1 a stated commit is not judged, so only the touched set is; %s\n", g, c, kind, seat, operatorsWord)
 			return
 		}
-		fmt.Fprintf(w, "seat ram:   OK    agent_seat_host_ram_gib %g GiB is declared for vLLM seat %s; %s; no commit is stated (agent_seat_host_commit_gib), so the seat's commit is held to physical RAM\n", g, seat, operatorsWord)
+		fmt.Fprintf(w, "seat ram:   OK    agent_seat_host_ram_gib %g GiB is declared for %s seat %s; %s; no commit is stated (agent_seat_host_commit_gib), so the seat's commit is held to physical RAM\n", g, kind, seat, operatorsWord)
 		return
 	}
 	need := hostneed.SeatNeed(cfg)
@@ -58,13 +62,18 @@ func writeSeatHostRAMSection(w io.Writer, cfg config.Config) {
 	if cfg.AgentSeatHostCommitGiB > 0 {
 		ignored = "; agent_seat_host_commit_gib is ignored until agent_seat_host_ram_gib is set"
 	}
-	fmt.Fprintf(w, "seat ram:   WARN  vLLM seat %s: %s; the seat log has a `host rss` line from every start (the pinned L1 staging buffer plus about 1.1 GiB), add the engine's resident set from the loaded seat and record the figure as `measured <date> <node>`%s\n", seat, need.Detail, ignored)
+	fmt.Fprintf(w, "seat ram:   WARN  %s seat %s: %s; the seat log has a `host rss` line from every start (the pinned L1 staging buffer plus about 1.1 GiB), add the engine's resident set from the loaded seat and record the figure as `measured <date> <node>`%s\n", kind, seat, need.Detail, ignored)
 }
 
-// vllmSeatOfBox names the vLLM agent seat this box runs, or "" when it runs none: the first seat of vllm_seats, else
-// the tier table's vLLM seat when this box's agent_model is it. An empty agent_model matches nothing (vllmTierOf would
-// read it as an empty fallback name).
+// vllmSeatOfBox names the heavy agent seat (Strata or vLLM) this box runs, or "" when it runs none:
+// the first seat of strata_seats or vllm_seats, else the tier table's vLLM seat when this box's
+// agent_model is it. An empty agent_model matches nothing.
 func vllmSeatOfBox(cfg config.Config) string {
+	for _, s := range cfg.StrataSeats {
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
 	for _, s := range cfg.VLLMSeats {
 		if s = strings.TrimSpace(s); s != "" {
 			return s

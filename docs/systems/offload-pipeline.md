@@ -68,8 +68,8 @@ The triage Tier is only included for `triage` and `classify` tasks, and can be s
 entry-tier router. Duplicate aliases collapse, Tiers whose circuit breaker is open are skipped, and
 if everything is pruned the chain falls back to the workhorse model alone.
 
-**A loaded vLLM seat is never evicted by a rung (the seat guard, `internal/seatguard`).** The
-guard is on by default (`cascade_seat_guard`) and inert without `vllm_seats`. Once the chain is
+**A loaded vLLM or Strata seat is never evicted by a rung (the seat guard, `internal/seatguard`).** The
+guard is on by default (`cascade_seat_guard`) and inert without `vllm_seats` or `strata_seats`. Once the chain is
 built, every rung, and the terminal reasoning Tier, is checked against two readings:
 
 - **Which models hold the cards.** llama-swap's `/running`, read through `seatload.Occupants`,
@@ -681,10 +681,12 @@ than compiled in.
 1. **A Defer is a success signal.** Never convert one into an error, and never add a cloud fallback
    to avoid one — see
    [ADR 0001](../architecture/decisions/0001-defer-never-cloud-fallback.md).
-2. **Structured output comes from a raw GBNF grammar field** on llama.cpp seats, and from vLLM's own
-   `structured_outputs: {"json": <schema>}` on the seats `vllm_seats` declares (alias-resolved through
-   the llama-swap roster) — because vLLM accepts and DISCARDS the `grammar` field; never
-   `--json-schema` or `response_format` — see
+2. **Structured output comes from a raw GBNF grammar field** on llama.cpp seats, from vLLM's own
+   `structured_outputs: {"json": <schema>}` on the seats `vllm_seats` declares, and from OpenAI
+   `response_format: {"type": "json_schema", "json_schema": {"name": "output", "strict": true, "schema": <schema>}}`
+   on the seats `strata_seats` declares (all alias-resolved through the llama-swap roster) — because vLLM
+   accepts and DISCARDS the `grammar` field and Strata constrains decoding via `response_format`, whereas
+   llama.cpp seats still never receive `--json-schema` or `response_format` — see
    [ADR 0002](../architecture/decisions/0002-grammar-reliable-serving-flags.md) and its 2026-09-18
    amendment (register D-129). A seat whose runtime cannot constrain decoding at all (the RKLLM runtime on
    an RK3588 NPU: HTTP 400 `constrained_decoding_unsupported` to any grammar or schema, logprobs ignored)

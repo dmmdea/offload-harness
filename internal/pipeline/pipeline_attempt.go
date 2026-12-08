@@ -88,14 +88,30 @@ func (p *Pipeline) attempt(ctx context.Context, req core.Request, built tasks.Bu
 	// on this path already carries, so it cannot serve one render's answer to
 	// the other's caller the way RenderKey exists to prevent.
 	grammar, genOpts := built.Grammar, opts
-	if !unconstrained && len(built.Fields) > 0 && p.isVLLMSeat(ctx, model) {
-		grammar = ""
-		// A fresh slice, never append-in-place: opts is the CALLER's variadic
-		// array, and growing it under a spare cap would leak this call's
-		// options into the caller's next one.
-		genOpts = make([]llamaclient.GenOption, 0, len(opts)+2)
-		genOpts = append(genOpts, opts...)
-		genOpts = append(genOpts, llamaclient.WithJSONSchema(gbnf.JSONSchema(built.Fields)), llamaclient.WithoutThinking())
+	isStrata := p.isStrataSeat(ctx, model)
+	if isStrata {
+		// Strata's batched engine (--batch / --parallel > 1) rejects logprobs
+		// when max_tokens > 1 with HTTP 400; clearing topLP keeps classify/triage
+		// constrained via response_format and lets the self-reported confidence
+		// gate judge the answer cleanly.
+		topLP = 0
+	}
+	if !unconstrained && len(built.Fields) > 0 {
+		switch {
+		case isStrata:
+			grammar = ""
+			genOpts = make([]llamaclient.GenOption, 0, len(opts)+2)
+			genOpts = append(genOpts, opts...)
+			genOpts = append(genOpts, llamaclient.WithResponseFormatSchema(gbnf.JSONSchema(built.Fields)), llamaclient.WithoutThinking())
+		case p.isVLLMSeat(ctx, model):
+			grammar = ""
+			// A fresh slice, never append-in-place: opts is the CALLER's variadic
+			// array, and growing it under a spare cap would leak this call's
+			// options into the caller's next one.
+			genOpts = make([]llamaclient.GenOption, 0, len(opts)+2)
+			genOpts = append(genOpts, opts...)
+			genOpts = append(genOpts, llamaclient.WithJSONSchema(gbnf.JSONSchema(built.Fields)), llamaclient.WithoutThinking())
+		}
 	}
 
 	for i := 0; i < attempts; i++ {
@@ -287,6 +303,11 @@ func (p *Pipeline) attemptReasoningOn(ctx context.Context, model string, req cor
 	grammar, genOpts := gbnf.WrapThinking(built.Grammar), opts
 	if unconstrained {
 		grammar = "" // nothing to wrap: the seat takes no grammar, and the shape rides in the prompt
+	} else if len(built.Fields) > 0 && p.isStrataSeat(ctx, model) {
+		grammar = ""
+		genOpts = make([]llamaclient.GenOption, 0, len(opts)+2)
+		genOpts = append(genOpts, opts...)
+		genOpts = append(genOpts, llamaclient.WithResponseFormatSchema(gbnf.JSONSchema(built.Fields)), llamaclient.WithoutThinking())
 	} else if len(built.Fields) > 0 && p.isVLLMSeat(ctx, model) {
 		grammar = ""
 		genOpts = make([]llamaclient.GenOption, 0, len(opts)+2)

@@ -12,6 +12,12 @@
   },
   "whisper.cpp": { "harness": "1.8.3" },
   "stable-diffusion.cpp": { "harness": 1000 },
+  "strata": {
+    "harness": "0.2.29",
+    "seats": {
+      "qwen4": "0.2.29"
+    }
+  },
   "hyperframes": { "harness": "0.8.0" },
   "node": { "harness": "22" }
 }

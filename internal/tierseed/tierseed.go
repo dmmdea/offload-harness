@@ -31,6 +31,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/agent"
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
 )
 
@@ -64,6 +65,10 @@ type Options struct {
 	// AxeraHome is the Axera sidecar home __AXERA_HOME__ expands to (its venv, models/ and
 	// the accelerators/axera/ scripts live under it).
 	AxeraHome string
+	// StrataSeatActive says whether THIS box renders the tier's Strata agent seat
+	// (Profile.StrataSeat). When true, Strata takes precedence over VLLMSeat and
+	// the llama.cpp fallback for agent_model and agent_ctx_tokens.
+	StrataSeatActive bool
 	// VLLMSeatActive says whether THIS box renders the tier's vLLM agent seat. The
 	// caller decides it with vllmseat.Spec.Detect — the engine is a hand-built venv
 	// the installer does not create, so a box without it binds the fallback seat. The
@@ -118,6 +123,10 @@ type Profile struct {
 	// MediaSeats are the tier's alias-backed media capabilities. They are the SOLE
 	// writer of the config keys they bind — see mediaseat.Bindings.
 	MediaSeats []mediaseat.Seat `json:"media_seats"`
+	// StrataSeat is the tier's Strata agent seat (Niko1221/Strata). When active
+	// (Options.StrataSeatActive), it takes precedence over VLLMSeat and the
+	// llama.cpp fallback for agent_model, agent_ctx_tokens, and strata_seats.
+	StrataSeat *strataseat.Spec `json:"strata_seat,omitempty"`
 	// VLLMSeat is the tier's persistent vLLM agent seat (ADR 0035). When the box can
 	// actually run it (Options.VLLMSeatActive), it is the SOLE writer of agent_model
 	// and agent_ctx_tokens; otherwise its declared fallback is.
@@ -313,6 +322,11 @@ func (d Doc) Validate() error {
 	sort.Strings(ids)
 	for _, id := range ids {
 		p := d.Profiles[id]
+		if p.StrataSeat != nil {
+			if err := p.StrataSeat.Validate(id); err != nil {
+				return fmt.Errorf("profiles.json: %w", err)
+			}
+		}
 		if err := validateVLLMSeats(id, p); err != nil {
 			return err
 		}
@@ -476,6 +490,11 @@ const layerSingle = "single"
 // input a layer resolution needs, shared by the seed (Resolve) and the render check
 // (install render), so both reason about the same layers.
 type VLLMSeatSet struct {
+	// Strata is the tier's Strata agent seat (Profile.StrataSeat); StrataActive
+	// says whether this box runs it (Options.StrataSeatActive). When active, it
+	// wins over Primary for bare pair-layer agent seats.
+	Strata       *strataseat.Spec
+	StrataActive bool
 	// Primary is the tier's lane seat (Profile.VLLMSeat); PrimaryActive says whether
 	// this box runs it (Options.VLLMSeatActive).
 	Primary       *vllmseat.Spec
@@ -512,8 +531,12 @@ func (s VLLMSeatSet) running(id string) bool {
 
 // describe names the combination for an error: which seats are assumed running.
 func (s VLLMSeatSet) describe() string {
+	prefix := ""
+	if s.Strata != nil {
+		prefix = fmt.Sprintf("strata_seat active=%v, ", s.StrataActive)
+	}
 	if len(s.Extras) == 0 {
-		return fmt.Sprintf("vllm_seat active=%v", s.PrimaryActive)
+		return fmt.Sprintf("%svllm_seat active=%v", prefix, s.PrimaryActive)
 	}
 	var on []string
 	for _, e := range s.Extras {
@@ -521,23 +544,33 @@ func (s VLLMSeatSet) describe() string {
 			on = append(on, e.ID)
 		}
 	}
-	return fmt.Sprintf("vllm_seat active=%v, extra seats running %v", s.PrimaryActive, on)
+	return fmt.Sprintf("%svllm_seat active=%v, extra seats running %v", prefix, s.PrimaryActive, on)
 }
 
-// activityCombos enumerates every way a box can run this tier's vLLM seats: the lane
-// seat present or absent, and each extra seat present or absent on its own.
+// activityCombos enumerates every way a box can run this tier's heavy seats: the Strata
+// seat (when declared), the vLLM lane seat, and each extra vLLM seat present or absent.
 func activityCombos(p Profile) []VLLMSeatSet {
 	n := len(p.ExtraVLLMSeats)
+	strataStates := []bool{false}
+	if p.StrataSeat != nil {
+		strataStates = []bool{true, false}
+	}
 	var out []VLLMSeatSet
-	for _, primary := range []bool{true, false} {
-		for mask := 0; mask < 1<<n; mask++ {
-			active := map[string]bool{}
-			for i, e := range p.ExtraVLLMSeats {
-				if mask&(1<<i) != 0 {
-					active[e.ID] = true
+	for _, strata := range strataStates {
+		for _, primary := range []bool{true, false} {
+			for mask := 0; mask < 1<<n; mask++ {
+				active := map[string]bool{}
+				for i, e := range p.ExtraVLLMSeats {
+					if mask&(1<<i) != 0 {
+						active[e.ID] = true
+					}
 				}
+				out = append(out, VLLMSeatSet{
+					Strata: p.StrataSeat, StrataActive: strata,
+					Primary: p.VLLMSeat, PrimaryActive: primary,
+					Extras: p.ExtraVLLMSeats, ExtraActive: active,
+				})
 			}
-			out = append(out, VLLMSeatSet{Primary: p.VLLMSeat, PrimaryActive: primary, Extras: p.ExtraVLLMSeats, ExtraActive: active})
 		}
 	}
 	return out
@@ -559,7 +592,7 @@ func activityCombos(p Profile) []VLLMSeatSet {
 //
 // The input is never mutated: one Profile resolves for many boxes.
 func ResolveLayers(layers []config.LayerSpec, s VLLMSeatSet) []config.LayerSpec {
-	filled := fillPairAgent(layers, s.Primary, s.PrimaryActive)
+	filled := fillPairAgentAll(layers, s.Strata, s.StrataActive, s.Primary, s.PrimaryActive)
 	var kept []config.LayerSpec
 	for _, l := range filled {
 		var seats []config.LayerSeat
@@ -686,7 +719,30 @@ func Resolve(p Profile, id string, opt Options) (map[string]any, error) {
 	// without the venv must get — so the seat has to win when the box can run it, or
 	// the tier would render the seat into llama-swap and then route the agent lane at
 	// a different model. That split is the exact defect this field exists to close.
-	if p.VLLMSeat != nil {
+	// Priority chain for heavy engine agent seats: Strata > vLLM > llama.cpp fallback.
+	// When StrataSeatActive is true, Strata binds agent_model, agent_ctx_tokens, and
+	// strata_seats; if VLLMSeatActive is also true on the same box, its vllm_seats and
+	// kv_cache_server declarations still ride alongside without overwriting the lane.
+	if p.StrataSeat != nil && opt.StrataSeatActive {
+		if err := p.StrataSeat.Validate(id); err != nil {
+			return nil, err
+		}
+		if p.VLLMSeat != nil && opt.VLLMSeatActive {
+			if err := p.VLLMSeat.Validate(id); err != nil {
+				return nil, err
+			}
+			vb := p.VLLMSeat.Bindings()
+			if vs, ok := vb["vllm_seats"]; ok {
+				merged["vllm_seats"] = vs
+			}
+			if kv, ok := vb["kv_cache_server"]; ok {
+				merged["kv_cache_server"] = kv
+			}
+		}
+		for k, v := range p.StrataSeat.Bindings() {
+			merged[k] = v
+		}
+	} else if p.VLLMSeat != nil {
 		b := p.VLLMSeat.FallbackBindings()
 		if opt.VLLMSeatActive {
 			// The seat's own validation runs HERE too, not only under
@@ -704,6 +760,15 @@ func Resolve(p Profile, id string, opt Options) (map[string]any, error) {
 			// serve. The seed layers above decide the lane there instead (blackwell-16,
 			// 2026-11-05: an explicit blank in config_seed on min, the 26B agent seat from
 			// config_seed_ram_low_up on 28 GB and up).
+			delete(b, "agent_model")
+			delete(b, "agent_ctx_tokens")
+		}
+		for k, v := range b {
+			merged[k] = v
+		}
+	} else if p.StrataSeat != nil {
+		b := p.StrataSeat.FallbackBindings()
+		if p.ramDrops26B(ramTier) && names26BSeat(b["agent_model"]) {
 			delete(b, "agent_model")
 			delete(b, "agent_ctx_tokens")
 		}
@@ -783,6 +848,7 @@ func Resolve(p Profile, id string, opt Options) (map[string]any, error) {
 		// at all when the planner-default layer is not among them (ResolveLayers), in
 		// which case it is a plain box and carries no composite identity either.
 		layers := ResolveLayers(p.Layers, VLLMSeatSet{
+			Strata: p.StrataSeat, StrataActive: opt.StrataSeatActive,
 			Primary: p.VLLMSeat, PrimaryActive: opt.VLLMSeatActive,
 			Extras: p.ExtraVLLMSeats, ExtraActive: opt.ExtraVLLMSeatsActive,
 		})
@@ -996,35 +1062,66 @@ func FillPairAgent(layers []config.LayerSpec, seat *vllmseat.Spec, active bool) 
 // layer already declares is kept, and the table's own slice is never mutated —
 // one Profile resolves for many boxes.
 func fillPairAgent(layers []config.LayerSpec, seat *vllmseat.Spec, active bool) []config.LayerSpec {
+	return fillPairAgentAll(layers, nil, false, seat, active)
+}
+
+func fillPairAgentAll(layers []config.LayerSpec, strata *strataseat.Spec, strataActive bool, seat *vllmseat.Spec, vllmActive bool) []config.LayerSpec {
 	out := make([]config.LayerSpec, len(layers))
 	for i, l := range layers {
 		l.Seats = append([]config.LayerSeat(nil), l.Seats...)
 		for j, s := range l.Seats {
-			if s.Role != "agent" || s.Model != "" || seat == nil {
+			if s.Role != "agent" || s.Model != "" {
 				continue
 			}
-			if active {
-				s.Model = seat.ID
-				if len(seat.Aliases) > 0 {
-					s.Model = seat.Aliases[0]
-				}
+			switch {
+			case strata != nil && strataActive:
+				s.Model = strata.PrimaryName()
 				if s.CtxTokens == 0 {
-					s.CtxTokens = seat.MaxModelLen
+					s.CtxTokens = strata.MaxContext
 				}
-				if s.MaxInflight == 0 {
-					s.MaxInflight = seat.MaxNumSeqs
+				if s.MaxInflight == 0 && strata.Parallel > 0 {
+					s.MaxInflight = strata.Parallel
 				}
-			} else {
-				s.Model = seat.Fallback
+				if s.Device == "" {
+					s.Device = strata.Device
+				}
+			case seat != nil:
+				if vllmActive {
+					s.Model = seat.ID
+					if len(seat.Aliases) > 0 {
+						s.Model = seat.Aliases[0]
+					}
+					if s.CtxTokens == 0 {
+						s.CtxTokens = seat.MaxModelLen
+					}
+					if s.MaxInflight == 0 {
+						s.MaxInflight = seat.MaxNumSeqs
+					}
+				} else {
+					s.Model = seat.Fallback
+					if s.CtxTokens == 0 {
+						s.CtxTokens = seat.FallbackCtx
+					}
+					if s.Device == "" && seat.FallbackDevice != "" {
+						s.Device = seat.FallbackDevice
+					}
+				}
+				if s.Device == "" {
+					s.Device = seat.Device
+				}
+			case strata != nil:
+				s.Model = strata.Fallback
 				if s.CtxTokens == 0 {
-					s.CtxTokens = seat.FallbackCtx
+					s.CtxTokens = strata.FallbackCtx
 				}
-				if s.Device == "" && seat.FallbackDevice != "" {
-					s.Device = seat.FallbackDevice
+				if s.Device == "" && strata.FallbackDevice != "" {
+					s.Device = strata.FallbackDevice
 				}
-			}
-			if s.Device == "" {
-				s.Device = seat.Device
+				if s.Device == "" {
+					s.Device = strata.Device
+				}
+			default:
+				continue
 			}
 			l.Seats[j] = s
 		}

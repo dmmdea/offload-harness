@@ -17,6 +17,7 @@
   "update": null,
   "kv_cache_server": null,
   "vllm_seats": null,
+  "strata_seats": null,
   "unconstrained_seats": null,
   "text_tasks": null,
   "agent_timeout_sec": 0,

@@ -294,10 +294,19 @@ func (s *state) engineOf(seat string) string {
 	if s.pinned(seat) {
 		return EngineUnknown
 	}
-	f := SeatFacts{DeclaredVLLM: s.cfg.DeclaresVLLMSeat(seat), Declared: s.declaredKind(seat)}
+	f := SeatFacts{
+		DeclaredVLLM:   s.cfg.DeclaresVLLMSeat(seat),
+		DeclaredStrata: s.cfg.DeclaresStrataSeat(seat),
+		Declared:       s.declaredKind(seat),
+	}
 	canon, _ := s.canonical(seat)
-	if canon != "" && s.cfg.DeclaresVLLMSeat(canon) {
-		f.DeclaredVLLM = true
+	if canon != "" {
+		if s.cfg.DeclaresVLLMSeat(canon) {
+			f.DeclaredVLLM = true
+		}
+		if s.cfg.DeclaresStrataSeat(canon) {
+			f.DeclaredStrata = true
+		}
 	}
 	if e, ok := s.entryFor(seat); ok {
 		f.Cmd = e.Cmd
@@ -305,10 +314,13 @@ func (s *state) engineOf(seat string) string {
 			if s.cfg.DeclaresVLLMSeat(n) {
 				f.DeclaredVLLM = true
 			}
+			if s.cfg.DeclaresStrataSeat(n) {
+				f.DeclaredStrata = true
+			}
 		}
 	}
 	if occ, ok := s.occupant(canon); ok && strings.TrimSpace(occ.Cmd) != "" {
-		if k := ClassifyEngine(SeatFacts{DeclaredVLLM: f.DeclaredVLLM, Cmd: occ.Cmd}); k != EngineUnknown {
+		if k := ClassifyEngine(SeatFacts{DeclaredVLLM: f.DeclaredVLLM, DeclaredStrata: f.DeclaredStrata, Cmd: occ.Cmd}); k != EngineUnknown {
 			return k
 		}
 	}

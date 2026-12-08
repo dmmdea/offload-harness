@@ -81,6 +81,7 @@ RESOLVE_FIXTURE="$REPO_ROOT/setup/testdata/resolve-offline.json"
 TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
 VLLM_VENV=""
 HF_HOME_DIR=""
+STRATA_DIR=""
 
 die() { printf '\nerror: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -182,6 +183,8 @@ Usage: install.sh [options]
   --vllm-venv DIR     hand-built vLLM virtualenv for a tier that declares a vllm_seat
                       (default: <prefix>/vllm-env). Absent = the tier's llama.cpp
                       agent seat is rendered instead, with the reason printed.
+  --strata-dir DIR    Strata generation directory (holding strata.py and engine binaries)
+                      for a tier that declares a strata_seat (default: <prefix>/strata)
   --hf-home DIR       HF cache root (default: $HF_HOME, else <prefix>/hf). Keep it
                       short: LMCache page names embed the model path (NAME_MAX 255).
   --tailscale-ip ADDR literal address the vLLM engine binds (default: tailscale ip -4)
@@ -214,6 +217,7 @@ while [ $# -gt 0 ]; do
     --user) SERVICE_USER="${2:?}"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     --vllm-venv) VLLM_VENV="${2:?}"; shift 2 ;;
+    --strata-dir) STRATA_DIR="${2:?}"; shift 2 ;;
     --hf-home) HF_HOME_DIR="${2:?}"; shift 2 ;;
     --tailscale-ip) TS_IP="${2:?}"; shift 2 ;;
     --client) CLIENT=1; shift ;;
@@ -553,7 +557,8 @@ fi
 # media bindings is exactly the drift this path exists to end. A tier that
 # genuinely has none says so on stdout and is not an error.
 if ! SEED="$("$BIN" install seed --profile "$TIER" --home "$PREFIX" --os linux --ram-tier "$RAM_TIER" \
-        --vllm-venv "$VLLM_VENV" --hf-home "$HF_HOME_DIR" --accelerators "$ACCELERATORS" \
+        --vllm-venv "$VLLM_VENV" --hf-home "$HF_HOME_DIR" \
+        ${STRATA_DIR:+--strata-dir "$STRATA_DIR"} --models "$MODELS" --accelerators "$ACCELERATORS" \
         --hailo-home "${HAILO_HOME:-$PREFIX/hailo}" --coral-home "${CORAL_HOME:-$PREFIX/coral}" \
         --rknpu-home "${RKNPU_HOME:-$PREFIX/rknpu}" --axera-home "${AXERA_HOME:-$PREFIX/axera}")"; then
   die "could not resolve the media seed for tier $TIER"
@@ -671,7 +676,16 @@ else
     --rknpu-home "${RKNPU_HOME:-$PREFIX/rknpu}" --ram-tier "$RAM_TIER" \
     --vllm-user "$SERVICE_USER" --vllm-proxy-host "$TS_IP" \
     --vllm-venv "$VLLM_VENV" --hf-home "$HF_HOME_DIR" \
+    ${STRATA_DIR:+--strata-dir "$STRATA_DIR"} \
     ${LLAMA_BIN:+--llama-bin "$LLAMA_BIN"} ${LLAMA_BIN_CPU:+--llama-bin-cpu "$LLAMA_BIN_CPU"} ${LLAMA_BIN_EG2:+--llama-bin-eg2 "$LLAMA_BIN_EG2"} ${HEAVY_CARD:+--heavy-card "$HEAVY_CARD"} ${UTILITY_CARD:+--utility-card "$UTILITY_CARD"} --models "$MODELS" --listen "$LISTEN" ${START_PORT:+--start-port "$START_PORT"} --out "$SWAP_YAML"
+fi
+
+# ---- 5a. the Strata agent seat, when this box has Strata + prepared weights ----
+if [ "$DRY_RUN" -eq 1 ]; then
+  say "  would render the Strata agent seat for tier $TIER (if Strata + prepared weights are present)"
+elif "$BIN" install strata-seat --profile "$TIER" --home "$PREFIX" \
+       ${STRATA_DIR:+--strata-dir "$STRATA_DIR"} --models "$MODELS" --seat-dir "$PREFIX/seat" --out "$PREFIX/seat" --if-ready 2>/dev/null; then
+  say "strata seat: rendered under $PREFIX/seat"
 fi
 
 # ---- 5b. the persistent vLLM agent seat (ADR 0035), when this box can run it ----

@@ -32,6 +32,7 @@ package backendchain
 const (
 	EngineLlamaCpp = "llama.cpp"
 	EngineVLLM     = "vllm"
+	EngineStrata   = "strata"
 	EngineRKLLM    = "rkllm"
 	// EngineWhisperCpp is the speech-to-text server.
 	EngineWhisperCpp = "whisper.cpp"
