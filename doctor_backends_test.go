@@ -301,24 +301,29 @@ func TestWriteBackendRows(t *testing.T) {
 }
 
 // TestTierLookupIsInstalledAndReadsTheSameTierAsTheCapacityRow: the agent lane of a box installed as a
-// vLLM tier is [the tier's vLLM seat, its llama.cpp fallback], through the hook init installs.
+// Strata+vLLM tier is [the tier's Strata seat, its vLLM seat, its llama.cpp fallback], through the hook
+// init installs.
 func TestTierLookupIsInstalledAndReadsTheSameTierAsTheCapacityRow(t *testing.T) {
 	spec := tierSeat(t, "blackwell-2x16")
 	cfg := capacityCfg(t, llamaEntryYAML(spec.Fallback, "1"), spec.Fallback, 0)
 	installedAs(t, "blackwell-2x16")
 	got, ok := tierVLLMSeat(cfg, spec.Fallback)
-	if !ok || got.ID != spec.ID || got.Fallback != spec.Fallback {
-		t.Fatalf("tierVLLMSeat = %+v, %v; want the tier's seat %s with fallback %s", got, ok, spec.ID, spec.Fallback)
+	if !ok || got.Engine != backendchain.EngineStrata || got.ID != "qwen4-35b-a3b-strata" ||
+		got.SecondaryEngine != backendchain.EngineVLLM || got.SecondaryID != spec.ID || got.Fallback != spec.Fallback {
+		t.Fatalf("tierVLLMSeat = %+v, %v; want strata qwen4-35b-a3b-strata > vllm %s > fallback %s", got, ok, spec.ID, spec.Fallback)
 	}
 	if _, ok := tierVLLMSeat(cfg, "some-other-seat"); ok {
-		t.Error("an agent seat that is neither the tier's vLLM seat nor its fallback is not the tier's chain")
+		t.Error("an agent seat that is neither the tier's Strata/vLLM seat nor its fallback is not the tier's chain")
 	}
 	for _, l := range backendchain.PlanLanes(cfg) {
 		if l.Name != "agent" {
 			continue
 		}
-		if len(l.Chain) != 2 || l.Chain[0].Seat != spec.ID || l.Chain[0].Bound || l.Chain[1].Seat != spec.Fallback || !l.Chain[1].Bound {
-			t.Errorf("agent chain = %+v, want [%s, bound %s]", l.Chain, spec.ID, spec.Fallback)
+		if len(l.Chain) != 3 ||
+			l.Chain[0].Seat != "qwen4-35b-a3b-strata" || l.Chain[0].Bound ||
+			l.Chain[1].Seat != spec.ID || l.Chain[1].Bound ||
+			l.Chain[2].Seat != spec.Fallback || !l.Chain[2].Bound {
+			t.Errorf("agent chain = %+v, want [qwen4-35b-a3b-strata, %s, bound %s]", l.Chain, spec.ID, spec.Fallback)
 		}
 		return
 	}
