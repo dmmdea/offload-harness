@@ -14,6 +14,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/cache"
 	"github.com/dmmdea/offload-harness/internal/core"
+	"github.com/dmmdea/offload-harness/internal/gbnf"
 	"github.com/dmmdea/offload-harness/internal/gpuactivity"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
 	"github.com/dmmdea/offload-harness/internal/gpulock"
@@ -104,15 +105,75 @@ func (p *Pipeline) visionPlaced(task core.TaskType, model string) *core.Placed {
 	return &pl
 }
 
+// resolveVisionRoute picks the model alias and placement block for a vision or
+// video task. OCR always stays on visionModelFor(TaskOCR) (dedicated ocr_model
+// when configured). General vision tasks on a composite box with multiple
+// non-dormant, non-opt-in layers declaring RoleVision follow placement.ClassVision
+// dynamically (reusing a warm agent/vision seat or picking the highest-priority
+// free layer); boxes with 0 or 1 vision layers keep p.cfg.VisionModel unchanged.
+func (p *Pipeline) resolveVisionRoute(task core.TaskType) (string, *core.Placed) {
+	if task == core.TaskOCR {
+		m := p.visionModelFor(task)
+		if m == "" {
+			return "", nil
+		}
+		return m, p.visionPlaced(task, m)
+	}
+	if p.cfg.VisionModel == "" {
+		return "", nil
+	}
+	if p.cfg.Composite() {
+		visionLayers := 0
+		for _, l := range p.cfg.Layers {
+			if l.Dormant || l.OptIn {
+				continue
+			}
+			for _, s := range l.Seats {
+				if s.Role == placement.RoleVision && s.Model != "" {
+					visionLayers++
+					break
+				}
+			}
+		}
+		if visionLayers >= 2 {
+			dec := placement.Decide(placement.Request{Class: placement.ClassVision}, p.cfg.Layers, p.live())
+			if !dec.Defer && dec.Seat != "" {
+				pl := dec.Placed
+				return dec.Seat, &pl
+			}
+		}
+	}
+	m := p.cfg.VisionModel
+	return m, p.visionPlaced(task, m)
+}
+
+// visionGenOpts returns the GenOptions for a multimodal request on model.
+// WithoutThinking is always included (offload-harness#168); when built carries
+// structured Fields (assess_image), Strata seats receive response_format JSON
+// schema and vLLM seats receive structured_outputs.json, matching the text path.
+func (p *Pipeline) visionGenOpts(ctx context.Context, model string, built tasks.Built) []llamaclient.GenOption {
+	opts := []llamaclient.GenOption{llamaclient.WithoutThinking()}
+	if len(built.Fields) > 0 {
+		switch {
+		case p.isStrataSeat(ctx, model):
+			opts = append(opts, llamaclient.WithResponseFormatSchema(gbnf.JSONSchema(built.Fields)))
+		case p.isVLLMSeat(ctx, model):
+			opts = append(opts, llamaclient.WithJSONSchema(gbnf.JSONSchema(built.Fields)))
+		}
+	}
+	return opts
+}
+
 // runVision handles a single multimodal call on the VLM tier. It mirrors the
 // text path's cache + ledger + defer machinery but uses GenerateVision and has
 // NO grammar/grounding/confidence-margin gate — vqa is free-text, so it rides
 // only empty-output, truncation, and infra defers. A bigger local tier is not
 // available, so any defer goes straight to Opus (itself a strong VLM).
 func (p *Pipeline) runVision(ctx context.Context, req core.Request, built tasks.Built, meta core.Meta, start time.Time) core.Result {
-	// Resolve the alias ONCE: OCR may ride a dedicated ocr_model, and the call, the
-	// cache key, the breaker and the ledger all have to agree on which model ran.
-	model := p.visionModelFor(req.Task)
+	// Resolve the alias ONCE: OCR may ride a dedicated ocr_model, and multi-seat
+	// vision dynamically picks the warm/free vision seat; the call, the cache key,
+	// the breaker and the ledger all agree on which model ran.
+	model, placed := p.resolveVisionRoute(req.Task)
 	// An empty model means "no vision route configured" (documented in
 	// config.VisionModel). Guard FIRST: GenerateVision(ctx, "", ...) would fall back
 	// to the TEXT model alias, misrouting an image request onto a text tier. Defer
@@ -123,7 +184,7 @@ func (p *Pipeline) runVision(ctx context.Context, req core.Request, built tasks.
 		return core.Deferf("no vision model configured", "", meta)
 	}
 	meta.Model = model
-	meta.Placed = p.visionPlaced(req.Task, model)
+	meta.Placed = placed
 	dataURI, err := imageio.LoadImageB64(req.Image, p.cfg.VisionMaxImageBytes)
 	if err != nil {
 		meta.LatencyMs = time.Since(start).Milliseconds()
@@ -133,8 +194,9 @@ func (p *Pipeline) runVision(ctx context.Context, req core.Request, built tasks.
 	// WithoutThinking (offload-harness#168): a THINKING vision template spends
 	// the whole budget in reasoning_content and returns empty content; every
 	// vision task here is a describe/read/judge, never a reasoning step.
+	genOpts := p.visionGenOpts(ctx, model, built)
 	return p.runVisionGen(ctx, req, built, meta, start, "img:"+sha256hex(dataURI), true, func(gctx context.Context) (llamaclient.GenResult, error) {
-		return p.client.GenerateVision(gctx, llamaclient.VisionRequest{Model: model, System: built.System, User: built.User, ImageDataURIs: []string{dataURI}, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, llamaclient.WithoutThinking())
+		return p.client.GenerateVision(gctx, llamaclient.VisionRequest{Model: model, System: built.System, User: built.User, ImageDataURIs: []string{dataURI}, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, genOpts...)
 	})
 }
 
@@ -338,12 +400,14 @@ func (p *Pipeline) runVisionGen(ctx context.Context, req core.Request, built tas
 // labels (from VideoFPS), and runs them interleaved through the vision tier. A
 // sampling failure (ffmpeg missing/bad video) is an input/infra error: defer.
 func (p *Pipeline) runVideoDescribe(ctx context.Context, req core.Request, built tasks.Built, meta core.Meta, start time.Time) core.Result {
-	if p.cfg.VisionModel == "" {
+	model, placed := p.resolveVisionRoute(req.Task)
+	if model == "" {
 		meta.LatencyMs = time.Since(start).Milliseconds()
 		p.recordDefer(req.Task, meta, len(req.Input), "no vision model configured")
 		return core.Deferf("no vision model configured", "", meta)
 	}
-	meta.Model = p.cfg.VisionModel
+	meta.Model = model
+	meta.Placed = placed
 	fps := p.cfg.VideoFPS
 	if fps <= 0 {
 		fps = 1
@@ -416,8 +480,9 @@ func (p *Pipeline) runVideoDescribe(ctx context.Context, req core.Request, built
 			meta.CacheBypass = "media identity: " + why
 			log.Printf("video_describe: no stable content identity for %q (%s) — cache bypassed; result computed but not stored", req.Video, why)
 		}
+		genOpts := p.visionGenOpts(ctx, model, built)
 		res := p.runVisionGen(ctx, req, built, meta, start, extra, cacheable, func(gctx context.Context) (llamaclient.GenResult, error) {
-			return p.client.GenerateVisionInterleaved(gctx, llamaclient.InterleavedRequest{Model: p.cfg.VisionModel, System: built.System, FrameLabels: labels, ImageDataURIs: frames, TrailingUser: built.User, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, llamaclient.WithoutThinking())
+			return p.client.GenerateVisionInterleaved(gctx, llamaclient.InterleavedRequest{Model: model, System: built.System, FrameLabels: labels, ImageDataURIs: frames, TrailingUser: built.User, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, genOpts...)
 		})
 		if res.OK || width <= 256 || !isContextOverflow(res.Reason) {
 			return res

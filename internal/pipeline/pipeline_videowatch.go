@@ -106,12 +106,14 @@ type videoWatchNote struct {
 // window_sec, fps, max_frames, frame_width, start, end, synthesize (default
 // true), max_windows.
 func (p *Pipeline) runVideoWatch(ctx context.Context, req core.Request, built tasks.Built, meta core.Meta, start time.Time) core.Result {
-	if p.cfg.VisionModel == "" {
+	model, placed := p.resolveVisionRoute(req.Task)
+	if model == "" {
 		meta.LatencyMs = time.Since(start).Milliseconds()
 		p.recordDefer(req.Task, meta, len(req.Input), "no vision model configured")
 		return core.Deferf("no vision model configured", "", meta)
 	}
-	meta.Model = p.cfg.VisionModel
+	meta.Model = model
+	meta.Placed = placed
 
 	windowSec := paramFloat(req.Params, "window_sec")
 	if windowSec <= 0 {
@@ -207,9 +209,10 @@ func (p *Pipeline) runVideoWatch(ctx context.Context, req core.Request, built ta
 			// A-102: per-window rows are recorded by runVisionGen from THIS meta,
 			// not the caller-facing one, so the door must be carried here too.
 			// ParentJobID makes the row an inner row of this call's own row.
-			wmeta := core.Meta{Model: p.cfg.VisionModel, Door: req.Door, ParentJobID: jobID}
+			wmeta := core.Meta{Model: model, Placed: placed, Door: req.Door, ParentJobID: jobID}
+			genOpts := p.visionGenOpts(ctx, model, built)
 			res := p.runVisionGen(ctx, req, built, wmeta, time.Now(), extra, cacheable, func(gctx context.Context) (llamaclient.GenResult, error) {
-				return p.client.GenerateVisionInterleaved(gctx, llamaclient.InterleavedRequest{Model: p.cfg.VisionModel, System: built.System, FrameLabels: labels, ImageDataURIs: frames, TrailingUser: built.User, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, llamaclient.WithoutThinking())
+				return p.client.GenerateVisionInterleaved(gctx, llamaclient.InterleavedRequest{Model: model, System: built.System, FrameLabels: labels, ImageDataURIs: frames, TrailingUser: built.User, Grammar: built.Grammar, MaxTokens: built.MaxTokens, Temperature: p.cfg.Temperature}, genOpts...)
 			})
 			tokIn += res.Meta.TokensIn
 			tokOut += res.Meta.TokensOut

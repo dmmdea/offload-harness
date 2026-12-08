@@ -196,7 +196,12 @@ the terminal tier on the 26B.
 
 If that also fails, the pipeline returns a Defer and records it.
 
-**Vision-task dispatch.** `vqa` / `assess_image` / `extract_image` ride `vision_model`. The `ocr`
+**Vision-task dispatch.** `vqa` / `assess_image` / `video_describe` / `video_watch` ride `vision_model`
+(or, on a composite box where two or more non-dormant, non-opt-in layers declare `role: "vision"`,
+dynamically follow `placement.ClassVision` to reuse whichever vision-capable seat is already warm
+or free without evicting active work). Structured vision tasks (`assess_image`) follow the same
+engine-specific schema dispatch as the text path: `response_format` JSON schema on `strata_seats`,
+`structured_outputs.json` on `vllm_seats`, and GBNF grammar on llama.cpp seats. The `ocr`
 task alone may ride a dedicated `ocr_model` seat when one is bound — purpose-built OCR models beat
 a general VLM on dense text but are text-recognition only, which is why it is a separate binding
 and never a `vision_model` replacement. It is deliberately unbound by default (no tier seeds it):

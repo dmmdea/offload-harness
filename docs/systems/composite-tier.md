@@ -170,16 +170,21 @@ The installer detects prerequisites and never builds them, and it does not rende
    cascade seat guard, which runs on every box, composite or not
    ([offload-pipeline.md](offload-pipeline.md)). A display twin that the matrix runs beside the
    seat passes it untouched.
-3. **ocr / vision** → the layer and role that declare them (documentary: media placement is
-   not routed through this table).
+3. **ocr / vision** → `ocr` stays on the single layer's dedicated `ocr` seat. When only one
+   layer declares `vision`, placement is documentary and keeps `vision_model` unchanged; when
+   multiple non-dormant, non-opt-in layers declare `vision` (e.g. multi-tier vision-capable
+   Strata seats across `triple`, `pair`, and `single`), `ClassVision` dynamically picks an
+   already-loaded vision/agent seat on unheld cards first (zero cold swap, zero eviction),
+   then the highest-priority free layer without a lease or heavy utility-seat conflict.
 4. **An explicit `context_class: long`** → the biggest long-context layer the box declares:
    a three-card layer's long seat where one exists, otherwise the pair's, under the same
    eviction rule as row 6.
 4b. **A contract that names a layer** (`layer` on the delegation door, register A-100) → that
-   layer's agent seat, under the window check and the layer's own guards. The pair keeps row
-   5, and `single` on a box that also declares a pair keeps deferring (council R2: its agent
-   seat is the one-card identity on the pair's own cards, never an agent placement); every
-   other named layer resolves here — this is how a box's SECOND layer, whose agent
+   layer's agent seat, under the window check and the layer's own guards. The home layer keeps
+   row 5, and `single` on a box that also declares a home layer keeps deferring when its agent
+   seat is a documentary identity (`max_inflight == 0`, council R2); a `single` layer with an
+   active served agent seat (`max_inflight > 0`) resolves here so explicit `layer: "single"`
+   contracts and remote dispatches reach it cleanly. Every other named layer resolves here — this is how a box's SECOND layer, whose agent
    seat is not the planner default (<node-c>, ampere-16: its `fast` layer = the 35B digest
    seat beside its 27B GSQ on the one card), is reachable at all. A seat another layer holds
    loaded on the same card is named as the displacement (recorded, never acted on; llama-swap
@@ -194,9 +199,16 @@ The installer detects prerequisites and never builds them, and it does not rende
    `route=auto` never takes the idle-local shortcut for it (the roster is read for it although
    nothing is busy), and neither the capacity wait, a re-placement's local last resort nor a
    verification retry hands it to that seat.
-5. **An agent contract that fits the pair's agent window** → the pair's agent seat, always.
-   A saturated pair (in flight ≥ max_num_seqs) is RECORDED in the reason and nothing is
-   re-placed: no other layer can hold that contract beside a loaded pair.
+5. **An agent contract that fits the home agent window** (`triple` when it declares a
+   non-opt-in agent seat, otherwise `pair`) → the home agent seat. When the home seat's cards
+   are held by a foreign lease, row 5c walks `AgentChain` for the first free fallback layer
+   whose window fits. When the home seat is cold and the contract did not pin a layer, row 5d
+   avoids unnecessary evictions and cold swaps: (a) if a heavy non-agent utility seat
+   (`footprint_gib >= 4`, e.g. OCR) is already loaded on a card of the home layer, it routes
+   to the first non-colliding free fallback layer; (b) if a fallback agent seat is already
+   warm and unsaturated (`inflight < max_inflight`) and fits the contract, it reuses that warm
+   seat until saturated (when traffic scales up to home). A saturated home seat (in flight ≥
+   `max_inflight`) is RECORDED in the reason and nothing is re-placed.
 5b. **A box that declares no pair** (one card) → the `single` layer's agent seat: the planner
    default under a layer name. Without this row a one-card node's first layer declaration made
    it ineligible for every contract it ran the day before (the delegator's gate is "the table

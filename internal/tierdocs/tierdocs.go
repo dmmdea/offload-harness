@@ -675,6 +675,13 @@ func agentSeatSection(p Profile) string {
 		if st.MTPPath != "" {
 			fmt.Fprintf(&b, "| mtp | `%s` | optional speculative draft layer (`qwen4_mtp`) |\n", st.MTPPath)
 		}
+		if st.VisionMMProj != "" {
+			mode := "CPU (0 VRAM)"
+			if st.VisionGPU {
+				mode = "GPU"
+			}
+			fmt.Fprintf(&b, "| vision | `%s` (%s) | multimodal projector (`strata-vision` + `--vision`) |\n", st.VisionMMProj, mode)
+		}
 		fmt.Fprintf(&b, "| ttl | %d | idle window before llama-swap stops the engine and frees VRAM (INV-2) |\n", st.EffectiveTTL())
 		fmt.Fprintf(&b, "| fallback | `%s` | seat served when Strata or weights are absent |\n", dash(st.Fallback))
 		if p.VLLMSeat == nil {
