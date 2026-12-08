@@ -19,6 +19,11 @@ type genOpts struct {
 	// zero value) means nothing was asked for and the request carries no
 	// structured-output field at all — the historical shape.
 	jsonSchema map[string]any
+	// responseFormatSchema is the JSON Schema a Strata seat is constrained by
+	// through the OpenAI `response_format` (`json_schema`) field. Strata's native
+	// engine has no GBNF grammar decoder and validates JSON at the HTTP boundary;
+	// nil (the zero value) leaves `response_format` absent on llama.cpp and vLLM.
+	responseFormatSchema map[string]any
 	// localBusy, when set, is the caller's own reason the call must not load
 	// on this box (WithLocalBusy). It changes WHERE the call goes, never the
 	// body, so it is not part of RenderKey.
@@ -139,6 +144,20 @@ func WithJSONSchema(schema map[string]any) GenOption {
 	}
 }
 
+// WithResponseFormatSchema constrains the answer with the OpenAI-standard
+// `response_format: {"type": "json_schema", "json_schema": {"name": "output", "strict": true, "schema": <schema>}}`
+// field and suppresses the raw GBNF `grammar` member for that call. Used for
+// Strata seats, whose HTTP boundary (`serve/structured.py`) enforces JSON Schema
+// via `response_format` and ignores llama.cpp's `grammar`. A nil or empty schema
+// is ignored so the caller's fallback stands; llama.cpp and vLLM never set this.
+func WithResponseFormatSchema(schema map[string]any) GenOption {
+	return func(o *genOpts) {
+		if len(schema) > 0 {
+			o.responseFormatSchema = schema
+		}
+	}
+}
+
 // RenderKey names the render an option set asks for, for cache keys: "" for
 // the historical (option-free) render and "nothink" for WithoutThinking. Two
 // calls on the SAME model with different renders produce different answers —
@@ -201,13 +220,38 @@ func (o genOpts) structured() *structuredOutputs {
 	return &structuredOutputs{JSON: o.jsonSchema}
 }
 
-// grammarFor is the ONE place the two constraint fields are arbitrated: a
-// call that carries a JSON schema is bound for a vLLM seat, which ignores
-// `grammar`, so the grammar is DROPPED rather than sent alongside. Sending
-// both would leave the misleading key on the wire for every future reader of
-// a captured request to reason about (register D-129).
+type responseFormat struct {
+	Type       string                `json:"type"`
+	JSONSchema *responseFormatSchema `json:"json_schema,omitempty"`
+}
+
+type responseFormatSchema struct {
+	Name   string         `json:"name"`
+	Strict bool           `json:"strict"`
+	Schema map[string]any `json:"schema"`
+}
+
+// responseFormat returns the OpenAI response_format object for Strata seats, or
+// nil when WithResponseFormatSchema was not passed.
+func (o genOpts) responseFormat() *responseFormat {
+	if len(o.responseFormatSchema) == 0 {
+		return nil
+	}
+	return &responseFormat{
+		Type: "json_schema",
+		JSONSchema: &responseFormatSchema{
+			Name:   "output",
+			Strict: true,
+			Schema: o.responseFormatSchema,
+		},
+	}
+}
+
+// grammarFor is the ONE place the constraint fields are arbitrated: a call that
+// carries a vLLM JSON schema or a Strata response_format schema drops `grammar`,
+// since neither engine consumes llama.cpp's GBNF field.
 func (o genOpts) grammarFor(grammar string) string {
-	if len(o.jsonSchema) > 0 {
+	if len(o.jsonSchema) > 0 || len(o.responseFormatSchema) > 0 {
 		return ""
 	}
 	return grammar

@@ -31,7 +31,7 @@ import (
 func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
 
 // hosted components are run by llama-swap, so a promotion also has to get them reloaded.
-func hosted(def *compDef) bool { return def.Name == Llama || def.Name == Whisper }
+func hosted(def *compDef) bool { return def.Name == Llama || def.Name == Whisper || def.Name == Strata }
 
 // unloadHosted asks llama-swap to unload (with drain) the models that run from live, so the next load uses the
 // build the live path points at now; why names that build in the note ("the new build", "the previous build"). A

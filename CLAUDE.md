@@ -100,10 +100,11 @@ prompt/exemplars; can only narrow — UNSET resolves to config `agent_profile`, 
 
 ## Invariants — DO NOT BREAK
 
-1. **Grammar-reliable serving flags.** Universal on every task-serving entry, every backend:
-   `--jinja --reasoning off`, **no MTP/draft**. Never `--json-schema` / `response_format` — they
-   crash the model; the harness passes a raw GBNF `grammar` field. `--reasoning off` is mandatory or
-   output comes back empty. **Profile-driven, NOT universal:** `--cache-type-k/v` is `q8_0` on 13 of
+1. **Grammar-reliable serving flags.** Universal on every task-serving llama.cpp entry, every backend:
+   `--jinja --reasoning off`, **no MTP/draft**. Never `--json-schema` / `response_format` on llama.cpp — they
+   crash the model; the harness passes a raw GBNF `grammar` field (vLLM seats use `structured_outputs`, and
+   Strata seats declared in `strata_seats` use OpenAI `response_format: {type: "json_schema", ...}` with
+   thinking disabled). `--reasoning off` is mandatory on llama.cpp task seats or output comes back empty. **Profile-driven, NOT universal:** `--cache-type-k/v` is `q8_0` on 13 of
    20 profiles (`f16` only on blackwell-48/72, maxwell-3, amd-rdna3, amd-gcn, cpu and rockchip-rk3588; K and V always symmetric, and
    `q8_0` V requires flash-attn on), and `--flash-attn` is on for every GPU profile (`amd-gcn` joined 2026-09-20, measured;
    `rockchip-rk3588` serves no llama.cpp entry: llama.cpp Vulkan faults its Mali GPU, measured), and omitted entirely by the cpu template. The `embeddinggemma` and `embeddinggemma2` entries bypass the shared flag

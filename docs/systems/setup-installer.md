@@ -670,8 +670,8 @@ Both outputs say which seed was compared. The text header reads
 `ram-tier=mid (detected, 64 GB; base seed + config_seed_ram_low_up and config_seed_ram_mid_high overlays (where the tier declares them))` or
 `ram-tier=none (--ram-tier; base seed only, no RAM overlay)`, and `--json` carries `ram_tier`,
 `ram_tier_source` (`detected` or `--ram-tier`) and `ram_overlay` (the most specific overlay compared:
-`config_seed_ram_mid_high` on mid/high, `config_seed_ram_low_up` on low, else `none`). `--vllm-seat-active auto` runs the installer's own
-detection, which is right for the local box. Pass `true` or `false` for a remote one. The flag speaks
+`config_seed_ram_mid_high` on mid/high, `config_seed_ram_low_up` on low, else `none`). `--strata-seat-active auto` and `--vllm-seat-active auto` run the installer's own
+detection, which is right for the local box. Pass `true` or `false` for a remote one. The `--vllm-seat-active` flag speaks
 for the tier's vLLM seats as a set: `true` says the node serves the lane seat and every extra seat,
 `false` none, and `auto` detects each seat on its own (the venv plus that seat's weights, and for an extra
 seat the wrapper scripts in `--vllm-seat-dir`, default `<home>/seat`).
@@ -839,10 +839,11 @@ nothing; the tier page of a marked tier (`docs/tiers/`) carries the same words. 
 changes the tier's `profiles.json` entry, so a serving config rendered from the old entry reads
 `STALE(profiles_entry_sha256)` in `audit-yaml --against-render` until it is re-rendered.
 
-**vLLM seats, the roster and the layers.** `install seed` decides once, per seat, whether the box can run
-it (the hand-built venv plus that seat's weights) and seeds accordingly:
+**Strata and vLLM agent seats, the roster and the layers.** `install seed` decides once, per seat, whether the box can run
+it and seeds accordingly (priority chain `strata > vllm > llama.cpp`):
 
-- The lane seat (`vllm_seat`) binds `agent_model`; a box without it binds the seat's fallback.
+- When a tier declares `strata_seat` and the box has Strata (`--strata-dir`, default `$STRATA_DIR` or `<home>/strata`) plus the seat's prepared weights (`trunk40*.gguf` + `pack-*` + PLE GGUF + `vocab.json`, or `.strata` pack + PLE GGUF + `vocab.json`), `install strata-seat` writes `strata-<id>.json`, `install render` emits the native llama-swap entry (`sagt`, no WSL2 wrapper needed), and `install seed` binds `agent_model`, `agent_ctx_tokens`, and `strata_seats`. If `vllm_seat` is also present, Strata owns shared aliases (such as `agent-pool`) and vLLM stays addressable under its canonical id and non-colliding aliases as an alternative `(sagt | vagt)`.
+- Otherwise the lane seat (`vllm_seat`) binds `agent_model`; a box without it binds the seat's fallback.
 - Every further seat (`extra_vllm_seats`) that the box can run joins the `vllm_seats` roster with its own
   `kv_cache_server` binding, and never touches `agent_model`. "Can run" adds the operator's part to the lane
   seat's check: the seat's wrapper scripts must be in the seat directory (`--vllm-seat-dir`, default

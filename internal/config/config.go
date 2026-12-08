@@ -245,6 +245,13 @@ type Config struct {
 	// Empty = this box runs no vLLM seat and the gate is inert, which is the default
 	// and the common case.
 	VLLMSeats []string `json:"vllm_seats,omitempty"`
+	// StrataSeats names the llama-swap seats on THIS box served by a Strata engine
+	// (Niko1221/Strata: `strata` for GGUF builds or `strata-q4-lite` for `.strata` packs).
+	// Declared rather than sniffed for the same reason as VLLMSeats: /v1/models reports
+	// model ids, not engines, and Strata's HTTP server takes OpenAI `response_format`
+	// (`json_schema`) rather than llama.cpp's raw GBNF `grammar` (which it ignores).
+	// Protected alongside VLLMSeats by the cascade seat guard. Empty = no Strata seats.
+	StrataSeats []string `json:"strata_seats,omitempty"`
 	// UnconstrainedSeats names the seats on THIS box whose runtime cannot constrain decoding
 	// at all: it refuses (HTTP 400 constrained_decoding_unsupported) any `grammar`,
 	// `json_schema` or `response_format`, and ignores logprobs. The RKLLM runtime on an

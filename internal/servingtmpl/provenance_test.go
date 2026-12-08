@@ -9,6 +9,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
 )
 
@@ -57,6 +58,8 @@ func TestParamsBasisMirrorsParams(t *testing.T) {
 	p.VLLMSeat = &vllmseat.Spec{ID: "seat", Unit: "u", Port: 18797, MaxModelLen: 131072}
 	p.ExtraVLLMSeats = []*vllmseat.Spec{{ID: "extra-seat", Unit: "u2", Port: 18797, MaxModelLen: 32768}}
 	p.VLLMRuntime = vllmseat.Runtime{User: "someone", ProxyHost: "203.0.113.9"}
+	p.StrataSeat = &strataseat.Spec{ID: "qwen4-strata", Engine: strataseat.EngineGGUF, ModelDir: "qwen4", ModelFile: "trunk40.gguf", PackDir: "pack", PLEFile: "ple.gguf", MaxContext: 262144, Fallback: "qwen3.8-27b"}
+	p.StrataRuntime = strataseat.Runtime{StrataDir: "/srv/strata", ModelsDir: "/srv/models", SeatDir: "/srv/seat", GOOS: "linux"}
 	p.IncludeQ38, p.IncludeQ359B, p.IncludeMimo9B, p.DisableCUDAGraphs = true, true, true, true
 	p.IncludeQ3827B, p.IncludeQ3635B, p.IncludeEG2, p.EG2TextOnly = true, true, true, true
 	p.EG2LlamaBin = "/opt/llama-b11490" // the embeddinggemma2 entry's own build: a BasisOf that forgot it would hash "" forever

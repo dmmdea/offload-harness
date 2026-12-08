@@ -23,6 +23,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
 )
 
@@ -62,6 +63,7 @@ type Profile struct {
 	// models, seed keys become spawn-per-job bindings — and a page that showed only
 	// the seed would understate what the tier delivers.
 	MediaSeats []mediaseat.Seat `json:"media_seats"`
+	StrataSeat *strataseat.Spec `json:"strata_seat"`
 	VLLMSeat   *vllmseat.Spec   `json:"vllm_seat"`
 	// ExtraVLLMSeats are the further vLLM seats served beside VLLMSeat on the same card
 	// (ADR 0048 Amendment 2): a tier page that showed only the lane seat would hide a seat
@@ -646,6 +648,41 @@ func dash(s string) string {
 func agentSeatSection(p Profile) string {
 	var b strings.Builder
 	b.WriteString("\n## Agent seat\n\n")
+	if st := p.StrataSeat; st != nil {
+		b.WriteString("This tier declares a primary **Strata** agent seat (`strata_seat`) — native Windows and Linux\n" +
+			"CUDA binaries spawned directly by llama-swap (`local-offload install strata-seat --profile <tier>`\n" +
+			"writes its run config). When Strata and its model weights are installed, it takes precedence over\n" +
+			"vLLM and llama.cpp for `agent_model`.\n\n" +
+			"| setting | value | what it controls |\n|---|---|---|\n")
+		fmt.Fprintf(&b, "| id | `%s` | the llama-swap model id and `strata_seats` entry |\n", st.ID)
+		if len(st.Aliases) > 0 {
+			fmt.Fprintf(&b, "| aliases | `%s` | aliases llama-swap serves; `agent_model` binds the first |\n", strings.Join(st.Aliases, "`, `"))
+		}
+		fmt.Fprintf(&b, "| engine | `%s` | Strata binary (`strata` for GGUF / multi-GPU, `strata-q4-lite` for `.strata` packs) |\n", st.Engine)
+		fmt.Fprintf(&b, "| model | `%s/%s` | primary weights under `models_dir` |\n", st.ModelDir, st.ModelFile)
+		fmt.Fprintf(&b, "| ple_file | `%s` | Per-Layer Embedding n-gram table (`--ple-gguf`, kept in RAM/SSD) |\n", st.PLEFile)
+		if st.Device != "" {
+			fmt.Fprintf(&b, "| cards | `%s` | `CUDA_VISIBLE_DEVICES`, in PCI order |\n", st.Device)
+		}
+		if st.LayerSplit != "" {
+			fmt.Fprintf(&b, "| layer_split | `%s` | `--layer-split` across the pinned cards |\n", st.LayerSplit)
+		}
+		fmt.Fprintf(&b, "| max_context | %d | served context window (`--max-context` / `--max-ctx`) |\n", st.MaxContext)
+		fmt.Fprintf(&b, "| kv_type | `%s` | `--kv` precision |\n", st.EffectiveKVType())
+		if st.Parallel > 0 {
+			fmt.Fprintf(&b, "| parallel | %d | concurrent slots and llama-swap `concurrencyLimit` |\n", st.Parallel)
+		}
+		if st.MTPPath != "" {
+			fmt.Fprintf(&b, "| mtp | `%s` | optional speculative draft layer (`qwen4_mtp`) |\n", st.MTPPath)
+		}
+		fmt.Fprintf(&b, "| ttl | %d | idle window before llama-swap stops the engine and frees VRAM (INV-2) |\n", st.EffectiveTTL())
+		fmt.Fprintf(&b, "| fallback | `%s` | seat served when Strata or weights are absent |\n", dash(st.Fallback))
+		if p.VLLMSeat == nil {
+			b.WriteString(budgetPolicyNote(p))
+			return b.String()
+		}
+		b.WriteString("\n### Secondary vLLM seat\n\n")
+	}
 	s := p.VLLMSeat
 	if s == nil {
 		b.WriteString("This tier declares no persistent vLLM agent seat: the agent lane runs on the\n" +

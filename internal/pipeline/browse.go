@@ -449,7 +449,11 @@ func (s *browseSession) text(context json.RawMessage) (string, error) {
 	}
 	p, model := s.p, s.p.cfg.Model
 	grammar, opts := browseTextGrammar, []llamaclient.GenOption(nil)
-	if p.isVLLMSeat(s.ctx, model) {
+	switch {
+	case p.isStrataSeat(s.ctx, model):
+		grammar = ""
+		opts = append(opts, llamaclient.WithResponseFormatSchema(gbnf.JSONSchema([]gbnf.Field{{Name: "text", Type: gbnf.TString}})), llamaclient.WithoutThinking())
+	case p.isVLLMSeat(s.ctx, model):
 		grammar = ""
 		opts = append(opts, llamaclient.WithJSONSchema(gbnf.JSONSchema([]gbnf.Field{{Name: "text", Type: gbnf.TString}})), llamaclient.WithoutThinking())
 	}

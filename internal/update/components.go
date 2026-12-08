@@ -12,17 +12,19 @@ const (
 	LlamaSwap   = "llama-swap"
 	Whisper     = "whisper"
 	SDCpp       = "sdcpp"
+	Strata      = "strata"
 	Hyperframes = "hyperframes"
 )
 
 // AllComponents is the order `--component all` walks: the engines first, the daemon that hosts them last.
-var AllComponents = []string{Llama, Whisper, SDCpp, Hyperframes, LlamaSwap}
+var AllComponents = []string{Llama, Whisper, SDCpp, Strata, Hyperframes, LlamaSwap}
 
 type tagRule int
 
 const (
 	ruleB tagRule = iota
 	ruleV
+	ruleSemver
 	ruleMaster
 	ruleNPM
 )
@@ -49,12 +51,15 @@ var defs = map[string]*compDef{
 		Probes: [][]string{{"--version"}, {"-h"}}},
 	SDCpp: {Name: SDCpp, Upstream: "stable-diffusion.cpp", Repo: "leejet/stable-diffusion.cpp", Rule: ruleMaster, Binary: "sd-cli",
 		Probes: [][]string{{"--version"}, {"-h"}}, IDProbe: regexp.MustCompile(`(master-\d+-[0-9a-f]{7})`), IDFormat: "%s"},
+	Strata: {Name: Strata, Upstream: "strata", Repo: "Niko1221/Strata", Rule: ruleSemver, Binary: "strata",
+		Probes: [][]string{{"--version"}}, IDProbe: regexp.MustCompile(`strata\s+(\d+\.\d+\.\d+)`), IDFormat: "v%s"},
 	Hyperframes: {Name: Hyperframes, Upstream: "hyperframes", Repo: "hyperframes", Rule: ruleNPM},
 }
 
 var tagRegex = map[tagRule]*regexp.Regexp{
 	ruleB:      regexp.MustCompile(`^b(\d+)$`),
 	ruleV:      regexp.MustCompile(`^v(\d+)$`),
+	ruleSemver: regexp.MustCompile(`^v(\d+\.\d+\.\d+)$`),
 	ruleMaster: regexp.MustCompile(`^master-(\d+)-([0-9a-f]{7,})$`),
 }
 

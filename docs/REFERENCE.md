@@ -359,7 +359,7 @@ flowchart LR
 
 **Confidence-based escalation.** For triage/classify the harness requests per-token logprobs and computes a **class-mass margin** at the decision token (the raw pre-grammar distribution, aggregated by legal class so `Yes`/`yes` don't split). A margin below the threshold means the model was torn → escalate instead of accepting a coin-flip. Classify also keeps a self-reported confidence gate (defense in depth).
 
-**Reliable structured output.** The target model crashes on llama.cpp's `--json-schema` / `response_format`, so the harness instead enforces a **GBNF grammar** (generated per request, no external dependency) via the chat-completions `grammar` field, then forgivingly parses and schema-validates the result in Go. Extracted values must appear verbatim in the source text (grounding).
+**Reliable structured output.** On llama.cpp seats, the target model crashes on `--json-schema` / `response_format`, so the harness enforces a **GBNF grammar** (generated per request, no external dependency) via the chat-completions `grammar` field; vLLM seats (`vllm_seats`) use `structured_outputs`, and Strata seats (`strata_seats`) use `response_format` (`json_schema`), then the harness forgivingly parses and schema-validates the result in Go. Extracted values must appear verbatim in the source text (grounding).
 
 **State.** The cache is [bbolt](https://github.com/etcd-io/bbolt) (single-writer); the token **ledger is append-only JSONL**, so a CLI run and the long-running MCP server can both append concurrently. If the MCP server holds the cache lock, a concurrent CLI run degrades to cache-less automatically rather than failing.
 

@@ -129,9 +129,12 @@ type Pipeline struct {
 	// record of a roster probe that could not answer. Guarded by vllmSeatMu;
 	// both maps are lazily built, so the zero Pipeline answers "no" for every
 	// name without allocating. See vllmseat.go.
-	vllmSeatMu     sync.Mutex
-	vllmSeatCache  map[string]vllmSeatAnswer
-	vllmSeatWarned map[string]bool
+	vllmSeatMu       sync.Mutex
+	vllmSeatCache    map[string]vllmSeatAnswer
+	vllmSeatWarned   map[string]bool
+	strataSeatMu     sync.Mutex
+	strataSeatCache  map[string]strataSeatAnswer
+	strataSeatWarned map[string]bool
 	// Composite tier (ADR 0052): placementLive is the seam tests use to inject
 	// the machine's live readers (occupancy, free VRAM, host RAM, presence);
 	// nil = the PROCESS-WIDE memoised Snapshot over cfg

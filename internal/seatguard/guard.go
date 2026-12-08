@@ -149,7 +149,7 @@ func New(cfg config.Config) *Guard {
 	hc := &http.Client{Timeout: probeTimeout, Transport: netguard.SafeTransport(nil)}
 	return &Guard{
 		root:       root,
-		seats:      append([]string(nil), cfg.VLLMSeats...),
+		seats:      protectedSeats(cfg),
 		configPath: path,
 		now:        time.Now,
 		readRunning: func(ctx context.Context) ([]seatload.Occupant, error) {
@@ -161,10 +161,20 @@ func New(cfg config.Config) *Guard {
 	}
 }
 
+// protectedSeats is every heavy agent seat on this box whose eviction by a
+// Tier-1 cascade call would pay a multi-minute cold load and discard its prefix
+// cache: both vllm_seats and strata_seats.
+func protectedSeats(cfg config.Config) []string {
+	out := make([]string, 0, len(cfg.VLLMSeats)+len(cfg.StrataSeats))
+	out = append(out, cfg.VLLMSeats...)
+	out = append(out, cfg.StrataSeats...)
+	return out
+}
+
 // guardable reports whether cfg needs a guard at all: the flag is on, the box
-// declares a vLLM seat, and it names a llama-swap endpoint.
+// declares a vLLM or Strata seat, and it names a llama-swap endpoint.
 func guardable(cfg config.Config) bool {
-	return cfg.CascadeSeatGuardOn() && len(cfg.VLLMSeats) > 0 && strings.TrimSpace(cfg.Endpoint) != ""
+	return cfg.CascadeSeatGuardOn() && (len(cfg.VLLMSeats) > 0 || len(cfg.StrataSeats) > 0) && strings.TrimSpace(cfg.Endpoint) != ""
 }
 
 var (
@@ -187,7 +197,7 @@ func Shared(cfg config.Config) *Guard {
 	if !guardable(cfg) {
 		return nil
 	}
-	key := strings.Join([]string{swapclient.BaseURL(cfg.Endpoint), strings.Join(cfg.VLLMSeats, ","), strings.TrimSpace(cfg.ServingConfigPath)}, "|")
+	key := strings.Join([]string{swapclient.BaseURL(cfg.Endpoint), strings.Join(protectedSeats(cfg), ","), strings.TrimSpace(cfg.ServingConfigPath)}, "|")
 	sharedMu.Lock()
 	defer sharedMu.Unlock()
 	if g, ok := shared[key]; ok {

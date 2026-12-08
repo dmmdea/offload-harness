@@ -23,6 +23,7 @@ import (
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
 )
 
@@ -228,6 +229,12 @@ type Params struct {
 	// any vLLM seat is set (the lane seat or an extra one): Render refuses an incomplete one,
 	// because an entry rendered from it names no seat directory and no address.
 	VLLMRuntime vllmseat.Runtime
+
+	// StrataSeat is the tier's Strata inference seat (Niko1221/Strata), rendered
+	// as a RESIDENT matrix member alongside (or as an alternative to) VLLMSeat.
+	// nil renders byte-identically to a build with no Strata support.
+	StrataSeat    *strataseat.Spec
+	StrataRuntime strataseat.Runtime
 
 	// OmitE4B removes the offload-e4b workhorse entry: its model block, its matrix var
 	// and its set membership (the __E4B_LEAD__ / __E4B_AND__ tokens render empty). It is
@@ -435,14 +442,16 @@ func Render(tmpl string, p Params) (string, error) {
 		seatFrag[roleSwappable] += frag
 	}
 	// The display layer's fences resolve AFTER the seats, because the display
-	// set names the vLLM seat by the matrix var insertVLLMSeat just allocated,
-	// and BEFORE the substitution pass below, so the twins are written in the
-	// same token vocabulary as every other entry.
-	vllmSeatID := ""
-	if p.VLLMSeat != nil {
-		vllmSeatID = p.VLLMSeat.ID
+	// set names the agent seat(s) by the matrix var(s) just allocated, and
+	// BEFORE the substitution pass below.
+	var agentSeatIDs []string
+	if p.StrataSeat != nil {
+		agentSeatIDs = append(agentSeatIDs, p.StrataSeat.ID)
 	}
-	if out, err = renderDisplayLayer(out, p.DisplayLayer, vllmSeatID); err != nil {
+	if p.VLLMSeat != nil {
+		agentSeatIDs = append(agentSeatIDs, p.VLLMSeat.ID)
+	}
+	if out, err = renderDisplayLayer(out, p.DisplayLayer, agentSeatIDs); err != nil {
 		return "", err
 	}
 	// The 26B seats' graphs flag. Substituted before injectGPUEnv so a tier gpu_env
@@ -972,7 +981,7 @@ func (p Params) seatExpand(s string) string {
 // seat in memory forever or make the memory stack evictable.
 func insertSeats(tmpl string, p Params) (string, map[string]string, error) {
 	frag := map[string]string{roleSwappable: "", roleResident: ""}
-	if len(p.Seats) == 0 && p.VLLMSeat == nil && len(p.vllmExtras()) == 0 {
+	if len(p.Seats) == 0 && p.StrataSeat == nil && p.VLLMSeat == nil && len(p.vllmExtras()) == 0 {
 		return tmpl, frag, nil
 	}
 	anchors, err := parseAnchors(tmpl)
@@ -1029,9 +1038,9 @@ func insertSeats(tmpl string, p Params) (string, map[string]string, error) {
 			frag[fragResidentNoSTT] += matrixJoin(s.Residency) + id
 		}
 	}
-	if p.VLLMSeat != nil || len(p.vllmExtras()) > 0 {
+	if p.StrataSeat != nil || p.VLLMSeat != nil || len(p.vllmExtras()) > 0 {
 		var err error
-		if out, frag, err = insertVLLMSeat(out, p, anchors, taken, frag); err != nil {
+		if out, frag, err = insertHeavyAgentSeats(out, p, anchors, taken, frag); err != nil {
 			return "", nil, err
 		}
 	}
@@ -1067,19 +1076,19 @@ func (p Params) vllmExtras() []*vllmseat.Spec {
 // combination and llama-swap would load the second beside the first. As alternatives they
 // stay resident-class — an ordinary chat request never evicts the agent lane — while the
 // solver swaps one heavy seat for the other when the other is asked for by name.
-func insertVLLMSeat(out string, p Params, anchors seatAnchors, taken map[string]bool, frag map[string]string) (string, map[string]string, error) {
+func insertHeavyAgentSeats(out string, p Params, anchors seatAnchors, taken map[string]bool, frag map[string]string) (string, map[string]string, error) {
 	type seatRef struct {
 		spec  vllmseat.Spec
 		extra bool
 	}
-	var seats []seatRef
+	var vllmSeats []seatRef
 	if p.VLLMSeat != nil {
-		seats = append(seats, seatRef{spec: *p.VLLMSeat})
+		vllmSeats = append(vllmSeats, seatRef{spec: *p.VLLMSeat})
 	}
 	for _, e := range p.vllmExtras() {
-		seats = append(seats, seatRef{spec: *e, extra: true})
+		vllmSeats = append(vllmSeats, seatRef{spec: *e, extra: true})
 	}
-	if len(seats) == 0 {
+	if p.StrataSeat == nil && len(vllmSeats) == 0 {
 		return out, frag, nil
 	}
 	if !anchors.roles[roleResident] {
@@ -1088,51 +1097,97 @@ func insertVLLMSeat(out string, p Params, anchors seatAnchors, taken map[string]
 			roles = append(roles, r)
 		}
 		sort.Strings(roles)
-		return "", nil, fmt.Errorf("this tier declares a vllm_seat (%s), which must be RESIDENT — nothing may evict "+
+		firstID := ""
+		kindLabel := "vllm_seat"
+		if p.StrataSeat != nil {
+			firstID = p.StrataSeat.ID
+			kindLabel = "strata_seat"
+		} else {
+			firstID = vllmSeats[0].spec.ID
+		}
+		return "", nil, fmt.Errorf("this tier declares a %s (%s), which must be RESIDENT — nothing may evict "+
 			"the agent lane — but the target serving template places only: %s. Rendering it as an alternative would "+
-			"let an ordinary chat request unload the agent seat and pay its 125-250 s reload",
-			seats[0].spec.ID, strings.Join(roles, ", "))
-	}
-	// An entry rendered from an incomplete runtime is `cmd: /vllm-35b-seat-cmd.sh` and
-	// `proxy: http://:18797`: a seat that is listed, passes every gate that reads the text, and
-	// fails only when a contract asks for it. A caller that has a seat has resolved a runtime
-	// for it, so an incomplete one is that caller's bug and it is refused here, by name.
-	if err := p.VLLMRuntime.Validate(); err != nil {
-		return "", nil, fmt.Errorf("vllm seat %q cannot be rendered: %w", seats[0].spec.ID, err)
+			"let an ordinary chat request unload the agent seat and pay its cold reload",
+			kindLabel, firstID, strings.Join(roles, ", "))
 	}
 	var ids []string
-	for _, ref := range seats {
-		s := ref.spec
+	claimed := map[string]bool{}
+	if p.StrataSeat != nil {
+		s := *p.StrataSeat
+		if err := p.StrataRuntime.Validate(); err != nil {
+			return "", nil, fmt.Errorf("strata seat %q cannot be rendered: %w", s.ID, err)
+		}
 		if definesModel(out, s.ID) {
-			return "", nil, fmt.Errorf("vllm seat %q is already defined by the template — a tier may not redeclare a seat "+
+			return "", nil, fmt.Errorf("strata seat %q is already defined by the template — a tier may not redeclare a seat "+
 				"the template owns", s.ID)
 		}
-		// llama-swap requires a matrix var key to be alphanumeric and 1-8 characters.
-		id := "vagt"
+		id := "sagt"
 		for i := 2; taken[id] && i < 10; i++ {
-			id = fmt.Sprintf("vagt%d", i)
+			id = fmt.Sprintf("sagt%d", i)
 		}
 		if taken[id] {
-			return "", nil, fmt.Errorf("vllm seat %q: no free matrix var id", s.ID)
+			return "", nil, fmt.Errorf("strata seat %q: no free matrix var id", s.ID)
 		}
 		taken[id] = true
-		entry := s.Entry(p.VLLMRuntime)
-		if ref.extra {
-			entry = s.ExtraEntry(p.VLLMRuntime)
-		}
 		var err error
-		if out, err = appendModel(out, entry); err != nil {
+		if out, err = appendModel(out, s.Entry(p.StrataRuntime)); err != nil {
 			return "", nil, err
 		}
 		if out, err = addMatrixVar(out, id, s.ID); err != nil {
 			return "", nil, err
 		}
-		// The vLLM cold load is 125-250 s; llama-swap's default healthCheckTimeout (120)
-		// kills the attach mid-load and cmdStop then stops the engine. Raising it is
-		// GLOBAL by design — llama.cpp seats still fail fast when genuinely broken, they
-		// just get a longer ceiling.
-		out = raiseHealthCheckTimeout(out, s)
+		out = raiseHealthCheckTimeoutTo(out, s.EffectiveHealthCheckTimeout())
 		ids = append(ids, id)
+		claimed[strings.ToLower(s.ID)] = true
+		for _, a := range s.Aliases {
+			claimed[strings.ToLower(strings.TrimSpace(a))] = true
+		}
+	}
+	if len(vllmSeats) > 0 {
+		if err := p.VLLMRuntime.Validate(); err != nil {
+			return "", nil, fmt.Errorf("vllm seat %q cannot be rendered: %w", vllmSeats[0].spec.ID, err)
+		}
+		for _, ref := range vllmSeats {
+			s := ref.spec
+			// When a Strata seat renders alongside a vLLM seat on the same tier,
+			// Strata holds any shared alias (e.g. `agent-pool`) and vLLM stays
+			// addressable under its canonical id and non-colliding aliases.
+			if len(claimed) > 0 && len(s.Aliases) > 0 {
+				var kept []string
+				for _, a := range s.Aliases {
+					if !claimed[strings.ToLower(strings.TrimSpace(a))] {
+						kept = append(kept, a)
+					}
+				}
+				s.Aliases = kept
+			}
+			if definesModel(out, s.ID) {
+				return "", nil, fmt.Errorf("vllm seat %q is already defined by the template — a tier may not redeclare a seat "+
+					"the template owns", s.ID)
+			}
+			// llama-swap requires a matrix var key to be alphanumeric and 1-8 characters.
+			id := "vagt"
+			for i := 2; taken[id] && i < 10; i++ {
+				id = fmt.Sprintf("vagt%d", i)
+			}
+			if taken[id] {
+				return "", nil, fmt.Errorf("vllm seat %q: no free matrix var id", s.ID)
+			}
+			taken[id] = true
+			entry := s.Entry(p.VLLMRuntime)
+			if ref.extra {
+				entry = s.ExtraEntry(p.VLLMRuntime)
+			}
+			var err error
+			if out, err = appendModel(out, entry); err != nil {
+				return "", nil, err
+			}
+			if out, err = addMatrixVar(out, id, s.ID); err != nil {
+				return "", nil, err
+			}
+			out = raiseHealthCheckTimeout(out, s)
+			ids = append(ids, id)
+		}
 	}
 	if len(ids) == 1 {
 		frag[roleResident] += matrixJoin(roleResident) + ids[0]
@@ -1159,6 +1214,13 @@ func raiseHealthCheckTimeout(out string, s vllmseat.Spec) string {
 	want := s.HealthCheckTimeout
 	if want <= 0 {
 		want = 480
+	}
+	return raiseHealthCheckTimeoutTo(out, want)
+}
+
+func raiseHealthCheckTimeoutTo(out string, want int) string {
+	if want <= 0 {
+		return out
 	}
 	m := healthCheckLine.FindStringSubmatchIndex(out)
 	if m == nil {

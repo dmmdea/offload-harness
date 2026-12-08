@@ -25,6 +25,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/mediaseat"
 	"github.com/dmmdea/offload-harness/internal/servingcfg"
 	"github.com/dmmdea/offload-harness/internal/servingtmpl"
+	"github.com/dmmdea/offload-harness/internal/strataseat"
 	"github.com/dmmdea/offload-harness/internal/tierseed"
 	"github.com/dmmdea/offload-harness/internal/update"
 	"github.com/dmmdea/offload-harness/internal/vllmseat"
@@ -177,6 +178,10 @@ type servingProfile struct {
 	// that have never been measured with graphs on. Absent = false = graphs ON, which
 	// is the measured win (+40-51% generation on sm_120, output identical).
 	DisableCUDAGraphs bool `json:"disable_cuda_graphs"`
+	// StrataSeat is the tier's primary Strata agent seat (Niko1221/Strata). Renders
+	// when Strata and its weights are detected on the box; otherwise falls back to
+	// VLLMSeat or the llama.cpp fallback.
+	StrataSeat *strataseat.Spec `json:"strata_seat,omitempty"`
 	// VLLMSeat is the tier's persistent vLLM agent seat (ADR 0035). It renders only
 	// when the box actually has the hand-built venv and the weights — see
 	// vllmRuntimeFor — and otherwise the tier falls back to the llama.cpp seat the
@@ -558,6 +563,7 @@ type renderRequest struct {
 	RknpuHome string
 	Threads   int
 	VLLM      vllmRuntimeFlags
+	Strata    strataRuntimeFlags
 	// AltLlamaBinCPU (--llama-bin-cpu) is the CPU build's dir; non-empty renders the
 	// CPU seat family, which the tier must declare via alt_backends.
 	AltLlamaBinCPU string
@@ -575,7 +581,8 @@ type renderRequest struct {
 	// machine have the hand-built venv and the snapshot?), so re-running the
 	// detection while auditing another node's config would render the llama.cpp
 	// fallback and report a false drift on every node that has the seat.
-	PinnedVLLM *pinnedVLLM
+	PinnedVLLM   *pinnedVLLM
+	PinnedStrata *pinnedStrata
 	// SlotSave is the write-time verdict that the llama.cpp build is at or above the kvslot floor
 	// (slotSaveBuildOK). Like PinnedVLLM it is an input, never a probe: a replay on another machine
 	// takes it from the stamp instead of judging that machine's files.
@@ -588,6 +595,11 @@ type pinnedVLLM struct {
 	// Extras are the extra vLLM seats the pinned render was given, so a replay pins them
 	// too instead of re-detecting on the auditing machine.
 	Extras []*vllmseat.Spec
+}
+
+type pinnedStrata struct {
+	Seat    *strataseat.Spec
+	Runtime strataseat.Runtime
 }
 
 // renderResult is one resolved render: the config text plus the provenance basis
@@ -733,6 +745,13 @@ func deriveRender(profilesRaw []byte, req renderRequest) (renderResult, error) {
 	if p.moeLiteral != "" {
 		moe, include26B = p.moeLiteral, true // off-matrix defaults are literal flags
 	}
+	var strataSeat *strataseat.Spec
+	var strataRT strataseat.Runtime
+	if req.PinnedStrata != nil {
+		strataSeat, strataRT = req.PinnedStrata.Seat, req.PinnedStrata.Runtime
+	} else {
+		strataSeat, strataRT = strataSeatFor(p, req.Home, req.ModelsDir, target, req.Strata)
+	}
 	var seat *vllmseat.Spec
 	var seatRT vllmseat.Runtime
 	var extras []*vllmseat.Spec
@@ -749,10 +768,11 @@ func deriveRender(profilesRaw []byte, req renderRequest) (renderResult, error) {
 			seatRT = extraRT
 		}
 	}
-	// The layers as a box SEEDS them (tierseed fills the bare agent seat from the vLLM
-	// seat and drops a layer whose vLLM seat this box does not run), so the render and
-	// the check reason about one shape.
+	// The layers as a box SEEDS them (tierseed fills the bare agent seat from the Strata
+	// or vLLM seat and drops a layer whose vLLM seat this box does not run), so the render
+	// and the check reason about one shape.
 	layers := tierseed.ResolveLayers(p.Layers, tierseed.VLLMSeatSet{
+		Strata: p.StrataSeat, StrataActive: strataSeat != nil,
 		Primary: p.VLLMSeat, PrimaryActive: seat != nil, Extras: p.ExtraVLLMSeats, ExtraActive: seatIDs(extras),
 	})
 	params := servingtmpl.Params{
@@ -771,6 +791,7 @@ func deriveRender(profilesRaw []byte, req renderRequest) (renderResult, error) {
 		AltCPULlamaBin:    req.AltLlamaBinCPU,
 		DisableCUDAGraphs: p.DisableCUDAGraphs,
 		VLLMSeat:          seat, ExtraVLLMSeats: extras, VLLMRuntime: seatRT,
+		StrataSeat:        strataSeat, StrataRuntime: strataRT,
 		DisplayLayer:  displayLayerOf(layers),
 		OmitE4B:       p.OmitE4B,
 		OmitEmbed300M: p.OmitEmbeddingGemma,
@@ -837,6 +858,9 @@ func runInstallRender(args []string) error {
 	vllmVenv := fs.String("vllm-venv", "", "hand-built vLLM virtualenv (default: <home>/vllm-env)")
 	vllmSeatDir := fs.String("vllm-seat-dir", "", "where the rendered unit and wrappers live (default: <home>/seat)")
 	hfHome := fs.String("hf-home", "", "HF cache root; KEEP IT SHORT (LMCache page names embed the model path against NAME_MAX 255). Default: $HF_HOME, else <home>/hf")
+	strataDir := fs.String("strata-dir", "", "Strata generation directory (default: $STRATA_DIR, else <home>/strata)")
+	strataSeatDir := fs.String("strata-seat-dir", "", "where Strata run configs live (default: <home>/seat)")
+	strataDevice := fs.String("strata-device", "", "override CUDA_VISIBLE_DEVICES pin for the Strata seat")
 	_ = fs.Parse(args)
 
 	raw, err := profilesJSON(*root)
@@ -852,6 +876,7 @@ func runInstallRender(args []string) error {
 		HeavyCard:      *heavyCard,
 		UtilityCard:    *utilityCard,
 		VLLM:           vllmRuntimeFlags{user: *vllmUser, proxyHost: *vllmProxy, venv: *vllmVenv, seatDir: *vllmSeatDir, hfHome: *hfHome},
+		Strata:         strataRuntimeFlags{strataDir: *strataDir, modelsDir: *modelsDir, seatDir: *strataSeatDir, device: *strataDevice},
 		SlotSave:       slotSaveBuildOK(*llamaBin, *home),
 	})
 	if err != nil {
@@ -1535,6 +1560,12 @@ func composedCapabilities(profiles map[string]servingProfile, composes []string)
 			continue
 		}
 		c := servingtmpl.ComposedTier{ID: id, SeatKinds: seatKinds(p.MediaSeats)}
+		if p.StrataSeat != nil {
+			c.StrataSeatID = p.StrataSeat.ID
+			if c.FallbackID == "" {
+				c.FallbackID = p.StrataSeat.Fallback
+			}
+		}
 		if p.VLLMSeat != nil {
 			c.VLLMSeatID, c.FallbackID = p.VLLMSeat.ID, p.VLLMSeat.Fallback
 		}
@@ -1606,8 +1637,9 @@ func replayRequest(b servingtmpl.SpecBasis) (renderRequest, bool) {
 		// the replay measures seed drift and not "the auditing box is not the
 		// node". A change to the tier's own vllm_seat block is still caught —
 		// it moves profiles_entry_sha256, which the basis diff names.
-		PinnedVLLM: &pinnedVLLM{Seat: b.Params.VLLMSeat, Runtime: b.Params.VLLMRuntime, Extras: b.Params.ExtraVLLMSeats},
-		SlotSave:   b.Params.SlotSave,
+		PinnedVLLM:   &pinnedVLLM{Seat: b.Params.VLLMSeat, Runtime: b.Params.VLLMRuntime, Extras: b.Params.ExtraVLLMSeats},
+		PinnedStrata: &pinnedStrata{Seat: b.Params.StrataSeat, Runtime: b.Params.StrataRuntime},
+		SlotSave:     b.Params.SlotSave,
 	}
 	if b.Render.FallbackBackend != "" {
 		// Off-matrix: the stamped tier id is the human label

@@ -98,6 +98,13 @@ var assetTable = map[string]map[string][]slot{
 		"linux/amd64/vulkan":   {{"sd-master-<SHA7>-bin-Linux-Ubuntu-<V>-x86_64-vulkan.zip"}},
 		"linux/amd64/cpu":      {{"sd-master-<SHA7>-bin-Linux-Ubuntu-<V>-x86_64.zip"}},
 	},
+	Strata: {
+		"windows/amd64/cuda13": {{"strata-control-<V>-windows-x86_64.zip"}, {"strata-q4-lite-<V>-windows-x86_64-cuda-cuda13.tar.gz"}},
+		"windows/amd64/cuda12": {{"strata-control-<V>-windows-x86_64.zip"}, {"strata-q4-lite-<V>-windows-x86_64-cuda-cuda12.tar.gz"}},
+		"linux/amd64/cuda13":   {{"strata-control-<V>-linux-x86_64.tar.gz"}, {"strata-q4-lite-<V>-linux-x86_64-cuda-cuda13.tar.gz"}},
+		"linux/amd64/cuda12":   {{"strata-control-<V>-linux-x86_64.tar.gz"}, {"strata-q4-lite-<V>-linux-x86_64-cuda-cuda12.tar.gz"}},
+		"linux/arm64/cuda13":   {{"strata-control-<V>-linux-aarch64.tar.gz"}, {"strata-q4-lite-<V>-linux-aarch64-cuda-cuda13.tar.gz"}},
+	},
 }
 
 // requiredSlots picks the table row for this node. A variant with no row falls back to nothing: a CPU build
@@ -480,7 +487,8 @@ func buildCandidate(def *compDef, variant string, rel ghRelease, slots []slot) (
 		}
 	}
 	for _, a := range rel.Assets {
-		if strings.HasSuffix(strings.ToLower(a.Name), "checksums.txt") && (a.State == "" || a.State == "uploaded") {
+		lower := strings.ToLower(a.Name)
+		if (strings.HasSuffix(lower, "checksums.txt") || lower == "sha256sums.txt") && (a.State == "" || a.State == "uploaded") {
 			c.Checksums = &Asset{Name: a.Name, URL: a.URL}
 		}
 	}
@@ -610,7 +618,7 @@ func DetectVariant(backend string) string {
 		return "vulkan"
 	case b == "cpu":
 		return "cpu"
-	case strings.Contains(b, "cuda"), b == "" && smi != "":
+	case strings.Contains(b, "cuda"), strings.Contains(b, "blackwell"), b == "" && smi != "":
 		return cudaFamily(smi)
 	case b == "":
 		if runtime.GOOS == "windows" {
@@ -660,7 +668,7 @@ func liveVariant(live string) string {
 		for _, ent := range ents {
 			n := strings.TrimPrefix(strings.ToLower(ent.Name()), "lib")
 			switch {
-			case strings.HasPrefix(n, "ggml-cuda."):
+			case strings.HasPrefix(n, "ggml-cuda."), strings.HasPrefix(n, "cublas64_"), strings.HasPrefix(n, "cublas.so"):
 				cuda = true
 			case strings.HasPrefix(n, "ggml-vulkan."):
 				vulkan = true

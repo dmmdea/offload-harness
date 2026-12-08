@@ -797,3 +797,20 @@ func (c Config) DeclaresVLLMSeat(id string) bool {
 	}
 	return false
 }
+
+// DeclaresStrataSeat reports whether `strata_seats` names id — the box's own
+// answer to "is this seat served by Strata?", matched case-insensitively like
+// DeclaresVLLMSeat. Callers holding an alias resolve it through the llama-swap
+// roster first.
+func (c Config) DeclaresStrataSeat(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	for _, s := range c.StrataSeats {
+		if strings.EqualFold(strings.TrimSpace(s), id) {
+			return true
+		}
+	}
+	return false
+}

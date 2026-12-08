@@ -60,6 +60,9 @@ func Probe(ctx context.Context, def *compDef, dir string) (id string, ok bool, d
 		}
 		return v.Version, true, "package.json " + v.Version
 	}
+	if def.Name == Strata {
+		return probeStrata(ctx, def, dir)
+	}
 	bin := binaryIn(def, dir)
 	if bin == "" {
 		return "", false, def.exeName() + " not found under " + dir
@@ -105,6 +108,13 @@ func SelfCheck(ctx context.Context, def *compDef, dir, yamlPath, live string) ([
 		return nil, fmt.Errorf("self-check: the staged %s does not start: %s", def.Name, detail)
 	}
 	notes := []string{"starts: " + detail}
+	if def.Name == Strata {
+		if n, err := checkStrataEngines(ctx, dir); err != nil {
+			return notes, err
+		} else if n != "" {
+			notes = append(notes, n)
+		}
+	}
 	if def.Name == Llama {
 		n, err := CheckFlags(ctx, binaryIn(def, dir), yamlPath, live)
 		if err != nil {

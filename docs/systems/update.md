@@ -16,7 +16,7 @@ layout for directory components on top.
 
 ## Questions this doc answers
 
-- How do I update llama.cpp, llama-swap, whisper.cpp, stable-diffusion.cpp or HyperFrames on a node?
+- How do I update llama.cpp, llama-swap, Strata, whisper.cpp, stable-diffusion.cpp or HyperFrames on a node?
 - How do I move the installed ComfyUI node packs to the newest head of their repository, and what undoes a bad one?
 - What does the live path become, and why do my yamls and tasks not change?
 - What does a no-op cost, and what makes a candidate "complete"?
@@ -27,7 +27,7 @@ layout for directory components on top.
 ## Usage
 
 ```
-local-offload update [--component llama|llama-swap|whisper|sdcpp|hyperframes|comfy-packs|all] [--channel nightly|release]
+local-offload update [--component llama|llama-swap|strata|whisper|sdcpp|hyperframes|comfy-packs|all] [--channel nightly|release]
                      [--dry-run] [--json] [--resolve <component>] [--rollback <component>]
                      [--repoint <yaml> --component llama [--from <dir>]...] [--live <path>] [--home <dir>] [--no-gate]
 ```

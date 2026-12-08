@@ -138,7 +138,12 @@ func (p *Pipeline) repackStructuredWith(ctx context.Context, seat string, rawSch
 	// attempt, which is also what a whole-output constraint requires.
 	var structuredOpts []llamaclient.GenOption
 	lane := "grammar" // how the first lane is constrained, as the attempt record names it
-	if p.isVLLMSeat(ctx, seat) {
+	switch {
+	case p.isStrataSeat(ctx, seat):
+		grammar = ""
+		lane = "json_schema"
+		structuredOpts = append(structuredOpts, llamaclient.WithResponseFormatSchema(schema))
+	case p.isVLLMSeat(ctx, seat):
 		grammar = ""
 		lane = "json_schema"
 		// The CONTRACT's schema, not the GBNF projection. Until register F43

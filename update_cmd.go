@@ -29,7 +29,7 @@ var floorsJSON []byte
 func runUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.String("config", "", "the node config (read for update.channel, update.paths, update.restart); a global --config is hoisted here")
-	comp := fs.String("component", "all", "llama|llama-swap|whisper|sdcpp|hyperframes|comfy-packs|all (comfy-packs is never part of all: run it under the GPU lease, docs/systems/update.md)")
+	comp := fs.String("component", "all", "llama|llama-swap|whisper|sdcpp|strata|hyperframes|comfy-packs|all (comfy-packs is never part of all: run it under the GPU lease, docs/systems/update.md)")
 	channel := fs.String("channel", "", "nightly (default) or release; only llama.cpp has a release channel")
 	dry := fs.Bool("dry-run", false, "print the plan (installed, resolved, action) without downloading or changing anything")
 	asJSON := fs.Bool("json", false, "print the reports as JSON")

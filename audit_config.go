@@ -361,6 +361,10 @@ func runAuditConfig(args []string) error {
 	vllmVenv := fs.String("vllm-venv", "", "hand-built vLLM virtualenv for auto detection (default: <home>/vllm-env)")
 	hfHome := fs.String("hf-home", "", "HF cache root for auto detection (default: $HF_HOME, else <home>/hf)")
 	vllmSeatDir := fs.String("vllm-seat-dir", "", "where the vLLM seats' wrapper scripts live, for auto detection of a tier's extra seats (default: <home>/seat)")
+	strataSeat := fs.String("strata-seat-active", "auto", "whether this node serves the tier's Strata agent seat: auto (detect locally, as install does) | true | false")
+	strataDir := fs.String("strata-dir", "", "Strata generation directory for auto detection (default: $STRATA_DIR, else <home>/strata)")
+	strataModels := fs.String("models", "", "models root directory for Strata auto detection (default: <home>/models)")
+	strataSeatDir := fs.String("strata-seat-dir", "", "where Strata run configs live (default: <home>/seat)")
 	_ = fs.Parse(args)
 
 	userHome, _ := os.UserHomeDir()
@@ -408,6 +412,16 @@ func runAuditConfig(args []string) error {
 	}
 	// The flag speaks for the tier's vLLM seats as a set: `true` says the node serves them all
 	// (the lane seat and every extra seat), `false` none, `auto` detects each one locally.
+	strataActive := false
+	switch *strataSeat {
+	case "true":
+		strataActive = p.StrataSeat != nil
+	case "false":
+	case "auto":
+		strataActive = detectStrataSeat(p, strataRuntimeFlags{strataDir: *strataDir, modelsDir: *strataModels, seatDir: *strataSeatDir}.resolve(installHome, *strataModels, *goos), io.Discard)
+	default:
+		return fmt.Errorf("audit-config: --strata-seat-active must be auto, true or false, got %q", *strataSeat)
+	}
 	vllmActive := false
 	extraActive := map[string]bool{}
 	switch *vllmSeat {
@@ -430,7 +444,7 @@ func runAuditConfig(args []string) error {
 		fmt.Fprintln(os.Stderr, w)
 	}
 	seed, err := tierseed.Resolve(p, tier, tierseed.Options{
-		Home: installHome, GOOS: *goos, RAMTier: ram.Overlay, VLLMSeatActive: vllmActive, ExtraVLLMSeatsActive: extraActive,
+		Home: installHome, GOOS: *goos, RAMTier: ram.Overlay, StrataSeatActive: strataActive, VLLMSeatActive: vllmActive, ExtraVLLMSeatsActive: extraActive,
 	})
 	if err != nil {
 		return fmt.Errorf("audit-config: resolve %s: %w", tier, err)

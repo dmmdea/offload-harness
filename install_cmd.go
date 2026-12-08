@@ -20,7 +20,7 @@ import (
 // live? The answer was previously "$HOME", i.e. the OS drive, on every machine.
 func runInstall(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("install needs a subcommand: detect, plan, render, volumes, seed, vllm-seat, tier-info, hyperframes, forecast, client")
+		return fmt.Errorf("install needs a subcommand: detect, plan, render, volumes, seed, vllm-seat, strata-seat, tier-info, hyperframes, forecast, client")
 	}
 	switch args[0] {
 	case "detect":
@@ -35,6 +35,8 @@ func runInstall(args []string) error {
 		return runInstallSeed(args[1:])
 	case "vllm-seat":
 		return runInstallVLLMSeat(args[1:])
+	case "strata-seat":
+		return runInstallStrataSeat(args[1:])
 	case "tier-info":
 		return runInstallTierInfo(args[1:])
 	case "hyperframes":
@@ -44,7 +46,7 @@ func runInstall(args []string) error {
 	case "client":
 		return runInstallClient(args[1:])
 	default:
-		return fmt.Errorf("unknown install subcommand %q (have: detect, plan, render, volumes, seed, vllm-seat, tier-info, hyperframes, forecast, client)", args[0])
+		return fmt.Errorf("unknown install subcommand %q (have: detect, plan, render, volumes, seed, vllm-seat, strata-seat, tier-info, hyperframes, forecast, client)", args[0])
 	}
 }
 
@@ -180,6 +182,9 @@ func runInstallSeed(args []string) error {
 	vllmVenv := fs.String("vllm-venv", "", "hand-built vLLM virtualenv (default: <home>/vllm-env)")
 	hfHome := fs.String("hf-home", "", "HF cache root (default: $HF_HOME, else <home>/hf)")
 	vllmSeatDir := fs.String("vllm-seat-dir", "", "where the vLLM seats' unit and wrapper scripts live (default: <home>/seat); a tier's extra seat is seeded only once its wrapper scripts are there")
+	strataDir := fs.String("strata-dir", "", "Strata generation directory (default: $STRATA_DIR, else <home>/strata)")
+	strataModels := fs.String("models", "", "models root directory for Strata seat detection (default: <home>/models)")
+	strataSeatDir := fs.String("strata-seat-dir", "", "where Strata run configs live (default: <home>/seat)")
 	// Accelerators ride BESIDE the tier (ADR 0024): their seed keys merge over the
 	// tier's. install.ps1 always did this; install.sh never did (Coral D4 closed
 	// that gap for the Hailo path too) — both now pass detect's verdict here.
@@ -222,9 +227,10 @@ func runInstallSeed(args []string) error {
 	// Detect once, here, exactly as install render does. A box without the hand-built
 	// venv binds the seat's declared fallback and says why, rather than advertising an
 	// agent model nothing serves.
+	strataActive := detectStrataSeat(p, strataRuntimeFlags{strataDir: *strataDir, modelsDir: *strataModels, seatDir: *strataSeatDir}.resolve(*home, *strataModels, *goos), os.Stderr)
 	vllmActive, extraActive := detectVLLMSeats(p, vllmRuntimeFlags{venv: *vllmVenv, hfHome: *hfHome, seatDir: *vllmSeatDir}.resolve(*home), os.Stderr)
 	seed, err := tierseed.Resolve(p, *profile, tierseed.Options{
-		Home: *home, GOOS: *goos, RAMTier: *ramTier, VLLMSeatActive: vllmActive, ExtraVLLMSeatsActive: extraActive,
+		Home: *home, GOOS: *goos, RAMTier: *ramTier, StrataSeatActive: strataActive, VLLMSeatActive: vllmActive, ExtraVLLMSeatsActive: extraActive,
 	})
 	if err != nil {
 		return err

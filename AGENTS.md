@@ -7,7 +7,7 @@ auto-loads `CLAUDE.md`, which carries the same orientation in more detail.)
 
 `offload-harness` — a local-first Go harness that delegates bounded agent contracts, code review,
 web research, multimodal/media generation, and NPU/accelerator workloads across your local GPUs and
-tailnet fleet. Its primary lane is the **agent seat** (vLLM or llama.cpp sized per hardware tier to
+tailnet fleet. Its primary lane is the **agent seat** (Strata, vLLM, or llama.cpp sized per hardware tier to
 use the cards and accelerators each machine provides); legacy single-shot text cascade verbs
 (`summarize` / `classify` / `extract` / `triage`) remain supported for backward compatibility, though
 the old Gemma-4 cascade is retired as the primary lane. It ships as a CLI, an **MCP server**
