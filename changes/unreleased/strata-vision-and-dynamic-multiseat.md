@@ -1,8 +1,0 @@
-### Strata vision support and dynamic multi-seat placement
-
-- **Strata native vision (`strataseat` + `pipeline`)**: Added `vision_mmproj`, `vision_gpu`, `vision_max_tokens`, and `vision_threads` fields to `strataseat.Spec`, emitting `--vision` and the `vision` runner block (`strata-vision`) in rendered Strata run configs. Wired `response_format` JSON schema structured output on Strata vision calls (`assess_image`), matching the text path.
-- **Dynamic multi-tier placement (`placement` + `pipeline`)**:
-  - Extended Row 5 (`placement.Decide`) with dynamic multi-tier rules (Row 5d): when the home agent seat is cold and the caller did not pin a layer, avoids evicting active heavy utility seats (`footprint_gib >= 4`, e.g. single-card OCR) by routing to a non-colliding free fallback layer, and reuses an already-warm unsaturated fallback agent seat until saturated (scaling up to home once full).
-  - Enabled explicit `layer: "single"` routing (Row 4b) whenever `single`'s agent seat declares `max_inflight > 0` while preserving council R2 deferral for documentary single-layer identities (`max_inflight == 0`).
-  - Extended `ClassVision` and `pipeline.resolveVisionRoute` so composite boxes with multiple vision-capable layers (e.g. 3-card, 2-card, and 1-card Strata seats) dynamically pick any already-loaded vision/agent seat on free cards (zero cold swap, zero eviction), falling back to the highest-priority free layer without lease or heavy-seat conflict.
-- **Tier profiles**: Enabled Strata native vision (`mmproj-BF16.gguf`) and `Q8_0` PLE tables on Blackwell Strata profiles and updated generated tier docs.
