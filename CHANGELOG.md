@@ -7,6 +7,18 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.248.0] - 2026-12-08 - First-class Strata inference engine support and Qwen4-35B-A3B across Qwen3 27B tiers
+
+### Added - First-class Strata inference engine and Qwen4-35B-A3B agent seats
+
+- **First-class Strata engine support (`internal/strataseat`, `internal/update`, `internal/backendchain`, `internal/servingtmpl`, `internal/tierseed`, `internal/tierdocs`, `internal/seatguard`, `internal/llamaclient`, `internal/pipeline`, `install_strataseat.go`, `install_render.go`, `install_cmd.go`, `audit_config.go`, `doctor_backends.go`, `setup/floors.json`, `setup/install.sh`):**
+  - Added `strata` as a first-class updater component (`Niko1221/Strata`) pairing `strata-control` and `strata-q4-lite` release archives with SHA-256 verification (`sha256sums.txt`), bundled Python version probing, and offline `strata-q4-lite --features` self-checks, plus a minimum floor entry in `setup/floors.json`.
+  - Added `internal/strataseat` (`Spec`, `Runtime`, `Detect`, `RunConfig`, `Artifacts`, `Entry`, `Bindings`, `FallbackBindings`) and `local-offload install strata-seat` to render Strata JSON run configs (`strata-<id>.json`) and native foreground `llama-swap` entries (zero WSL2 wrapper required on Windows or Linux) with `STRATA_ALLOWED_HOSTS=*`, GPU UUID passthrough, and INV-2 `ttl: 300`.
+  - Extended `internal/backendchain` (`strata > vllm > llama.cpp`), `internal/seatguard` (cascade eviction protection for `strata_seats`), `internal/llamaclient` (`WithResponseFormatSchema`), and `internal/pipeline` (alias-resolved `isStrataSeat` sending OpenAI `response_format` JSON schema with thinking disabled while preserving llama.cpp GBNF grammar and vLLM `structured_outputs` paths).
+  - Extended `internal/servingtmpl`, `internal/tierseed`, `internal/tierdocs`, `audit-config`, `doctor`, and `setup/install.sh` so `strata_seat` takes priority over `vllm_seat` and llama.cpp fallback when installed, keeps `vllm_seat` intact as a non-colliding alternative `(sagt | vagt)` (ADR 0048), and renders tier docs and provenance cleanly.
+- **Qwen4-35B-A3B wired across all Qwen3 27B tiers (`setup/templates/profiles.json`, `docs/tiers/`):**
+  - Declared `strata_seat` (`qwen4-35b-a3b-strata`) on all eight tiers that previously served Qwen3.8-27B: `blackwell-2x16`, `blackwell-3x16`, `blackwell-4x16` (`UD-Q4_K_XL`, `--layer-split auto --trim-stage-weights`, 262K int8 KV, `--batch 4`, native `blk.40` MTP drafter; measured on a 2x16 GB Blackwell pair at ~78 tok/s solo decode / ~819 tok/s prefill), `blackwell-16` and `ampere-16` (`GSQ-RCO-IQ3_XXS`, 131K int8 KV), `ampere-2x16` (`GSQ-RCO-IQ3_S`, `--layer-split auto`, 131K int8 KV), and `blackwell-48` and `blackwell-72` (`Ultra` `.strata` pack on `strata-q4-lite`, 262K int8 KV).
+
 ## [0.247.0] - 2026-12-07 - Audit hardening, stability, performance, CI coverage, and consolidation
 
 ### Changed - CI hardening, installer polish, and repository hygiene (Audit Wave 5)
