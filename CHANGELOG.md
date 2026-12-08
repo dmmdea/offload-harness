@@ -7,6 +7,20 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.249.0] - 2026-12-08 - Strata native vision and dynamic multi-seat routing
+
+### Added - Strata native vision and dynamic multi-tier placement
+
+- **Strata native vision (`internal/strataseat`, `internal/pipeline`, `internal/tierdocs`):**
+  - Added `vision_mmproj`, `vision_gpu`, `vision_max_tokens`, and `vision_threads` fields to `strataseat.Spec`, emitting `--vision` and the `vision` (`strata-vision`) runner block in rendered Strata run configs and surfacing vision mode in generated tier docs.
+  - Wired `response_format` JSON schema structured output on Strata vision calls (`assess_image`) and `structured_outputs.json` on vLLM vision calls, matching the text path.
+- **Dynamic multi-tier placement (`internal/placement`, `internal/pipeline`):**
+  - Extended Row 5 (`placement.Decide`) with Row 5d dynamic multi-tier rules: when the home agent seat is cold and the caller did not pin a layer, avoids evicting active heavy utility seats (`footprint_gib >= 4`, e.g. single-card OCR) by routing to a non-colliding free fallback layer, and reuses an already-warm unsaturated fallback agent seat until saturated (scaling up to home once full).
+  - Enabled explicit `layer: "single"` routing (Row 4b) whenever `single`'s agent seat declares `max_inflight > 0` while preserving council R2 deferral for documentary single-layer identities (`max_inflight == 0`).
+  - Extended `ClassVision` and `pipeline.resolveVisionRoute` so composite boxes with two or more active vision-capable layers dynamically pick any already-loaded vision/agent seat on free cards (zero cold swap, zero eviction), falling back to the highest-priority free layer without lease or heavy-seat conflict.
+- **Tier profiles & docs (`setup/templates/profiles.json`, `docs/tiers/`, `docs/systems/`):**
+  - Enabled CPU Strata native vision (`mmproj-BF16.gguf`) and `Q8_0` PLE tables (`--ple-io mmap`) across Blackwell and Ampere Strata profiles with measured multi-seat notes, regenerated `docs/tiers/*.md`, and updated `docs/systems/composite-tier.md` and `docs/systems/offload-pipeline.md`.
+
 ## [0.248.0] - 2026-12-08 - First-class Strata inference engine support and Qwen4-35B-A3B across Qwen3 27B tiers
 
 ### Added - First-class Strata inference engine and Qwen4-35B-A3B agent seats
