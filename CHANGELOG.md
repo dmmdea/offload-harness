@@ -7,6 +7,19 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.250.1] - 2026-12-09 - Preserve dynamic home-layer placement on remote composite dispatches and recover stale WinGet ffmpeg paths
+
+### Fixed - recover stale WinGet ffmpeg/ffprobe paths across transcribe, video watching, media ops, and doctor
+
+- **What it does.** `internal/mediaops.ResolveBinary` now recovers stale Windows WinGet binary paths (`WinGet/Links`, `WinGet/Packages`, `WinGet/Portable`) by falling back to the binary name on `PATH` and, when a long-running process inherited a pre-upgrade `PATH`, to the newest matching binary under that WinGet root's `Packages`/`Portable` tree. Arbitrary missing non-WinGet paths still fail loudly as `BOUND-BUT-MISSING` / `ErrFFmpegUnavailable`.
+- **Unified resolution.** `internal/audioio` (`ConvertToWav16k`, `ConvertToOpus16k`), `internal/videoio` (`Duration`, `SampleFrames`, `SampleFramesWindow`), `internal/pipeline` (`compose_video`), `acceptance`, and `render/audio-qa.mjs` now resolve `ffmpeg_path` through the shared resolver instead of executing the raw config string directly; `videoio.Duration` also falls back to `ffprobe` on `PATH` when no sibling exists beside a resolved `ffmpeg`. `mediacap` (`doctor`) surfaces a hint when a route recovered from a stale WinGet path.
+- **Why.** On Windows, upgrading `Gyan.FFmpeg` via WinGet can empty `WinGet/Links` or rotate versioned `WinGet/Packages` folders while moving the active binaries on `PATH`, which broke local `offload_transcribe`, `offload_video_watch`, `offload_video_describe`, `offload_media`, and `compose_video` whenever `config.json` still pointed at the old WinGet path.
+- **Check.** Verified locally with `go build ./...`, `go vet ./...`, package tests, `node --test render/audio-qa.test.mjs`, and a live `local-offload doctor`, local transcription, and local video probe/watch against a config pointing at an empty `WinGet/Links` folder.
+
+### Preserve dynamic home-layer placement on remote composite dispatches
+
+- **Remote dynamic multi-seat routing**: When a caller submits an unnamed contract (`layer: ""`) and remote placement selects a composite node's default home agent seat, the delegator no longer stamps `dispatched.Layer` onto the wire as an explicit layer pin, allowing the remote node to evaluate its own live occupancy (`warmFallback`, heavy utility conflicts, and live card leases) while keeping explicit layer requests, non-agent (`long`) routes, and non-home fallbacks pinned.
+
 ## [0.250.0] - 2026-12-09 - Multi-seat fleet host-RAM health, dynamic OCR reuse, and measured Ampere Strata profiles
 
 ### Multi-seat fleet health, dynamic OCR reuse, and measured Ampere Strata fits
