@@ -1608,22 +1608,29 @@
         "kv_type": "int8",
         "parallel": 2,
         "prefill": 4096,
+        "vram_reserve_mib": 1200,
         "device": "0",
         "effort": "high",
-        "ttl": 300,
-        "fallback": "qwen3.5-4b-agent",
-        "fallback_ctx": 131072,
-        "agent_timeout_sec": 900,
-        "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, ~14.0 GiB GPU trunk + Q8_0 PLE table in host RAM + native blk.40 MTP drafter) served natively by Strata on a 16 GB Ampere card. PROJECTED from upstream Strata/ISTA-DASLab 16 GB fits; takes over a2-pool from Qwen3.8-27B 3-bit GSQ vLLM when Strata and prepared weights are installed.",
-        "vision_mmproj": "mmproj-BF16.gguf",
-        "vision_max_tokens": 1024,
         "extra_args": [
           "--ple-io",
           "mmap",
           "--conversation-cache-mib",
-          "4096"
-        ]
+          "1024"
+        ],
+        "extra_env": {
+          "STRATA_PREFILL_WARM": "0",
+          "STRATA_SPEC_COST": "1"
+        },
+        "ttl": 300,
+        "fallback": "qwen3.5-4b-agent",
+        "fallback_ctx": 131072,
+        "agent_timeout_sec": 600,
+        "agent_max_tokens": 4096,
+        "host_ram_gib": 15.0,
+        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (ISTA-DASLab 3.25 bpw, 100.2% of BF16 task average, Q8_0 PLE table via --ple-io mmap, native blk.40 MTP drafter with STRATA_SPEC_COST=1, CPU strata-vision mmproj-BF16) served natively by Strata on a single 16 GB Ampere card. MEASURED on a single 35 W NVIDIA A2 (sm_86, Linux CUDA 13): 41.1-56.4 tok/s decode, 696 tok/s prefill, 91.9-95.1% GPU expert cache hit rate, 13.5 GiB VRAM (1,139 MiB free), 14.9 GiB host RAM, 41 s cold load, 3.07 s structured vision JSON, 4.57 s VQA + verbatim OCR, 2.35 s tool call; takes over a2-pool from Qwen3.8-27B 3-bit GSQ vLLM when Strata and prepared weights are installed.",
+        "vision_mmproj": "mmproj-BF16.gguf",
+        "vision_max_tokens": 1024,
+        "vision_threads": 6
       },
       "disable_cuda_graphs": true,
       "vllm_seat": {
@@ -1829,10 +1836,11 @@
         "expert_profile": "expert-profile-40x256.bin",
         "mtp_path": "mtp-rt-blk40",
         "spec_k": 3,
-        "max_context": 131072,
+        "max_context": 262144,
         "kv_type": "int8",
-        "parallel": 4,
+        "parallel": 2,
         "prefill": 4096,
+        "vram_reserve_mib": 2400,
         "layer_split": "auto",
         "device": "0,1",
         "effort": "high",
@@ -1841,19 +1849,24 @@
           "--ple-io",
           "mmap",
           "--conversation-cache-mib",
-          "4096"
+          "1024",
+          "--vram-reserve-later-mib",
+          "1200"
         ],
         "extra_env": {
+          "STRATA_PREFILL_WARM": "0",
           "STRATA_SPEC_COST": "1"
         },
         "ttl": 300,
         "fallback": "qwen38-27b-pool",
         "fallback_ctx": 65536,
-        "agent_timeout_sec": 900,
+        "agent_timeout_sec": 600,
         "agent_max_tokens": 4096,
-        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (ISTA-DASLab 3.50 bpw, ~15.1 GiB GPU trunk split across the 2x16 GB Ampere pair via --layer-split auto + Q8_0 PLE table in host RAM + native blk.40 MTP with STRATA_SPEC_COST=1) served natively by Strata. PROJECTED; takes over the agent lane from llama.cpp qwen38-27b-pool when Strata and prepared weights are installed.",
+        "host_ram_gib": 16.0,
+        "notes": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (ISTA-DASLab 3.50 bpw, Q8_0 PLE table via --ple-io mmap, native blk.40 MTP with STRATA_SPEC_COST=1, CPU strata-vision mmproj-BF16) served natively by Strata across 2x16 GB Ampere cards. MEASURED on 2x NVIDIA A2 (sm_86, Linux CUDA 13, 30.6 GiB host RAM): 41.9-53.6 tok/s decode, 632 tok/s prefill, 98.4-99.8% GPU expert cache hit rate (9,654/10,240 resident, zero-doorbell CUDA graph), 262k int8 KV x batch 2, 15.7 GiB host RAM (leaves ~10 GiB free RAM), 47 s cold load, 2.21 s structured vision JSON, 3.74 s VQA + verbatim OCR, 1.54 s tool call, 2,401 MiB free on GPU 0 (coexists with embeddinggemma + bge-reranker-v2-m3 + timestral-209m) and 1,263 MiB free on GPU 1. Extensible to a dynamic 2-tier composite layout (pair GSQ-RCO-IQ3_S + single GSQ-RCO-IQ3_XXS on card 1 coexisting with the cascade and residents on card 0).",
         "vision_mmproj": "mmproj-BF16.gguf",
-        "vision_max_tokens": 1024
+        "vision_max_tokens": 1024,
+        "vision_threads": 6
       },
       "disable_cuda_graphs": true,
       "ctx_size": 131072,
