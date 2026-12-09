@@ -84,7 +84,11 @@ func runAcceptance(args []string) error {
 
 	// 2. Every interpreter a bound route will spawn. Unbound ones SKIP.
 	rep.Add(acceptance.Runnable(ctx, "node", cfg.NodePath, "--version"))
-	rep.Add(acceptance.Runnable(ctx, "ffmpeg", cfg.FFmpegPath, "-version"))
+	ffmpegBin := cfg.FFmpegPath
+	if resolved, ok := mediaops.ResolveBinary(ffmpegBin); ok {
+		ffmpegBin = resolved
+	}
+	rep.Add(acceptance.Runnable(ctx, "ffmpeg", ffmpegBin, "-version"))
 	if py := mediaops.ResolveEditPython(cfg.EditPython, cfg.ComfyDir); py != "" {
 		rep.Add(acceptance.Runnable(ctx, "edit python (PIL)", py, "--version"))
 	} else {

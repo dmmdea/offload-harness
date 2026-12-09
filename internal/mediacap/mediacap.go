@@ -535,7 +535,12 @@ func binRoute(name, engine, key, value string) Route {
 		return Route{Name: name, Engine: engine, State: NotConfigured, Detail: key + " is unset"}
 	}
 	if got, ok := binaryPresent(value); ok {
-		return Route{Name: name, Engine: engine, State: Configured, Detail: key + "=" + got}
+		detail := key + "=" + got
+		if mediaops.IsWinGetPath(value) && got != value {
+			bare := strings.TrimSuffix(filepath.Base(got), filepath.Ext(got))
+			detail += fmt.Sprintf(" (recovered from stale WinGet path %s; set %s=%q in config.json)", value, key, bare)
+		}
+		return Route{Name: name, Engine: engine, State: Configured, Detail: detail}
 	}
 	return Route{Name: name, Engine: engine, State: BoundButMissing,
 		Detail: key + "=" + value + " not found (no such file, and not on PATH)"}

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/dmmdea/offload-harness/internal/imageio"
+	"github.com/dmmdea/offload-harness/internal/mediaops"
 	"github.com/dmmdea/offload-harness/internal/winexec"
 )
 
@@ -59,13 +60,46 @@ func buildFFmpegWindowArgs(videoPath, outPattern string, start, dur, fps float64
 	}
 }
 
+// resolveFFmpeg resolves the configured ffmpeg binding through mediaops.ResolveBinary
+// (handling bare names on PATH and stale WinGet paths) while preserving an explicit
+// missing non-WinGet path so exec fails loudly.
+func resolveFFmpeg(ffmpegPath string) string {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	if resolved, ok := mediaops.ResolveBinary(ffmpegPath); ok {
+		return resolved
+	}
+	return ffmpegPath
+}
+
+// resolveFFprobe finds ffprobe beside the resolved ffmpeg first, else on PATH
+// (matching mediacap.resolveFfprobeBinding and render/audio-qa.mjs). When an
+// explicit non-WinGet ffmpegPath does not resolve, it preserves ProbePath so
+// Duration fails cleanly instead of pairing with an unrelated ffprobe.
+func resolveFFprobe(ffmpegPath string) string {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	if resolvedFFmpeg, ok := mediaops.ResolveBinary(ffmpegPath); ok {
+		if sib, ok := mediaops.ResolveBinary(ProbePath(resolvedFFmpeg)); ok {
+			return sib
+		}
+		if p, ok := mediaops.ResolveBinary("ffprobe"); ok {
+			return p
+		}
+	}
+	if p, ok := mediaops.ResolveBinary(ProbePath(ffmpegPath)); ok {
+		return p
+	}
+	return ProbePath(ffmpegPath)
+}
+
 // SampleFramesWindow is SampleFrames over the [start, start+dur) window of the
 // video only. video_watch sweeps a whole file window by window with it, so a
 // long clip is seen END TO END instead of only its first maxFrames/fps seconds.
 func SampleFramesWindow(videoPath, ffmpegPath string, start, dur, fps float64, maxFrames, width, maxBytesPerFrame int) ([]string, error) {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
+	ffmpegPath = resolveFFmpeg(ffmpegPath)
 	if _, err := os.Stat(videoPath); err != nil {
 		return nil, fmt.Errorf("videoio: video %q: %w", videoPath, err)
 	}
@@ -123,7 +157,7 @@ func Duration(videoPath, ffmpegPath string) (float64, error) {
 	if _, err := os.Stat(videoPath); err != nil {
 		return 0, fmt.Errorf("videoio: video %q: %w", videoPath, err)
 	}
-	cmd := winexec.Command(ProbePath(ffmpegPath), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", videoPath)
+	cmd := winexec.Command(resolveFFprobe(ffmpegPath), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", videoPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("videoio: ffprobe failed: %w (%s)", err, string(out))
@@ -141,9 +175,7 @@ func Duration(videoPath, ffmpegPath string) (float64, error) {
 // maxBytesPerFrame is rejected (guards the activation budget). The temp frame
 // dir is always cleaned up.
 func SampleFrames(videoPath, ffmpegPath string, fps float64, maxFrames, width, maxBytesPerFrame int) ([]string, error) {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
+	ffmpegPath = resolveFFmpeg(ffmpegPath)
 	if _, err := os.Stat(videoPath); err != nil {
 		return nil, fmt.Errorf("videoio: video %q: %w", videoPath, err)
 	}
