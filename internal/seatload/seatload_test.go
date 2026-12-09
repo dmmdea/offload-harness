@@ -565,3 +565,46 @@ func TestHostIsThisMachineCachesAFailedLookup(t *testing.T) {
 		t.Fatal("an expired cached answer was served instead of a new lookup")
 	}
 }
+
+// TestMetricsRequestsPrometheusTextForDualFormatEngines verifies that both
+// Inflight and ReadActivity send an Accept header requesting text/plain
+// Prometheus exposition on GET /metrics so dual-format servers (such as Strata,
+// which return JSON by default and vLLM-compatible Prometheus text when Accept
+// asks for text/plain) report accurate in-flight counts and activity metrics.
+func TestMetricsRequestsPrometheusTextForDualFormatEngines(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-strata"}]}`))
+		case "/running":
+			_, _ = w.Write([]byte(`{"running":[{"model":"qwen4-strata","state":"ready","proxy":"` + srv.URL + `"}]}`))
+		case "/metrics":
+			if strings.Contains(r.Header.Get("Accept"), "text/plain") {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+				_, _ = w.Write([]byte("vllm:num_requests_running{model_name=\"qwen4-strata\"} 2\nvllm:num_requests_waiting{model_name=\"qwen4-strata\"} 1\nvllm:generation_tokens_total{model_name=\"qwen4-strata\"} 42\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"live":{"running":2,"queued":1}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rd, err := Inflight(context.Background(), srv.Client(), srv.URL, "qwen4-strata")
+	if err != nil {
+		t.Fatalf("Inflight err: %v", err)
+	}
+	if !rd.Loaded || rd.Inflight != 3 || rd.Source != "metrics" {
+		t.Fatalf("Inflight = %+v, want Loaded=true Inflight=3 Source=metrics", rd)
+	}
+	act, err := ReadActivity(context.Background(), srv.Client(), srv.URL, "qwen4-strata")
+	if err != nil {
+		t.Fatalf("ReadActivity err: %v", err)
+	}
+	if act.Running != 2 || act.Waiting != 1 || act.TokenFingerprint == "" {
+		t.Fatalf("ReadActivity = %+v, want Running=2 Waiting=1 non-empty TokenFingerprint", act)
+	}
+}

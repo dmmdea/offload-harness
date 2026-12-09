@@ -161,7 +161,7 @@ func ReadActivity(ctx context.Context, client *http.Client, endpoint, seat strin
 		return act, fmt.Errorf("seat activity: %w", err)
 	}
 	act.Addr = seatBase
-	status, body, err := getBody(ctx, client, seatBase+"/metrics")
+	status, body, err := getBodyAccept(ctx, client, seatBase+"/metrics", prometheusAccept)
 	if err != nil {
 		if remote && ctx.Err() == nil {
 			act.Addr = ""
@@ -226,9 +226,16 @@ func ReadHealth(ctx context.Context, client *http.Client, addr string) Health {
 
 // getBody is one bounded GET at the seat's own address.
 func getBody(ctx context.Context, client *http.Client, u string) (int, []byte, error) {
+	return getBodyAccept(ctx, client, u, "")
+}
+
+func getBodyAccept(ctx context.Context, client *http.Client, u, accept string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return 0, nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

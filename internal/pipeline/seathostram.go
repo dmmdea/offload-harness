@@ -36,13 +36,21 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"log"
+	"net/http"
 	"strings"
 	"time"
+
+	"llamaswap-pp-cli/pkg/llamaswap"
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/hostneed"
+	"github.com/dmmdea/offload-harness/internal/netguard"
+	"github.com/dmmdea/offload-harness/internal/placement"
+	"github.com/dmmdea/offload-harness/internal/seatload"
+	"github.com/dmmdea/offload-harness/internal/swapclient"
 )
 
 // SeatColdLoadAdmission says whether this node's host can take a cold load of its agent seat, waiting for it when it cannot yet.
@@ -92,6 +100,19 @@ func SeatColdLoadAdmission(ctx context.Context, cfg config.Config, m *gpulease.M
 		}
 	}
 	load := need.HostLoad()
+	// On a composite box where a mutually-exclusive sibling layer's agent seat
+	// (e.g. a warm single-card fallback seat) is still holding host RAM in
+	// llama-swap, an explicit scale-up or window-overflow cold load of the home
+	// seat cannot pass host RAM admission until that idle sibling is unloaded
+	// (llama-swap would evict it on the first request anyway, after admission).
+	// Only unload when host RAM is actually short, no streaming lane is live,
+	// the sibling shares cards with the target seat, and it has zero in-flight
+	// requests. Never call bulk /unload.
+	if cfg.Composite() && strings.TrimSpace(cfg.Endpoint) != "" && lane() == "" {
+		if pre := m.HostRAMCheckLoad(load); !pre.OK {
+			evictIdleOverlappingSiblingAgentSeats(ctx, cfg, model)
+		}
+	}
 	var chk gpuprobe.HostRAMCheck
 	var laneWhy, ownBudget string
 	switch {
@@ -191,4 +212,82 @@ func SeatColdLoadAdmissionFor(ctx context.Context, cfg config.Config, model stri
 // every box that binds seats by alias, and "not seen ready" refused loaded seats there.
 func AwaitSeatAdmissionState(ctx context.Context, endpoint, seat string, budget time.Duration) (waited time.Duration, note string, loadSeen time.Time, ready, absent bool) {
 	return awaitSeatAdmissionLoad(ctx, endpoint, seat, budget)
+}
+
+// evictIdleOverlappingSiblingAgentSeats unloads any idle declared RoleAgent
+// seat in cfg.Layers that shares at least one GPU device with targetModel so
+// its host RAM is released before SeatColdLoadAdmission settles. Only touches
+// seats confirmed loaded with 0 in-flight requests via llama-swap's per-model
+// unload endpoint (never bulk /unload).
+func evictIdleOverlappingSiblingAgentSeats(ctx context.Context, cfg config.Config, targetModel string) {
+	target := strings.TrimSpace(targetModel)
+	if !cfg.Composite() || strings.TrimSpace(cfg.Endpoint) == "" || target == "" {
+		return
+	}
+	targetPins := map[string]bool{}
+	for _, l := range cfg.Layers {
+		for _, s := range l.Seats {
+			if strings.EqualFold(strings.TrimSpace(s.Model), target) {
+				for _, d := range s.DeviceList() {
+					targetPins[d] = true
+				}
+			}
+		}
+	}
+	if len(targetPins) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	var siblings []string
+	for _, l := range cfg.Layers {
+		for _, s := range l.Seats {
+			if s.Role != placement.RoleAgent {
+				continue
+			}
+			m := strings.TrimSpace(s.Model)
+			if m == "" || strings.EqualFold(m, target) {
+				continue
+			}
+			key := strings.ToLower(m)
+			if seen[key] {
+				continue
+			}
+			overlaps := false
+			for _, d := range s.DeviceList() {
+				if targetPins[d] {
+					overlaps = true
+					break
+				}
+			}
+			if !overlaps {
+				continue
+			}
+			seen[key] = true
+			siblings = append(siblings, m)
+		}
+	}
+	if len(siblings) == 0 {
+		return
+	}
+	httpClient := &http.Client{Timeout: 4 * time.Second, Transport: netguard.SafeTransport(nil)}
+	for _, sib := range siblings {
+		probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		rd, err := seatload.Inflight(probeCtx, httpClient, cfg.Endpoint, sib)
+		cancel()
+		if err != nil || rd.Ambiguous || !rd.Loaded || rd.Inflight > 0 {
+			continue
+		}
+		ls, err := swapclient.NewGuarded(cfg.Endpoint, 15*time.Second)
+		if err != nil {
+			continue
+		}
+		unloadCtx, ucancel := context.WithTimeout(ctx, 15*time.Second)
+		_, uerr := ls.Unload(unloadCtx, sib, &llamaswap.UnloadOpts{})
+		ucancel()
+		if uerr != nil {
+			log.Printf("agent task: could not unload idle overlapping sibling seat %s before cold-loading %s: %v", sib, target, uerr)
+		} else {
+			log.Printf("agent task: unloaded idle overlapping sibling layer seat %s before cold-loading %s to free host RAM", sib, target)
+		}
+	}
 }
