@@ -1,5 +1,0 @@
-### Multi-seat fleet health, dynamic OCR reuse, and measured Ampere Strata fits
-
-- **Multi-seat fleet health host-RAM check**: `fleet-serve` no longer sets `host_ram_blocked: true` when a composite node's home agent seat is unloaded but a non-dormant, non-opt-in fallback layer agent seat is already loaded or starting (`warmFallback` can serve immediately with zero cold-load RAM cost).
-- **Dynamic OCR seat reuse**: When a composite node has multiple vision layers and no dedicated `ocr_model`, `ocr` now follows `placement.ClassVision` so it reuses an already-warm vision/agent seat instead of forcing a cold swap.
-- **Measured `ampere-2x16` and `ampere-16` Strata profiles**: Updated `setup/templates/profiles.json` and generated tier docs with live Linux CUDA 13 2x A2 (`GSQ-RCO-IQ3_S`, 262k x batch 2, 41.9-53.6 tok/s decode, 98.4-99.8% hit rate, 15.7 GiB host RAM, 2.21 s CPU vision JSON) and single-A2 (`GSQ-RCO-IQ3_XXS`, 131k x batch 2, 41.1-56.4 tok/s decode, 696 tok/s prefill) measurements.
