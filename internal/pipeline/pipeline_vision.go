@@ -106,17 +106,15 @@ func (p *Pipeline) visionPlaced(task core.TaskType, model string) *core.Placed {
 }
 
 // resolveVisionRoute picks the model alias and placement block for a vision or
-// video task. OCR always stays on visionModelFor(TaskOCR) (dedicated ocr_model
-// when configured). General vision tasks on a composite box with multiple
-// non-dormant, non-opt-in layers declaring RoleVision follow placement.ClassVision
-// dynamically (reusing a warm agent/vision seat or picking the highest-priority
-// free layer); boxes with 0 or 1 vision layers keep p.cfg.VisionModel unchanged.
+// video task. When a dedicated ocr_model is configured, OCR always stays on it.
+// General vision tasks (and OCR when no dedicated ocr_model is set) on a
+// composite box with multiple non-dormant, non-opt-in layers declaring
+// RoleVision follow placement.ClassVision dynamically (reusing a warm
+// agent/vision seat or picking the highest-priority free layer); boxes with 0
+// or 1 vision layers keep p.cfg.VisionModel unchanged.
 func (p *Pipeline) resolveVisionRoute(task core.TaskType) (string, *core.Placed) {
-	if task == core.TaskOCR {
+	if task == core.TaskOCR && p.cfg.OCRModel != "" {
 		m := p.visionModelFor(task)
-		if m == "" {
-			return "", nil
-		}
 		return m, p.visionPlaced(task, m)
 	}
 	if p.cfg.VisionModel == "" {

@@ -33,6 +33,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/gpuactivity"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
 	"github.com/dmmdea/offload-harness/internal/hostsample"
+	"github.com/dmmdea/offload-harness/internal/placement"
 	"github.com/dmmdea/offload-harness/internal/mediacap"
 	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
@@ -431,10 +432,11 @@ type agentResidency struct {
 	// the agent seat, published by the SAME refresh (seatRunning). seatKnown
 	// false = the read failed or never ran, and health then omits both fields
 	// rather than publishing "not loaded" for "could not tell".
-	seatLoaded   bool
-	seatStarting bool
-	seatKnown    bool
-	at           time.Time
+	seatLoaded     bool
+	seatStarting   bool
+	seatKnown      bool
+	fallbackLoaded bool
+	at             time.Time
 	inflight     bool
 	// timeoutLogged keeps the "served the previous answer after the wait ran
 	// out" line to ONE per refresh cycle: set by the read that logs it, reset
@@ -936,6 +938,18 @@ func (s *Server) seatState() (loaded, starting, known bool) {
 	return a.seatLoaded, a.seatStarting, a.seatKnown
 }
 
+// fallbackAgentLoaded reports whether any non-dormant, non-opt-in fallback
+// layer on a composite node already has its agent seat loaded or starting.
+// When true, the node can serve a contract without cold-loading the home seat
+// (placement row 5d warmFallback), so health must not mark the node
+// host_ram_blocked solely because the unloaded home seat would exceed free RAM.
+func (s *Server) fallbackAgentLoaded() bool {
+	a := &s.agentRes
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fallbackLoaded
+}
+
 // servedModels returns a copy of the cached roster id list, as of the last
 // residency refresh. It NEVER triggers a probe itself — agentResident()
 // already does, and handleHealth calls both, agentResident() first, so a
@@ -972,6 +986,7 @@ func (s *Server) refreshAgentResidency() {
 	var served []string
 	var seat seatload.Reading
 	var seatErr error = errRefreshIncomplete
+	var fallbackLoaded bool
 	var readyEdge bool // the agent seat went from not ready to ready on this probe (ADR 0106)
 	// The publish is DEFERRED, not tail-appended: the probe below runs outside
 	// any lock, and clearing the latch only on the normal path meant a panic
@@ -988,6 +1003,7 @@ func (s *Server) refreshAgentResidency() {
 		if !a.seatFactAt.After(probeStart) {
 			readyEdge = !(a.seatKnown && a.seatLoaded) && seatErr == nil && seat.Loaded
 			a.seatLoaded, a.seatStarting, a.seatKnown = seat.Loaded, seat.Starting, seatErr == nil
+			a.fallbackLoaded = fallbackLoaded
 		}
 		// else: a contract completed a call on the seat while this probe ran
 		// (noteSeatAnswered) and the /running reading here predates that —
@@ -1067,6 +1083,25 @@ func (s *Server) refreshAgentResidency() {
 			log.Printf("fleet: seat state of %q against %s is UNRESOLVED — the roster read failed and /running lists %d model(s) that the bare name cannot match, so an alias-bound seat listed under its canonical id cannot be seen; omitting seat_loaded/seat_starting for up to %s: %v",
 				s.agentSeat, s.opts.Cfg.Endpoint, seat.RunningOthers, agentResidencyTTL, seat.RosterErr)
 			seat, seatErr = seatload.Reading{}, errSeatStateUnresolved
+		}
+		if seatErr == nil && !seat.Loaded && !seat.Starting && s.opts.Cfg.Composite() {
+			for _, layer := range s.opts.Cfg.Layers {
+				if layer.Dormant || layer.OptIn {
+					continue
+				}
+				for _, ls := range layer.Seats {
+					if ls.Role != placement.RoleAgent || ls.Model == "" || strings.EqualFold(ls.Model, s.agentSeat) {
+						continue
+					}
+					if fb, ferr := s.seatRunning(seatCtx, s.opts.Cfg.Endpoint, ls.Model); ferr == nil && (fb.Loaded || fb.Starting) {
+						fallbackLoaded = true
+						break
+					}
+				}
+				if fallbackLoaded {
+					break
+				}
+			}
 		}
 	}
 }

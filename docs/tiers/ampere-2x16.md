@@ -30,9 +30,9 @@ vLLM and llama.cpp for `agent_model`.
 | ple_file | `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | Per-Layer Embedding n-gram table (`--ple-gguf`, kept in RAM/SSD) |
 | cards | `0,1` | `CUDA_VISIBLE_DEVICES`, in PCI order |
 | layer_split | `auto` | `--layer-split` across the pinned cards |
-| max_context | 131072 | served context window (`--max-context` / `--max-ctx`) |
+| max_context | 262144 | served context window (`--max-context` / `--max-ctx`) |
 | kv_type | `int8` | `--kv` precision |
-| parallel | 4 | concurrent slots and llama-swap `concurrencyLimit` |
+| parallel | 2 | concurrent slots and llama-swap `concurrencyLimit` |
 | mtp | `mtp-rt-blk40` | optional speculative draft layer (`qwen4_mtp`) |
 | vision | `mmproj-BF16.gguf` (CPU (0 VRAM)) | multimodal projector (`strata-vision` + `--vision`) |
 | ttl | 300 | idle window before llama-swap stops the engine and frees VRAM (INV-2) |

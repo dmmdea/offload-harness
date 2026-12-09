@@ -791,7 +791,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// 0.113.27 the two were computed independently, so a draining or leased
 	// node still advertised an idle slot and sheddable work was dealt to it.
 	hostRAMBlocked := false
-	if s.agentLane && s.opts.HostRAMBlock != nil && payload.SeatLoaded != nil && !*payload.SeatLoaded && (payload.SeatStarting == nil || !*payload.SeatStarting) {
+	if s.agentLane && s.opts.HostRAMBlock != nil && payload.SeatLoaded != nil && !*payload.SeatLoaded && (payload.SeatStarting == nil || !*payload.SeatStarting) && !s.fallbackAgentLoaded() {
 		if blocked, why := s.readHostRAMBlock(); blocked {
 			hostRAMBlocked = true
 			payload.HostRAMBlocked = true
