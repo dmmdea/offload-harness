@@ -7,6 +7,14 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.250.2] - 2026-12-09 - Composite node dynamic placement, idle sibling eviction, and Strata Prometheus metrics
+
+### Run live dynamic placement, idle sibling eviction, and Strata Prometheus metrics on composite nodes
+
+- **Node-side unnamed placement**: Composite nodes now run `placement.Decide` with their own live seat occupancy when executing an unnamed contract (`layer: ""`) with no pre-decided `placed` block, so remote dispatches reuse warm, unsaturated fallback agent seats (`warmFallback`) instead of blindly cold-loading `agent_model`.
+- **Composite host-RAM scale-up**: When `SeatColdLoadAdmission` finds host RAM short before cold-loading the home agent seat on a composite box, it unloads any idle (`inflight == 0`) overlapping sibling layer agent seat via llama-swap's per-model unload endpoint so host RAM is freed for scale-up transitions (`single` -> `pair`) without waiting for idle TTL or disturbing active runs.
+- **Strata Prometheus `/metrics` negotiation**: `internal/seatload` (`Inflight` and `ReadActivity`) now sends `Accept: text/plain; version=0.0.4` when scraping `/metrics`, so Strata servers (which return JSON by default and vLLM-compatible Prometheus gauges on `Accept: text/plain`) report live in-flight request counts and engine activity fingerprints accurately for drains, `warmFallback`, and liveness monitoring.
+
 ## [0.250.1] - 2026-12-09 - Preserve dynamic home-layer placement on remote composite dispatches and recover stale WinGet ffmpeg paths
 
 ### Fixed - recover stale WinGet ffmpeg/ffprobe paths across transcribe, video watching, media ops, and doctor
