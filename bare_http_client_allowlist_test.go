@@ -59,6 +59,7 @@ var bareClientAllowlist = map[string]struct {
 	"internal/pipeline/agenttask_repack.go:<file-scope>":         {1, "configured: the agent seat on the local llama-swap"},
 	"internal/pipeline/browse.go:newBrowseDecisionClient":        {2, "configured: the loopback browse decision endpoint (ADR 0060)"},
 	"internal/pipeline/liveness.go:engineActivityProbe":          {1, "configured: the seat's own address from llama-swap /running (ADR 0061)"},
+	"internal/pipeline/seathostram.go:evictIdleOverlappingSiblingAgentSeats": {1, "configured: the local llama-swap endpoint via netguard.SafeTransport (probes overlapping sibling agent seat inflight before unloading)"},
 	"internal/placement/live.go:<file-scope>":                    {1, "configured: fleet nodes from delegate_remotes (placement reads)"},
 	"internal/research/fetch.go:Fetch":                           {1, "guarded: wrapped in netguard.PublicTransport before the first dial (ADR 0042)"},
 	"install_forecast.go:<file-scope>":                           {1, "guarded: the Hugging Face API only, through netguard.PublicTransport (public addresses, no proxy; ADR 0042)"},
