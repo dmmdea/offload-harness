@@ -60,6 +60,11 @@ var InflightGauges = []string{
 // caller's ctx deadline still wins when shorter.
 const rosterTimeout = 3 * time.Second
 
+// prometheusAccept requests Prometheus text exposition on GET /metrics.
+// Engines like Strata serve JSON on /metrics by default and Prometheus text
+// (with vLLM-compatible gauges) when Accept asks for text/plain or OpenMetrics.
+const prometheusAccept = "text/plain; version=0.0.4; charset=utf-8, application/openmetrics-text; version=1.0.0; q=0.5, */*; q=0.1"
+
 // Reading is one observation of a seat.
 type Reading struct {
 	// Inflight is the number of requests the seat holds (running + waiting).
@@ -313,6 +318,7 @@ func Inflight(ctx context.Context, client *http.Client, endpoint, seat string) (
 	if err != nil {
 		return rd, err
 	}
+	req.Header.Set("Accept", prometheusAccept)
 	resp, err := client.Do(req)
 	if err != nil {
 		if remote && ctx.Err() == nil {

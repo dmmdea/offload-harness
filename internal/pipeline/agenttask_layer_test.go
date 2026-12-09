@@ -11,14 +11,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
+	"github.com/dmmdea/offload-harness/internal/gpulease"
+	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/ledger"
 	"github.com/dmmdea/offload-harness/internal/llamaclient"
 	"github.com/dmmdea/offload-harness/internal/placement"
@@ -237,4 +242,242 @@ func TestPlainBoxIgnoresAContractLayer(t *testing.T) {
 	if wire.Deferred || wire.Seat != agentTestSeat || wire.Placed != nil {
 		t.Fatalf("wire = %+v", wire)
 	}
+}
+
+// TestCompositeNodeRunsDynamicDecideOnUnnamedContract verifies that a composite
+// node receiving a remote contract with Layer == "" runs placement.Decide using
+// its own live seat occupancy — reusing an already-warm, unsaturated fallback
+// layer seat (warmFallback) instead of blindly cold-loading AgentModel.
+func TestCompositeNodeRunsDynamicDecideOnUnnamedContract(t *testing.T) {
+	const singleSeat = "single-agent-seat"
+	fake := &agentFake{
+		rosterIDs: []string{agentTestSeat, singleSeat},
+		loop:      func(int64) string { return doneChat("ok") },
+		repack:    func(int64) string { return `{"answer":"ok"}` },
+	}
+	srv := fake.server(t)
+	defer srv.Close()
+
+	cfg := config.Config{
+		Home:        t.TempDir(),
+		Endpoint:    srv.URL,
+		Model:       "workhorse",
+		AgentModel:  agentTestSeat,
+		FleetNodeID: "node-comp",
+		TierProfile: "ampere-2x16",
+		Temperature: 0.1,
+		Layers: []config.LayerSpec{
+			{
+				Name:    placement.LayerPair,
+				Tier:    "ampere-2x16",
+				Devices: []string{"0", "1"},
+				Seats: []config.LayerSeat{
+					{Role: placement.RoleAgent, Model: agentTestSeat, Device: "0,1", CtxTokens: 262144, MaxInflight: 2},
+				},
+			},
+			{
+				Name:    placement.LayerSingle,
+				Tier:    "ampere-16",
+				Devices: []string{"1"},
+				Seats: []config.LayerSeat{
+					{Role: placement.RoleAgent, Model: singleSeat, Device: "1", CtxTokens: 131072, MaxInflight: 2},
+				},
+			},
+		},
+	}
+	if err := cfg.ValidateLayers(); err != nil {
+		t.Fatalf("layers must validate: %v", err)
+	}
+	p := New(cfg, llamaclient.New(srv.URL, "", cfg.Model, 30*time.Second), nil, nil)
+	p.placementLive = func() placement.Live {
+		return placement.Live{
+			Seat: func(layer, role string) placement.SeatState {
+				if layer == placement.LayerPair && role == placement.RoleAgent {
+					return placement.SeatState{Known: true, Loaded: false}
+				}
+				if layer == placement.LayerSingle && role == placement.RoleAgent {
+					return placement.SeatState{Known: true, Loaded: true, Inflight: 0}
+				}
+				return placement.SeatState{Known: true}
+			},
+			DeviceFree:  func(string) (float64, bool) { return 16, true },
+			DeviceIndex: func(d string) (string, bool) { return d, true },
+			HostFree:    func() (float64, bool) { return 30, true },
+			Presence:    func() placement.Presence { return placement.Presence{Mode: "away", Known: true} },
+		}
+	}
+
+	contract := testContract()
+	contract.Layer = "" // unnamed remote dispatch
+	wire := decodeWire(t, p.Run(context.Background(), agentTestRequest(t, contract)))
+	if wire.Deferred {
+		t.Fatalf("expected warm single reuse, got deferred: %s", wire.Reason)
+	}
+	if wire.Seat != singleSeat {
+		t.Fatalf("wire.Seat = %q, want %q (placed=%+v)", wire.Seat, singleSeat, wire.Placed)
+	}
+	if wire.Placed == nil || wire.Placed.Layer != placement.LayerSingle || wire.Placed.Seat != singleSeat {
+		t.Fatalf("wire.Placed = %+v, want layer=%q seat=%q", wire.Placed, placement.LayerSingle, singleSeat)
+	}
+}
+
+// TestSeatColdLoadAdmissionEvictsIdleOverlappingSiblingSeatWhenHostRAMShort
+// verifies that on a composite host where an idle overlapping sibling agent
+// seat is holding host RAM, SeatColdLoadAdmission unloads that sibling via
+// llama-swap's per-model endpoint so host RAM can recover, while never
+// unloading a busy sibling (Inflight > 0) or calling bulk /unload.
+func TestSeatColdLoadAdmissionEvictsIdleOverlappingSiblingSeatWhenHostRAMShort(t *testing.T) {
+	const (
+		homeSeat    = "pair-agent"
+		siblingSeat = "single-agent"
+	)
+
+	t.Run("idle overlapping sibling is unloaded to free host RAM", func(t *testing.T) {
+		var unloaded atomic.Bool
+		var totalUnloads atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"pair-agent"},{"id":"single-agent"}]}`))
+			case r.URL.Path == "/running":
+				if unloaded.Load() {
+					_, _ = w.Write([]byte(`{"running":[]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"running":[{"model":"single-agent","state":"ready","proxy":"` + srv.URL + `"}]}`))
+				}
+			case r.URL.Path == "/metrics":
+				if strings.Contains(r.Header.Get("Accept"), "text/plain") {
+					_, _ = w.Write([]byte("vllm:num_requests_running{model_name=\"single-agent\"} 0\nvllm:num_requests_waiting{model_name=\"single-agent\"} 0\n"))
+				} else {
+					_, _ = w.Write([]byte(`{"live":{"running":0}}`))
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/models/unload/"+siblingSeat:
+				unloaded.Store(true)
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/unload":
+				totalUnloads.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		restore := gpuprobe.UseHostMemoryReader(func() (gpuprobe.HostMemory, bool) {
+			if unloaded.Load() {
+				return gpuprobe.HostMemory{PhysicalGiB: 30.6, AvailableGiB: 27.0, CommitLimitGiB: 34.6, CommitUsedGiB: 4.0, CommitLimitSoft: true}, true
+			}
+			return gpuprobe.HostMemory{PhysicalGiB: 30.6, AvailableGiB: 12.5, CommitLimitGiB: 34.6, CommitUsedGiB: 18.5, CommitLimitSoft: true}, true
+		})
+		t.Cleanup(restore)
+
+		dir := t.TempDir()
+		cfg := config.Config{
+			Home:                  dir,
+			StateDir:              dir,
+			Endpoint:              srv.URL,
+			AgentModel:            homeSeat,
+			AgentSeatHostRAMGiB:   17.5,
+			GPUHostRAMHeadroomGiB: 5.0,
+			Layers: []config.LayerSpec{
+				{
+					Name: placement.LayerPair,
+					Tier: "ampere-2x16",
+					Seats: []config.LayerSeat{
+						{Role: placement.RoleAgent, Model: homeSeat, Device: "0,1", CtxTokens: 262144, MaxInflight: 2},
+					},
+				},
+				{
+					Name: placement.LayerSingle,
+					Tier: "ampere-16",
+					Seats: []config.LayerSeat{
+						{Role: placement.RoleAgent, Model: siblingSeat, Device: "1", CtxTokens: 131072, MaxInflight: 2},
+					},
+				},
+			},
+		}
+		m, err := gpulease.OpenAt("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		why, _, _ := SeatColdLoadAdmission(context.Background(), cfg, m, homeSeat, 10*time.Second, nil)
+		if why != "" {
+			t.Fatalf("expected admission after idle sibling unload, got refusal: %s", why)
+		}
+		if !unloaded.Load() {
+			t.Fatal("expected per-model unload of idle overlapping sibling seat")
+		}
+		if totalUnloads.Load() != 0 {
+			t.Fatalf("must never call bulk /unload, got %d hits", totalUnloads.Load())
+		}
+	})
+
+	t.Run("busy overlapping sibling is NOT unloaded", func(t *testing.T) {
+		var unloadHits atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"pair-agent"},{"id":"single-agent"}]}`))
+			case r.URL.Path == "/running":
+				_, _ = w.Write([]byte(`{"running":[{"model":"single-agent","state":"ready","proxy":"` + srv.URL + `"}]}`))
+			case r.URL.Path == "/metrics":
+				if strings.Contains(r.Header.Get("Accept"), "text/plain") {
+					_, _ = w.Write([]byte("vllm:num_requests_running{model_name=\"single-agent\"} 1\nvllm:num_requests_waiting{model_name=\"single-agent\"} 0\n"))
+				} else {
+					_, _ = w.Write([]byte(`{"live":{"running":1}}`))
+				}
+			case strings.HasPrefix(r.URL.Path, "/api/models/unload/"):
+				unloadHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		restore := gpuprobe.UseHostMemoryReader(func() (gpuprobe.HostMemory, bool) {
+			return gpuprobe.HostMemory{PhysicalGiB: 30.6, AvailableGiB: 12.5, CommitLimitGiB: 34.6, CommitUsedGiB: 18.5, CommitLimitSoft: true}, true
+		})
+		t.Cleanup(restore)
+
+		dir := t.TempDir()
+		cfg := config.Config{
+			Home:                  dir,
+			StateDir:              dir,
+			Endpoint:              srv.URL,
+			AgentModel:            homeSeat,
+			AgentSeatHostRAMGiB:   17.5,
+			GPUHostRAMHeadroomGiB: 5.0,
+			Layers: []config.LayerSpec{
+				{
+					Name: placement.LayerPair,
+					Tier: "ampere-2x16",
+					Seats: []config.LayerSeat{
+						{Role: placement.RoleAgent, Model: homeSeat, Device: "0,1", CtxTokens: 262144, MaxInflight: 2},
+					},
+				},
+				{
+					Name: placement.LayerSingle,
+					Tier: "ampere-16",
+					Seats: []config.LayerSeat{
+						{Role: placement.RoleAgent, Model: siblingSeat, Device: "1", CtxTokens: 131072, MaxInflight: 2},
+					},
+				},
+			},
+		}
+		m, err := gpulease.OpenAt("", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeroWait := time.Duration(0)
+		why, _, _ := SeatColdLoadAdmission(context.Background(), cfg, m, homeSeat, 2*time.Second, &zeroWait)
+		if why == "" {
+			t.Fatal("expected refusal when host RAM is short and sibling is busy")
+		}
+		if unloadHits.Load() != 0 {
+			t.Fatalf("must not unload busy sibling seat, got %d unload call(s)", unloadHits.Load())
+		}
+	})
 }
