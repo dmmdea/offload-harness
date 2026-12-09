@@ -1109,7 +1109,17 @@ func (r *runner) attempt(ctx context.Context, i int, contract core.AgentContract
 	// advertises a rate for the agent seat alone.
 	runSeat := ""
 	if dec, ok := remoteDecision(st, chosen); ok && !dec.Defer {
-		dispatched.Layer = dec.Layer
+		// Pin dispatched.Layer when the caller named a layer, the table routed
+		// to a non-agent role (e.g. window-overflow long seat), or the table
+		// already chose a non-home fallback layer. When the caller left Layer
+		// unset and the table picked the remote's default home agent seat,
+		// leave dispatched.Layer empty so the remote node runs its own live
+		// placement (warm fallback, heavy utility conflicts, live card leases)
+		// instead of treating the default pick as an explicit pin to home.
+		remLayers, _ := placetable.FromRows(chosen.Layers)
+		if contract.Layer != "" || dec.Role != placetable.RoleAgent || dec.Layer != placetable.AgentHome(remLayers) {
+			dispatched.Layer = dec.Layer
+		}
 		remotePlaced = placedOrNil(dec)
 		runSeat = dec.Seat
 	}
