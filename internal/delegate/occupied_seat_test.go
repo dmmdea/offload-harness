@@ -11,6 +11,7 @@ package delegate
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -352,5 +353,247 @@ func TestRetryNoteNamesTheOccupant(t *testing.T) {
 	busy, note := r.retrySeatBusy(context.Background(), placement{})
 	if !busy || !strings.Contains(note, "would evict the loaded vLLM seat opencode-seat") {
 		t.Fatalf("retrySeatBusy = %v, %q: want busy, naming the occupant", busy, note)
+	}
+}
+
+const compositeOccupiedMatrix = `
+models:
+  triple-seat: {}
+  pair-seat: {}
+  single-seat: {}
+  optin-seat: {}
+  opencode-seat: {}
+  ocr-seat: {}
+matrix:
+  vars:
+    t: triple-seat
+    p: pair-seat
+    s: single-seat
+    i: optin-seat
+    o: opencode-seat
+    c: ocr-seat
+  sets:
+    interactive: "(t | p | s | i | o | c)"
+`
+
+func compositeSwap(t *testing.T, running string, starting bool, inflight int) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/running", func(w http.ResponseWriter, r *http.Request) {
+		if running == "" {
+			_, _ = w.Write([]byte(`{"running":[]}`))
+			return
+		}
+		state := "ready"
+		if starting {
+			state = "starting"
+		}
+		_, _ = w.Write([]byte(`{"running":[{"model":"` + running + `","state":"` + state + `","proxy":"http://` + r.Host + `/direct/` + running + `"}]}`))
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"object":"list","data":[` +
+			`{"id":"triple-seat","object":"model"},` +
+			`{"id":"pair-seat","object":"model"},` +
+			`{"id":"single-seat","object":"model"},` +
+			`{"id":"optin-seat","object":"model"},` +
+			`{"id":"opencode-seat","object":"model"},` +
+			`{"id":"ocr-seat","object":"model"}]}`))
+	})
+	mux.HandleFunc("/direct/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/metrics") {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, "vllm:num_requests_running{engine=\"0\"} %d\nvllm:num_requests_waiting{engine=\"0\"} 0.0\n", inflight)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func compositeOccupiedCfg(t *testing.T, endpoint string) config.Config {
+	t.Helper()
+	cfg := testCfg(t)
+	cfg.Endpoint = endpoint
+	cfg.AgentModel = "triple-seat"
+	cfg.VisionModel = "triple-seat"
+	cfg.FleetMaxConcurrentJobs = 4
+	cfg.StrataSeats = []string{"triple-seat", "pair-seat", "single-seat", "optin-seat"}
+	cfg.VLLMSeats = []string{"opencode-seat"}
+	cfg.Layers = []config.LayerSpec{
+		{
+			Name: "triple", Tier: "composite-3x",
+			Seats: []config.LayerSeat{
+				{Role: "agent", Model: "triple-seat", Device: "0,1,2", CtxTokens: 131072, MaxInflight: 3},
+				{Role: "vision", Model: "triple-seat", Device: "0,1,2", CtxTokens: 131072},
+			},
+		},
+		{
+			Name: "pair", Tier: "composite-2x",
+			Seats: []config.LayerSeat{
+				{Role: "agent", Model: "pair-seat", Device: "0,1", CtxTokens: 131072, MaxInflight: 2},
+				{Role: "vision", Model: "pair-seat", Device: "0,1", CtxTokens: 131072},
+			},
+		},
+		{
+			Name: "single", Tier: "composite-1x",
+			Seats: []config.LayerSeat{
+				{Role: "agent", Model: "single-seat", Device: "0", CtxTokens: 65536, MaxInflight: 1},
+				{Role: "vision", Model: "single-seat", Device: "0", CtxTokens: 65536},
+			},
+		},
+		{
+			Name: "alt", Tier: "composite-optin", OptIn: true,
+			Seats: []config.LayerSeat{
+				{Role: "agent", Model: "optin-seat", Device: "0", CtxTokens: 65536, MaxInflight: 1},
+				{Role: "vision", Model: "optin-seat", Device: "0", CtxTokens: 65536},
+			},
+		},
+	}
+	path := filepath.Join(t.TempDir(), "llama-swap.yaml")
+	if err := os.WriteFile(path, []byte(compositeOccupiedMatrix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ServingConfigPath = path
+	return cfg
+}
+
+// TestCompositeProbeLocalBusyReusesWarmSiblingAndProtectsOthers pins the
+// composite-node local busy probe: a warm active sibling layer (pair or single)
+// is probed directly for its own load instead of triggering an occupied lockout,
+// while a saturated sibling, external seat (opencode), or opt-in layer seat
+// remains protected.
+func TestCompositeProbeLocalBusyReusesWarmSiblingAndProtectsOthers(t *testing.T) {
+	ctx := context.Background()
+
+	// Warm idle pair sibling: probe reads idle (no occupiedBy lockout).
+	idleR := &runner{cfg: compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 0))}
+	idleRd := idleR.probeLocalBusy(ctx)
+	if idleRd.busy || idleRd.occupiedBy != "" || idleRd.inflight != 0 || idleRd.unknown {
+		t.Fatalf("warm idle pair sibling: want idle reading, got %+v", idleRd)
+	}
+	if idleR.noFreeSlot(idleRd) {
+		t.Fatalf("warm idle pair sibling: noFreeSlot must be false, got true (%+v)", idleRd)
+	}
+
+	// Warm active unsaturated pair sibling (1/2 in flight): reports 1 in flight,
+	// not occupied, and still has a free slot.
+	unsatR := &runner{cfg: compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 1))}
+	unsatRd := unsatR.probeLocalBusy(ctx)
+	if !unsatRd.busy || unsatRd.inflight != 1 || unsatRd.occupiedBy != "" || unsatRd.loading {
+		t.Fatalf("warm unsaturated pair sibling (1/2): want busy=true inflight=1 occupiedBy='', got %+v", unsatRd)
+	}
+	if unsatR.noFreeSlot(unsatRd) {
+		t.Fatalf("warm unsaturated pair sibling (1/2, cap 4): noFreeSlot must be false, got true (%+v)", unsatRd)
+	}
+
+	// Warm saturated pair sibling (2/2 in flight, MaxInflight=2): warmFallback
+	// would skip it and try to load triple, so probe keeps occupiedBy protection.
+	satR := &runner{cfg: compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 2))}
+	satRd := satR.probeLocalBusy(ctx)
+	if !satRd.busy || satRd.inflight != 2 || satRd.occupiedBy != "pair-seat" {
+		t.Fatalf("warm saturated pair sibling (2/2): want busy=true inflight=2 occupiedBy=pair-seat, got %+v", satRd)
+	}
+	if !satR.noFreeSlot(satRd) {
+		t.Fatalf("warm saturated pair sibling: noFreeSlot must be true (%+v)", satRd)
+	}
+
+	// Warm starting sibling: reads loading=true (no occupiedBy, still busy).
+	loadR := &runner{cfg: compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", true, 0))}
+	loadRd := loadR.probeLocalBusy(ctx)
+	if !loadRd.busy || !loadRd.loading || loadRd.occupiedBy != "" {
+		t.Fatalf("starting pair sibling: want busy=true loading=true occupiedBy='', got %+v", loadRd)
+	}
+	if !loadR.noFreeSlot(loadRd) {
+		t.Fatalf("starting pair sibling: noFreeSlot must be true (%+v)", loadRd)
+	}
+
+	// External opencode seat and opt-in layer seat stay protected as occupiedBy.
+	for _, seat := range []string{"opencode-seat", "optin-seat"} {
+		r := &runner{cfg: compositeOccupiedCfg(t, compositeSwap(t, seat, false, 0))}
+		rd := r.probeLocalBusy(ctx)
+		if !rd.busy || rd.occupiedBy != seat {
+			t.Fatalf("non-reusable seat %s: want busy=true occupiedBy=%s, got %+v", seat, seat, rd)
+		}
+	}
+}
+
+// TestCompositeRunAutoReusesWarmSiblingLocally verifies the end-to-end auto
+// route deal on a composite box: an idle warm pair sibling runs locally instead
+// of spilling to a remote with "local seat occupied", while a saturated single
+// sibling or an external opencode seat still spills cleanly to the idle remote.
+func TestCompositeRunAutoReusesWarmSiblingLocally(t *testing.T) {
+	compressPolls(t, 10*time.Millisecond, 2*time.Second)
+
+	// 1. Warm idle pair sibling -> runs locally (0 remote dispatches).
+	remote1, url1 := eligibleNode(t, "node-a", "must not spill")
+	cfg1 := compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 0))
+	var local1 atomic.Int64
+	_, sum1, err := Run(context.Background(), cfg1, passingLocal(&local1), contracts(1), "auto", []string{url1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum1.Succeeded != 1 || local1.Load() != 1 || remote1.dispatches.Load() != 0 {
+		t.Fatalf("warm idle pair sibling: summary=%+v local=%d remote=%d, want local=1 remote=0", sum1, local1.Load(), remote1.dispatches.Load())
+	}
+
+	// 2. Warm saturated single sibling (1/1 in flight, even with cap 4) -> spills to idle remote.
+	remote2, url2 := eligibleNode(t, "node-b", "zorblax from B")
+	cfg2 := compositeOccupiedCfg(t, compositeSwap(t, "single-seat", false, 1))
+	var local2 atomic.Int64
+	_, sum2, err := Run(context.Background(), cfg2, passingLocal(&local2), contracts(1), "auto", []string{url2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum2.Succeeded != 1 || local2.Load() != 0 || remote2.dispatches.Load() != 1 {
+		t.Fatalf("warm saturated single sibling: summary=%+v local=%d remote=%d, want local=0 remote=1", sum2, local2.Load(), remote2.dispatches.Load())
+	}
+
+	// 3. External opencode seat -> still protected and spills to idle remote.
+	remote3, url3 := eligibleNode(t, "node-c", "zorblax from C")
+	cfg3 := compositeOccupiedCfg(t, compositeSwap(t, "opencode-seat", false, 0))
+	var local3 atomic.Int64
+	res3, sum3, err := Run(context.Background(), cfg3, passingLocal(&local3), contracts(1), "auto", []string{url3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum3.Succeeded != 1 || local3.Load() != 0 || remote3.dispatches.Load() != 1 {
+		t.Fatalf("external opencode seat: summary=%+v local=%d remote=%d, want local=0 remote=1", sum3, local3.Load(), remote3.dispatches.Load())
+	}
+	if !strings.Contains(res3[0].PlacementReason, "would evict the loaded vLLM seat opencode-seat") {
+		t.Fatalf("external opencode seat: placement reason %q must name opencode-seat", res3[0].PlacementReason)
+	}
+}
+
+// TestCompositeLocalSeatBusyVisionReusesWarmSibling pins the vision lane's
+// LocalSeatBusy reading on a composite box: warm sibling RoleVision seats are
+// probed directly (idle -> Busy=false, 1 in flight -> "1 in flight", starting
+// -> loading), while external seats, opt-in layers, and a dedicated ocr_model
+// stay protected against eviction.
+func TestCompositeLocalSeatBusyVisionReusesWarmSibling(t *testing.T) {
+	ctx := context.Background()
+
+	if got := LocalSeatBusy(ctx, compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 0)), "triple-seat", "vision seat"); got.Busy || got.Why != "" {
+		t.Fatalf("warm idle vision sibling: got %+v, want idle", got)
+	}
+	if got := LocalSeatBusy(ctx, compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 1)), "triple-seat", "vision seat"); !got.Busy || got.Why != "1 in flight" {
+		t.Fatalf("warm busy vision sibling: got %+v, want busy 1 in flight", got)
+	}
+	if got := LocalSeatBusy(ctx, compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", true, 0)), "triple-seat", "vision seat"); !got.Busy || got.Why != "a load or unload is in progress" {
+		t.Fatalf("starting vision sibling: got %+v, want busy loading", got)
+	}
+	for _, seat := range []string{"opencode-seat", "optin-seat"} {
+		got := LocalSeatBusy(ctx, compositeOccupiedCfg(t, compositeSwap(t, seat, false, 0)), "triple-seat", "vision seat")
+		if !got.Busy || !strings.Contains(got.Why, "loading it would evict the loaded vLLM seat "+seat) {
+			t.Fatalf("non-reusable seat %s: got %+v, want eviction warning", seat, got)
+		}
+	}
+
+	// Dedicated ocr_model distinct from vision_model cannot reuse a RoleVision
+	// sibling (pipeline pins OCR to ocr_model), so loading it would evict pair-seat.
+	ocrCfg := compositeOccupiedCfg(t, compositeSwap(t, "pair-seat", false, 0))
+	ocrCfg.OCRModel = "ocr-seat"
+	if got := LocalSeatBusy(ctx, ocrCfg, "ocr-seat", "vision seat"); !got.Busy || !strings.Contains(got.Why, "loading it would evict the loaded vLLM seat pair-seat") {
+		t.Fatalf("dedicated ocr_model with warm pair-seat: got %+v, want eviction warning", got)
 	}
 }

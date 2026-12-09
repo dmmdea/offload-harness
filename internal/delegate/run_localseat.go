@@ -479,7 +479,39 @@ func probeSeatBusy(ctx context.Context, cfg config.Config, seat, what string, gu
 		// open, as the probe always has); a serving config it cannot read makes it
 		// protect whatever vLLM seat is loaded, which only sends the work to the fleet.
 		if v := guard(pctx, seat); v.Protect && v.Seat != "" {
-			return busyReading{busy: true, occupiedBy: v.Seat, note: "local seat not loaded; " + v.Reason}
+			if sib, other, ok := reusableLayerSibling(cfg, seat, what, v); ok {
+				sibRd, sibErr := seatload.Inflight(pctx, localBusyClient, endpoint, sib.Model)
+				if sibErr != nil {
+					log.Printf("delegate: local seat busy probe of warm sibling %s/%s failed; dealing the local slot as idle: %v", endpoint, sib.Model, sibErr)
+					return busyReading{note: "warm layer seat " + sib.Model + " busy probe failed: " + sibErr.Error(), unknown: true}
+				}
+				if sibRd.Starting {
+					return busyReading{busy: true, loading: true, note: "local layer seat " + sib.Model + " " + strings.TrimPrefix(sibRd.Source, "running-state:") + " (a load is in progress)"}
+				}
+				if sibRd.Loaded {
+					// When a warm agent sibling has reached its own MaxInflight ceiling,
+					// placement.Decide's warmFallback skips it and falls through to the home
+					// seat, which would evict the busy sibling (or another co-resident seat).
+					// Keep seatguard's occupied verdict in that case so auto/spread overflows
+					// to an idle remote or waits in line instead of evicting an active seat.
+					if what == "agent seat" && sib.MaxInflight > 0 && sibRd.Inflight >= sib.MaxInflight {
+						occ := sib.Model
+						if other != "" {
+							occ = other
+						}
+						return busyReading{busy: true, inflight: sibRd.Inflight, occupiedBy: occ, note: fmt.Sprintf("warm layer seat %s saturated (%d/%d in flight); %s", sib.Model, sibRd.Inflight, sib.MaxInflight, v.Reason)}
+					}
+					return busyReading{busy: sibRd.Inflight > 0, inflight: sibRd.Inflight, note: "warm layer seat " + sib.Model + " (" + sibRd.Source + ")"}
+				}
+				// The sibling is no longer listed in /running (e.g. it finished unloading
+				// after seatguard's cached snapshot). Keep protecting any other non-reusable
+				// seat named by the guard; otherwise fall through to the unloaded checks.
+				if other != "" {
+					return busyReading{busy: true, occupiedBy: other, note: "local seat not loaded; " + v.Reason}
+				}
+			} else {
+				return busyReading{busy: true, occupiedBy: v.Seat, note: "local seat not loaded; " + v.Reason}
+			}
 		}
 		if rd.Ambiguous {
 			// Degraded read: the roster could not resolve the seat and /running
@@ -503,6 +535,95 @@ func probeSeatBusy(ctx context.Context, cfg config.Config, seat, what string, gu
 		return busyReading{busy: true, loading: true, note: "local seat " + strings.TrimPrefix(rd.Source, "running-state:") + " (a load is in progress)"}
 	}
 	return busyReading{busy: rd.Inflight > 0, inflight: rd.Inflight, note: rd.Source}
+}
+
+// reusableLayerSibling reports whether one of the protected seats in v is a
+// declared sibling layer seat that this composite box's own placement table
+// (placement.Decide's warmFallback for agent contracts, or placement.ClassVision
+// for multimodal calls) will reuse in place without evicting it.
+//
+// External seats (such as an operator's interactive seat), non-layer seats,
+// dedicated OCR seats, and opt-in or dormant layers are never returned here, so
+// seatguard keeps protecting them from eviction. otherProtected names the first
+// non-reusable protected seat in v (if any), so a stale or co-resident verdict
+// still protects external occupants.
+func reusableLayerSibling(cfg config.Config, seat, what string, v seatguard.Verdict) (sib config.LayerSeat, otherProtected string, ok bool) {
+	cands := reusableLayerCandidates(cfg, seat, what)
+	if len(cands) < 2 {
+		return config.LayerSeat{}, "", false
+	}
+	protected := v.Seats
+	if len(protected) == 0 && v.Seat != "" {
+		protected = []string{v.Seat}
+	}
+	for _, occ := range protected {
+		occ = strings.TrimSpace(occ)
+		if occ == "" {
+			continue
+		}
+		matched := false
+		for _, c := range cands {
+			if strings.EqualFold(c.Model, occ) {
+				if !ok {
+					sib, ok = c, true
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && otherProtected == "" {
+			otherProtected = occ
+		}
+	}
+	return sib, otherProtected, ok
+}
+
+// reusableLayerCandidates lists the active declared layer seats eligible for
+// in-place reuse by the role named in what, matching placement.AgentChain (for
+// "agent seat") and pipeline.resolveVisionRoute / placement.ClassVision (for
+// "vision seat").
+func reusableLayerCandidates(cfg config.Config, seat, what string) []config.LayerSeat {
+	if !cfg.Composite() {
+		return nil
+	}
+	switch what {
+	case "agent seat":
+		chain := placetable.AgentChain(cfg.Layers, "", 0)
+		if len(chain) < 2 {
+			return nil
+		}
+		out := make([]config.LayerSeat, 0, len(chain))
+		for _, c := range chain {
+			out = append(out, c.Seat)
+		}
+		return out
+	case "vision seat":
+		if ocr := strings.TrimSpace(cfg.OCRModel); ocr != "" && strings.EqualFold(seat, ocr) && !strings.EqualFold(seat, strings.TrimSpace(cfg.VisionModel)) {
+			return nil
+		}
+		var out []config.LayerSeat
+		var matchSeat bool
+		for _, l := range cfg.Layers {
+			if l.OptIn || l.Dormant {
+				continue
+			}
+			for _, s := range l.Seats {
+				if s.Role == placetable.RoleVision && strings.TrimSpace(s.Model) != "" {
+					out = append(out, s)
+					if strings.EqualFold(s.Model, seat) {
+						matchSeat = true
+					}
+					break
+				}
+			}
+		}
+		if len(out) < 2 || (!matchSeat && !strings.EqualFold(seat, strings.TrimSpace(cfg.VisionModel))) {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 // seatNeed is the host need of a cold load of the box's agent seat, as the seat's door reads it. hostneed.SeatNeed (the config's
