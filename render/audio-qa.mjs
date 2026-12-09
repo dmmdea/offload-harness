@@ -50,12 +50,22 @@ import { existsSync } from "node:fs";
 // (probed by actually spawning it — a bare existsSync can't see PATH
 // resolution). Returns "" only when nothing at all resolves, never throws — the
 // caller now treats "" as fatal (see assertFfmpegAvailable), not as "skip".
+function isWinGetPath(p) {
+  const norm = String(p).replace(/\\/g, "/").toLowerCase();
+  return (
+    norm.includes("/winget/links/") ||
+    norm.includes("/winget/packages/") ||
+    norm.includes("/winget/portable/")
+  );
+}
+
 export function resolveFfmpeg(env = process.env) {
   const explicit = env.FFMPEG_PATH;
   if (explicit) {
     if (existsSync(explicit)) return explicit;
     const probe = spawnSync(explicit, ["-version"], { stdio: "ignore", windowsHide: true });
-    return probe.error ? "" : explicit;
+    if (!probe.error) return explicit;
+    if (!isWinGetPath(explicit)) return "";
   }
   const probe = spawnSync("ffmpeg", ["-version"], { stdio: "ignore", windowsHide: true });
   return probe.error ? "" : "ffmpeg";

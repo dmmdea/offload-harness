@@ -1795,9 +1795,11 @@ change fixes this" conclusion held only while duration itself was held fixed.
    verdict.
 
 ffmpeg/ffprobe are resolved via `$FFMPEG_PATH` (threaded from `Pipeline.genEnv()` — the same
-per-machine `ffmpeg_path` config `internal/audioio` already uses for transcribe), which resolves a
-bare name (the shipped `ffmpeg_path` default) through PATH via `internal/mediaops.ResolveBinary`
-before threading it, then a PATH probe fallback on the JS side. **Either missing is now a fatal,
+per-machine `ffmpeg_path` config `internal/audioio` and `internal/videoio` use for transcribe and
+video watching), which resolves a bare name (the shipped `ffmpeg_path` default) through PATH — and
+recovers a stale Windows WinGet path (`WinGet/Links`, `WinGet/Packages`, `WinGet/Portable`) via PATH
+or the sibling `WinGet/Packages` tree — via `internal/mediaops.ResolveBinary` before threading it,
+then a PATH probe fallback on the JS side. **Either missing is now a fatal,
 typed `FFMPEG_UNAVAILABLE` error raised by `main()` before the GPU lock or ComfyUI are ever touched
 (F-38, 2026-09-24), not a silent skip** — the pre-fix behavior (degrade to a no-op skip and ship the
 raw, unverified render) let the gate go silently inert fleet-wide on every node that never set an
@@ -2867,7 +2869,7 @@ operating system:
 | Render script (`render/*.mjs`) | relative → against the **executable's** dir | `gpugen.ResolveScript` / `ResolveScriptIn` |
 | ComfyUI venv python | `COMFY_PY`, else `.venv/Scripts/python.exe`, `venv/Scripts/python.exe`, `python_embeded/python.exe`, `.venv/bin/python`, `venv/bin/python`, else `python` (Windows) / `python3` | `render/comfy-lifecycle.mjs` `resolveComfyPy`, shared with `comfy-run-graph.mjs` |
 | ComfyUI install dir | `COMFY_DIR` / `comfy_dir`, else `C:/ComfyUI` on Windows and **unbound** elsewhere | `config.DefaultComfyDir` + `resolveComfyDir` |
-| Executable binding (`node_path`, `ffmpeg_path`, `sdcpp_bin`) | stat when it is a path, PATH lookup when it is a bare name | `mediacap.binaryPresent` |
+| Executable binding (`node_path`, `ffmpeg_path`, `sdcpp_bin`) | stat when it is a path, PATH lookup when it is a bare name, and PATH / `WinGet/Packages` fallback when a Windows WinGet path (`WinGet/Links`, `WinGet/Packages`, `WinGet/Portable`) goes stale after an upgrade | `mediaops.ResolveBinary` (`mediacap.binaryPresent`, `audioio`, `videoio`) |
 
 Windows candidates are probed **first**, so Windows resolution is byte-identical to what it always
 was. This exists because it was not always so: the venv probe was Windows-only and `comfy_dir`

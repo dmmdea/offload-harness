@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/dmmdea/offload-harness/internal/mediaops"
 	"github.com/dmmdea/offload-harness/internal/winexec"
 )
 
@@ -66,15 +67,26 @@ func buildFFmpegArgs(in, out string) []string {
 	}
 }
 
+// resolveFFmpeg resolves the configured ffmpeg binding through mediaops.ResolveBinary
+// (handling bare names on PATH and stale WinGet paths) while preserving an explicit
+// missing non-WinGet path so exec fails cleanly with ErrFFmpegUnavailable.
+func resolveFFmpeg(ffmpegPath string) string {
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	if resolved, ok := mediaops.ResolveBinary(ffmpegPath); ok {
+		return resolved
+	}
+	return ffmpegPath
+}
+
 // ConvertToWav16k transcodes audioPath to a 16 kHz mono PCM WAV in a fresh temp
 // dir and returns the wav path plus a cleanup func that removes the temp dir.
 // ffmpegPath is the ffmpeg executable ("" => "ffmpeg"). The caller MUST defer
 // cleanup() (it is also safe to call twice). A missing input or an ffmpeg
 // failure returns an error and leaves nothing behind.
 func ConvertToWav16k(audioPath, ffmpegPath string) (string, func(), error) {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
+	ffmpegPath = resolveFFmpeg(ffmpegPath)
 	if _, err := os.Stat(audioPath); err != nil {
 		return "", nil, fmt.Errorf("audioio: audio %q: %w", audioPath, err)
 	}
@@ -122,9 +134,7 @@ func buildOpusArgs(in, out string) []string {
 // executable ("" => "ffmpeg"). A missing input or an ffmpeg failure (a build without libopus
 // included) returns an error and leaves nothing behind; the caller may then send the original file.
 func ConvertToOpus16k(audioPath, ffmpegPath string) (string, func(), error) {
-	if ffmpegPath == "" {
-		ffmpegPath = "ffmpeg"
-	}
+	ffmpegPath = resolveFFmpeg(ffmpegPath)
 	if _, err := os.Stat(audioPath); err != nil {
 		return "", nil, fmt.Errorf("audioio: audio %q: %w", audioPath, err)
 	}

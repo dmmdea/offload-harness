@@ -18,6 +18,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/config"
 	"github.com/dmmdea/offload-harness/internal/core"
 	"github.com/dmmdea/offload-harness/internal/gpugen"
+	"github.com/dmmdea/offload-harness/internal/mediaops"
 )
 
 // compose_video (ADR 0059): HyperFrames renders an HTML/CSS composition to video with
@@ -358,11 +359,15 @@ func (p *Pipeline) runComposeVideo(ctx context.Context, req core.Request, meta c
 		}
 		out = filepath.Join(p.cfg.MediaDir, name+composeExt(creq.Format))
 	}
+	ffmpegBin := p.cfg.FFmpegPath
+	if resolved, ok := mediaops.ResolveBinary(ffmpegBin); ok {
+		ffmpegBin = resolved
+	}
 	resultPath := filepath.Join(reqDir, "result.json")
 	args := []string{"render",
 		"--hyperframes-dir", p.cfg.HyperframesDir,
 		"--browser", p.cfg.HyperframesBrowserPath,
-		"--ffmpeg", p.cfg.FFmpegPath,
+		"--ffmpeg", ffmpegBin,
 		"--cache-dir", cacheDir,
 		"--out", out,
 		"--result", resultPath,

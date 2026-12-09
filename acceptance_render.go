@@ -576,7 +576,11 @@ func newRenderEnv(cfg config.Config, src config.Source, routes []mediacap.Route,
 		}
 	}
 	e.ffmpeg, _ = mediaops.ResolveBinary(cfg.FFmpegPath)
-	if p, ok := mediaops.ResolveBinary(videoio.ProbePath(cfg.FFmpegPath)); ok {
+	probeCand := cfg.FFmpegPath
+	if e.ffmpeg != "" {
+		probeCand = e.ffmpeg
+	}
+	if p, ok := mediaops.ResolveBinary(videoio.ProbePath(probeCand)); ok {
 		e.ffprobe = p
 	} else if p, ok := mediaops.ResolveBinary("ffprobe"); ok {
 		e.ffprobe = p
