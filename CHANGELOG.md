@@ -7,6 +7,13 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.250.3] - 2026-12-09 - Reuse warm composite sibling seats in local busy probe
+
+### Reuse warm composite sibling seats in local seat busy probe
+
+- **Composite local busy probe (`internal/delegate`)**: When a composite box's home agent or vision seat is unloaded and `seatguard` reports that loading it would evict a declared active sibling layer seat (one `placement.Decide`'s `warmFallback` or `ClassVision` will reuse in place), `probeSeatBusy` now probes that warm sibling directly for its own in-flight/starting state instead of marking the local box occupied.
+- **Safety boundaries preserved**: External seats (such as an operator's interactive seat), opt-in or dormant layers, dedicated `ocr_model` seats distinct from `vision_model`, and warm agent siblings that have reached their own `max_inflight` ceiling continue to report as occupied so `route=auto`/`route=spread` spill to idle remotes or wait in line instead of evicting an active seat.
+
 ## [0.250.2] - 2026-12-09 - Composite node dynamic placement, idle sibling eviction, and Strata Prometheus metrics
 
 ### Run live dynamic placement, idle sibling eviction, and Strata Prometheus metrics on composite nodes
