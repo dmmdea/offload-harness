@@ -113,11 +113,13 @@ type SeatWatcher struct {
 }
 
 // NewSeatWatcher builds a watcher over the llama-swap cfg.Endpoint names.
+// Both vLLM and Strata seats expose vllm:num_requests_running / waiting on
+// their /metrics endpoint (Strata when Accept asks for text/plain or OpenMetrics).
 func NewSeatWatcher(em *Emitter, cfg config.Config) *SeatWatcher {
 	return &SeatWatcher{
 		em:          em,
 		swapBase:    swapclient.BaseURL(cfg.Endpoint),
-		vllmSeats:   append([]string(nil), cfg.VLLMSeats...),
+		vllmSeats:   watchedSeats(cfg),
 		interval:    seatPollInterval,
 		client:      &http.Client{Timeout: seatHTTPTimeout, Transport: netguard.SafeTransport(nil)},
 		harness:     seatinflight.CountLive,
@@ -125,6 +127,24 @@ func NewSeatWatcher(em *Emitter, cfg config.Config) *SeatWatcher {
 		now:         time.Now,
 		seats:       map[string]*seatState{},
 	}
+}
+
+// watchedSeats returns the deduplicated union of cfg.VLLMSeats and cfg.StrataSeats.
+func watchedSeats(cfg config.Config) []string {
+	out := make([]string, 0, len(cfg.VLLMSeats)+len(cfg.StrataSeats))
+	seen := make(map[string]bool, len(cfg.VLLMSeats)+len(cfg.StrataSeats))
+	for _, list := range [][]string{cfg.VLLMSeats, cfg.StrataSeats} {
+		for _, s := range list {
+			s = strings.TrimSpace(s)
+			k := strings.ToLower(s)
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Run polls until ctx ends, then closes every open card and waits for the
@@ -331,6 +351,10 @@ func (w *SeatWatcher) readRunning(ctx context.Context) ([]runningSeat, error) {
 	return out, nil
 }
 
+// prometheusAccept requests Prometheus text exposition on GET /metrics so
+// dual-format engines like Strata emit vLLM-compatible gauges instead of JSON.
+const prometheusAccept = "text/plain; version=0.0.4; charset=utf-8, application/openmetrics-text; version=1.0.0; q=0.5, */*; q=0.1"
+
 // readLoad is the seat's live request count: running plus waiting, read at
 // the seat's own address (proxy, from /running) — never via /upstream, which
 // would reset the seat's idle unload timer on every poll. ok is false when the
@@ -340,7 +364,7 @@ func (w *SeatWatcher) readLoad(ctx context.Context, proxy string) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	body, err := w.get(ctx, seatBase+"/metrics")
+	body, err := w.get(ctx, seatBase+"/metrics", prometheusAccept)
 	if err != nil {
 		return 0, false
 	}
@@ -447,12 +471,15 @@ func (w *SeatWatcher) lastRoster() (swapclient.Roster, bool) {
 	return w.roster, w.rosterOK
 }
 
-func (w *SeatWatcher) get(ctx context.Context, u string) ([]byte, error) {
+func (w *SeatWatcher) get(ctx context.Context, u string, accept ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, seatHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
+	}
+	if len(accept) > 0 && accept[0] != "" {
+		req.Header.Set("Accept", accept[0])
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {
@@ -467,5 +494,5 @@ func (w *SeatWatcher) get(ctx context.Context, u string) ([]byte, error) {
 
 // LogSeatWatch prints the one startup line fleet-serve shows when it is on.
 func LogSeatWatch(cfg config.Config) {
-	log.Printf("fleet-serve: PAIR seat activity on (vLLM seats %v behind %s; direct traffic only — the harness's own requests are subtracted)", cfg.VLLMSeats, swapclient.BaseURL(cfg.Endpoint))
+	log.Printf("fleet-serve: PAIR seat activity on (seats %v behind %s; direct traffic only — the harness's own requests are subtracted)", watchedSeats(cfg), swapclient.BaseURL(cfg.Endpoint))
 }

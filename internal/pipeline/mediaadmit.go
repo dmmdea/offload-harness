@@ -1281,14 +1281,16 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 		if !d.defers {
 			unload = p.unloadEnv(ctx, ids, cards)
 		}
+		clearing := p.clearingNames(ctx, unload)
 		return gpulease.Options{Reason: reason, Origin: "pipeline", TTL: ttl, Devices: ids, ResumeToken: tokenID,
-			Clearing:   p.clearingNames(ctx, unload),
+			Draining: len(clearing) > 0, Clearing: clearing,
 			HostRAMGiB: d.gate(), HostRAMWaitGiB: d.later(), HostRAMCommitGiB: d.gateCommit(), HostRAMWaitCommitGiB: d.laterCommit()}
 	}
 	// tokenOptsFor is optsFor for an answer that leaves a place in line: the place keeps the DECLARED figure, so it still reads
 	// as waiting only on host RAM for the callers behind it.
 	tokenOptsFor := func(ids []string) gpulease.Options {
 		o := optsFor(ids)
+		o.Draining, o.Clearing = false, nil
 		o.HostRAMGiB, o.HostRAMWaitGiB = deferralFor(ids).declared, 0
 		o.HostRAMCommitGiB, o.HostRAMWaitCommitGiB = deferralFor(ids).commit, 0
 		return o
@@ -1434,7 +1436,7 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 					lease, err := m.Acquire(gpulease.ClassMedia, try)
 					if err == nil {
 						stopKeep()
-						return p.grantCards(ctx, m, lease, ids, plan, cards, tokenID, deferralFor(ids), need.declaresHostRAM(), start, refuseFor(ids))
+						return p.grantCards(ctx, m, lease, ids, plan, cards, tokenID, deferralFor(ids), need.declaresHostRAM(), start, wait, try.Draining, refuseFor(ids))
 					}
 					mediaSlots.release(ids)
 					var held *gpulease.ErrHeld
@@ -1513,7 +1515,7 @@ func (p *Pipeline) acquireCards(ctx context.Context, m *gpulease.Manager, reason
 			}
 			return mediaGrant{}, err
 		}
-		return p.grantCards(ctx, m, lease, ids, plan, cards, tokenID, deferralFor(ids), need.declaresHostRAM(), start, refuseFor(ids))
+		return p.grantCards(ctx, m, lease, ids, plan, cards, tokenID, deferralFor(ids), need.declaresHostRAM(), start, wait, qo.Draining, refuseFor(ids))
 	}
 }
 
@@ -1646,7 +1648,7 @@ func intersects(a, b []string) bool {
 // (d.defers) clears the models its own unload takes now, under the heartbeat, and asks the host afterwards; when a call does
 // not end in time, or the host never has the room, the lease is released and refuse gives the answer (grantCards then returns no grant).
 func (p *Pipeline) grantCards(ctx context.Context, m *gpulease.Manager, lease *gpulease.Lease, ids []string, plan mediaPlan, cards []gpuprobe.Card, tokenID string,
-	d hostRAMDeferral, declares bool, start time.Time, refuse func(error) error) (mediaGrant, error) {
+	d hostRAMDeferral, declares bool, start time.Time, wait time.Duration, startedDraining bool, refuse func(error) error) (mediaGrant, error) {
 	if tokenID != "" {
 		m.DropToken(tokenID) // the call is served: its place is spent
 	}
@@ -1675,7 +1677,7 @@ func (p *Pipeline) grantCards(ctx context.Context, m *gpulease.Manager, lease *g
 	if !d.defers {
 		unload = p.unloadEnv(ctx, ids, cards)
 	}
-	if err := p.awaitCallsOn(ctx, lease, unload, start); err != nil {
+	if err := p.awaitCallsOn(ctx, lease, unload, start, wait, startedDraining); err != nil {
 		release()
 		return mediaGrant{}, refuse(err)
 	}

@@ -404,9 +404,11 @@ func (p *Pipeline) acquireWholeNodeWith(ctx context.Context, reason string, ttl,
 	}
 	// resume is a place-keeping token (gpulease/tokens.go): only a host that leases cards ever
 	// leaves one, so on any other host it names nothing and the call is what it always was.
+	clearing := p.clearingNames(ctx, d.unload)
+	startedDraining := len(clearing) > 0
 	lease, err := m.Acquire(gpulease.ClassMedia, gpulease.Options{
 		Reason: reason, Origin: "pipeline", TTL: ttl, Wait: remaining, ResumeToken: resume,
-		Clearing:         p.clearingNames(ctx, d.unload),
+		Draining: startedDraining, Clearing: clearing,
 		HostRAMGiB:       d.gate(), HostRAMWaitGiB: d.later(),
 		HostRAMCommitGiB: d.gateCommit(), HostRAMWaitCommitGiB: d.laterCommit(),
 	})
@@ -460,7 +462,7 @@ func (p *Pipeline) acquireWholeNodeWith(ctx context.Context, reason string, ttl,
 		})
 	}
 	slotHeld = false
-	if aerr := p.awaitCallsOn(ctx, lease, d.unload, start); aerr != nil {
+	if aerr := p.awaitCallsOn(ctx, lease, d.unload, start, wait, startedDraining); aerr != nil {
 		// A transcription or a forecast is still running on a model this render unloads: it is not cut, and the cards go back.
 		release()
 		return nil, noop, aerr

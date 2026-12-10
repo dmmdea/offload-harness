@@ -446,3 +446,86 @@ func TestSeatWatcherWithoutAProxyReadsNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestSeatWatcherMonitorsStrataSeatsWithPrometheusAccept verifies that
+// StrataSeats (dual-format /metrics returning JSON unless Accept asks for
+// text/plain or OpenMetrics) are watched by SeatWatcher and report direct traffic.
+func TestSeatWatcherMonitorsStrataSeatsWithPrometheusAccept(t *testing.T) {
+	var sawAccept string
+	var running int
+	var mu sync.Mutex
+
+	seatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		sawAccept = r.Header.Get("Accept")
+		n := running
+		mu.Unlock()
+		if !strings.Contains(sawAccept, "text/plain") && !strings.Contains(sawAccept, "openmetrics") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"num_requests_running":1}`))
+			return
+		}
+		fmt.Fprintf(w, "vllm:num_requests_running{model_name=\"m\"} %d.0\nvllm:num_requests_waiting{model_name=\"m\"} 0.0\n", n)
+	}))
+	t.Cleanup(seatSrv.Close)
+
+	swapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/running" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, `{"running":[{"model":"qwen4-35b-a3b-strata-3card","state":"ready","proxy":%q}]}`, seatSrv.URL)
+	}))
+	t.Cleanup(swapSrv.Close)
+
+	pair := &capture{}
+	pairSrv := httptest.NewServer(http.HandlerFunc(pair.handler))
+	t.Cleanup(pairSrv.Close)
+
+	cfg := config.Config{
+		Endpoint:                swapSrv.URL,
+		StrataSeats:             []string{"qwen4-35b-a3b-strata-3card"},
+		PairSeatActivityEnabled: true,
+		PairWorkloadsEndpoint:   pairSrv.URL,
+	}
+	wc := SeatWatchConfig(cfg)
+	wc.AppDir = writePairAppDir(t)
+	w := NewSeatWatcher(New(wc), cfg)
+	w.harness = func() map[string]int { return map[string]int{} }
+	w.fetchRoster = func(context.Context, string, time.Duration) (swapclient.Roster, error) {
+		return swapclient.NewRoster([]llamaswap.Model{{ID: "qwen4-35b-a3b-strata-3card"}}), nil
+	}
+	clock := time.UnixMilli(2_000_000)
+	w.now = func() time.Time { return clock }
+
+	poll := func() {
+		clock = clock.Add(seatPollInterval)
+		w.Poll(context.Background())
+		w.em.Wait()
+	}
+
+	mu.Lock()
+	running = 1
+	mu.Unlock()
+	poll()
+	poll()
+
+	mu.Lock()
+	gotAccept := sawAccept
+	mu.Unlock()
+	if !strings.Contains(gotAccept, "text/plain") {
+		t.Fatalf("Accept header on Strata /metrics = %q, want text/plain", gotAccept)
+	}
+	if pair.count() != 1 || fmt.Sprint(pair.info(0)["state"]) != "running" || fmt.Sprint(pair.info(0)["model"]) != "qwen4-35b-a3b-strata-3card" {
+		t.Fatalf("expected running PAIR card for Strata seat, got count=%d info=%v", pair.count(), func() any {
+			if pair.count() > 0 {
+				return pair.info(0)
+			}
+			return nil
+		}())
+	}
+}

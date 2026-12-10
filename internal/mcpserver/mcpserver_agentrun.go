@@ -423,21 +423,27 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 	if fence == nil {
 		fence = delegate.ForeignFence
 	}
-	if dir := modelaffinity.GPULeaseDir(); dir != "" {
-		// Narrowed to the cards this seat is pinned to (plan P4), the same read AwaitRunSlot
-		// makes below: a render on another card is not a fence on this seat.
-		lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), model)
-		if fenced, why := fence(lease); fenced {
-			dout := map[string]any{
-				"deferred":    true,
-				"defer_class": string(core.DeferClassCapacity),
-				"reason": fmt.Sprintf("gpu busy: %s; no new run is admitted on this box until it is released (%s)",
-					why, delegate.HolderLine(lease)),
-				"steps": 0,
+	checkForeignFence := func() (map[string]any, bool) {
+		if dir := modelaffinity.GPULeaseDir(); dir != "" {
+			// Narrowed to the cards this seat is pinned to (plan P4), the same read AwaitRunSlot
+			// makes below: a render on another card is not a fence on this seat.
+			lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), model)
+			if fenced, why := fence(lease); fenced {
+				dout := map[string]any{
+					"deferred":    true,
+					"defer_class": string(core.DeferClassCapacity),
+					"reason": fmt.Sprintf("gpu busy: %s; no new run is admitted on this box until it is released (%s)",
+						why, delegate.HolderLine(lease)),
+					"steps": 0,
+				}
+				withPlaced(dout, placed)
+				return dout, true
 			}
-			withPlaced(dout, placed)
-			return deferSized(dout)
 		}
+		return nil, false
+	}
+	if dout, fenced := checkForeignFence(); fenced {
+		return deferSized(dout)
 	}
 	admitStart := time.Now()
 	admitDeadline := admitStart.Add(pipeline.AdmissionBudget(cfg.AgentAdmissionWaitSec))
@@ -493,6 +499,10 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 			return deferSized(dout)
 		}
 		admitDeadline = admitDeadline.Add(time.Since(capStart))
+		if dout, fenced := checkForeignFence(); fenced {
+			withAdmission(dout, cordonWait(), "cordoned while waiting at the seat cap")
+			return deferSized(dout)
+		}
 	}
 	cordon := cordonWait()
 	// ONE admission total for this door, exactly as the delegation door keeps
@@ -544,6 +554,24 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 	// probe after it reads a loaded seat. Without it this door measured ctx_window
 	// 8,192 cold and 114,688 warm minutes apart (2026-09-16: a 222 s vLLM cold
 	// start outlasted the probe). Reported with the wire's own field names.
+	if dir := modelaffinity.GPULeaseDir(); dir != "" {
+		lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), model)
+		if lease.Draining {
+			if fenced, why := fence(lease); fenced {
+				dout := map[string]any{
+					"deferred":    true,
+					"defer_class": string(core.DeferClassCapacity),
+					"reason": fmt.Sprintf("gpu busy: %s; no new run is admitted on this box until it is released (%s)",
+						why, delegate.HolderLine(lease)),
+					"steps": 0,
+				}
+				withAdmission(dout, admitted, preNote)
+				withPlaced(dout, placed)
+				return deferSized(dout)
+			}
+		}
+	}
+	act.Phase(gpuactivity.PhaseColdLoad)
 	coldLoad, warmNote, warmAttempted, warmLoaded := pipeline.WarmSeatOutcome(ctx, cfg.Endpoint, model, time.Until(admitDeadline))
 	admitted += coldLoad
 	admitNote := joinAdmissionNotes(preNote, settleNote, warmNote)

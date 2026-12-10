@@ -47,7 +47,13 @@ func NewClient(baseURL string, timeout time.Duration) *Client {
 	}
 }
 
+const prometheusAccept = "text/plain; version=0.0.4; charset=utf-8, application/openmetrics-text; version=1.0.0; q=0.5, */*; q=0.1"
+
 func (c *Client) do(ctx context.Context, method, path string, params map[string]string) (int, []byte, error) {
+	return c.doAccept(ctx, method, path, params, "application/json")
+}
+
+func (c *Client) doAccept(ctx context.Context, method, path string, params map[string]string, accept string) (int, []byte, error) {
 	u := c.BaseURL + path
 	if len(params) > 0 {
 		q := url.Values{}
@@ -62,7 +68,9 @@ func (c *Client) do(ctx context.Context, method, path string, params map[string]
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("Accept", "application/json")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -345,6 +353,21 @@ func (c *Client) UpstreamModels(ctx context.Context, model string) ([]UpstreamMo
 func (c *Client) UpstreamHealth(ctx context.Context, model string) (int, error) {
 	status, _, err := c.do(ctx, http.MethodGet, "/upstream/"+url.PathEscape(model)+"/health", nil)
 	return status, err
+}
+
+// UpstreamMetrics reads /upstream/{model}/metrics requesting Prometheus text
+// exposition (so dual-format engines like Strata emit Prometheus gauges rather
+// than JSON). Same auto-start caveat as Slots: callers must check /running first.
+func (c *Client) UpstreamMetrics(ctx context.Context, model string) (string, int, error) {
+	path := "/upstream/" + url.PathEscape(model) + "/metrics"
+	status, body, err := c.doAccept(ctx, http.MethodGet, path, nil, prometheusAccept)
+	if err != nil {
+		return "", status, err
+	}
+	if status < 200 || status >= 300 {
+		return "", status, &HTTPError{Status: status, Path: path, Body: truncate(string(body), 200)}
+	}
+	return string(body), status, nil
 }
 
 // UnloadModel unloads one model by CANONICAL id. Returns the HTTP status so a

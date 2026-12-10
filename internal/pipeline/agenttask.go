@@ -340,12 +340,18 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	// The read is narrowed to the cards THIS seat is pinned to (plan P4): a media render on
 	// card 2 is not a fence on a seat that lives on card 0, and AwaitRunSlot below reads
 	// the same narrowed lease, so the pre-check still predicts what the cordon will do.
-	if dir := modelaffinity.GPULeaseDir(); dir != "" {
-		lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), seat)
-		if fenced, why := delegate.ForeignFence(lease); fenced {
-			return deferWire(core.DeferClassCapacity, fmt.Sprintf(
-				"gpu busy: %s; no new run is admitted on this box until it is released (%s)", why, delegate.HolderLine(lease)))
+	checkForeignFence := func() (core.Result, bool) {
+		if dir := modelaffinity.GPULeaseDir(); dir != "" {
+			lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), seat)
+			if fenced, why := delegate.ForeignFence(lease); fenced {
+				return deferWire(core.DeferClassCapacity, fmt.Sprintf(
+					"gpu busy: %s; no new run is admitted on this box until it is released (%s)", why, delegate.HolderLine(lease))), true
+			}
 		}
+		return core.Result{}, false
+	}
+	if res, fenced := checkForeignFence(); fenced {
+		return res
 	}
 	cordonStart := time.Now()
 	if lerr := modelaffinity.AwaitRunSlot(ctx, p.cfg.Endpoint, seat, admissionEnd); lerr != nil {
@@ -375,6 +381,12 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		}
 		seatLineWaited = time.Since(capStart)
 		admissionEnd = admissionEnd.Add(seatLineWaited)
+		// Re-check the foreign fence after waiting in the seat-cap line: a draining
+		// media or text reservation may have started while this run waited in PhaseAdmission.
+		if res, fenced := checkForeignFence(); fenced {
+			admitted = cordonWait(cordonStart)
+			return res
+		}
 	}
 	admitted = cordonWait(cordonStart)
 	// Admission pre-flight (2026-09-02): the wall must not pay for ANOTHER
@@ -434,10 +446,23 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 	// 2026-09-10 under ttl 300), so a 300 s contract could spend most of its
 	// wall before the first token. Warm it here, on the admission budget's
 	// remainder, and start the clock when the seat reads ready.
+	// Final cordon re-check before crossing out of PhaseAdmission into PhaseColdLoad:
+	// a non-draining lease is already held by warmSeatWith's AwaitUpstream fence, whereas
+	// a draining lease lets running work pass blocksLoadOne while cordoning new runs, so
+	// a run still in PhaseAdmission must defer rather than start a cold load onto a draining seat.
+	if dir := modelaffinity.GPULeaseDir(); dir != "" {
+		lease := modelaffinity.ScopeToModel(modelaffinity.InspectLease(dir), seat)
+		if lease.Draining {
+			if fenced, why := delegate.ForeignFence(lease); fenced {
+				return deferWire(core.DeferClassCapacity, fmt.Sprintf(
+					"gpu busy: %s; no new run is admitted on this box until it is released (%s)", why, delegate.HolderLine(lease)))
+			}
+		}
+	}
 	var coldLoad time.Duration // this run's observed cold load, if it waited for one (seat-rates.json)
 	var coldLoadEnd time.Time  // when the seat became ready for this run: a load ends at one instant for everyone waiting on it
 	var coldLoaded bool        // the warm-up ATTEMPTED a load this run (D-118 reads this, never coldLoad > 0: a sub-tick load measures 0)
-	act.Phase("cold-load")
+	act.Phase(gpuactivity.PhaseColdLoad)
 	var warmSt warmStatus
 	warmed, warmNote, warmAttempted, warmLoaded := warmSeatWith(ctx, p.cfg.Endpoint, seat, admissionBudget(p.cfg.AgentAdmissionWaitSec)-(admitted-hostWaited-seatLineWaited), &warmSt)
 	warmEnd := time.Now()

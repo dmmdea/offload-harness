@@ -312,9 +312,31 @@ func planDynamic(need mediaNeed, cards []gpuprobe.Card, busy map[string]bool, di
 	}
 
 	// 4. Scale across 2..N cards (NO hardcoded 2-card or 4-card ceiling!): pick the minimum set covering needGiB.
+	// When the free non-display cards alone cannot cover needGiB (so this call must queue behind
+	// busy cards anyway) and the busy cards alone already cover needGiB with >= 2 cards, select
+	// from busyIDs (in gpu_multicard_order) so the queued waiter waits behind the active multicard
+	// holder instead of claiming a free card and locking out single-card work (such as an agent
+	// fallback seat on GPU 0).
+	selectPool := ranked
+	if len(freeIDs) > 0 && len(busyIDs) >= 2 {
+		freeCap := 0.0
+		for _, id := range freeIDs {
+			freeCap += usableOf(id)
+		}
+		freeCovers := len(freeIDs) >= 2 && (needGiB <= 0 || freeCap >= needGiB)
+		if !freeCovers {
+			busyCap := 0.0
+			for _, id := range busyIDs {
+				busyCap += usableOf(id)
+			}
+			if needGiB <= 0 || busyCap >= needGiB {
+				selectPool = busyIDs
+			}
+		}
+	}
 	var chosen []string
 	accum := 0.0
-	for _, id := range ranked {
+	for _, id := range selectPool {
 		chosen = append(chosen, id)
 		accum += usableOf(id)
 		if len(chosen) >= 2 && (needGiB <= 0 || accum >= needGiB) {

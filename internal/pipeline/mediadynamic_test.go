@@ -76,6 +76,25 @@ func TestPlanDynamicAdaptsToJobSizeAndLiveGPUState(t *testing.T) {
 	if pFloor.displayStorageGiB != 0 || len(pFloor.ids) != 3 {
 		t.Fatalf("DisplayFloorGiB must block display card when free headroom is below floor: ids=%v disp=%.1f", pFloor.ids, pFloor.displayStorageGiB)
 	}
+
+	// 8. Second 2-card job arriving while GPUs 1 & 3 are busy and GPU 0 is free must
+	// queue behind the busy pair [1, 3] instead of claiming free GPU 0 into its waiter.
+	pQueuedPair := planDynamic(mediaNeed{Kind: needDynamic, DynamicModelGiB: 24.0, Order: "GPU-dddd0000,GPU-bbbb0000,GPU-aaaa0000"}, cards, map[string]bool{c1: true, c3: true}, false, 60)
+	if pQueuedPair.dynamicPlacement != config.PlacementAuto || len(pQueuedPair.ids) != 2 {
+		t.Fatalf("queued 2-card job while 1+3 busy: got placement=%q ids=%v, want auto on 2 cards", pQueuedPair.dynamicPlacement, pQueuedPair.ids)
+	}
+	for _, id := range pQueuedPair.ids {
+		if id == c0 {
+			t.Fatalf("queued 2-card job must not claim free GPU 0 (%s) while busy pair [%s %s] already covers 24 GiB; got ids=%v", c0, c1, c3, pQueuedPair.ids)
+		}
+	}
+
+	// 9. Heavy 3-card job (40 GiB) while GPUs 1 & 3 are busy still claims all 3 non-display cards
+	// because busy pair alone (~29.8 GiB) cannot cover 40 GiB.
+	pQueuedTriple := planDynamic(mediaNeed{Kind: needDynamic, DynamicModelGiB: 40.0, Order: "GPU-dddd0000,GPU-bbbb0000,GPU-aaaa0000"}, cards, map[string]bool{c1: true, c3: true}, false, 60)
+	if pQueuedTriple.dynamicPlacement != config.PlacementAuto || len(pQueuedTriple.ids) != 3 {
+		t.Fatalf("heavy 40 GiB job while 1+3 busy must claim all 3 non-display cards, got placement=%q ids=%v", pQueuedTriple.dynamicPlacement, pQueuedTriple.ids)
+	}
 }
 
 func TestEstimateDynamicRouteEditReadsImagesParam(t *testing.T) {

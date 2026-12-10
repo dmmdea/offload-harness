@@ -60,6 +60,36 @@ func LeasesAgainstContract(cfg config.Config, info gpulease.Info, c core.AgentCo
 	return first
 }
 
+// UnheldFallbackAgentSeat reports whether a composite box whose home agent seat's
+// cards are held by a foreign lease in info has an active (non-opt-in, non-dormant)
+// fallback agent seat in AgentChain whose cards are NOT held by any lease in info.
+//
+// Used by delegate.probeSeatBusy/localHostShort and pipeline.SeatColdLoadHostRAMBlocked
+// so a card-scoped media lease on some cards (e.g. GPUs 1 & 3) does not lock the entire
+// composite box out of an unheld fallback agent seat (e.g. GPU 0) when host RAM admits it.
+// Returns (zero, false) on non-composite boxes, when no lease holds the home seat, or
+// when every fallback seat's cards are also held (including whole-node leases and unreadable
+// card tables, which fail closed in ScopeToPins).
+func UnheldFallbackAgentSeat(cfg config.Config, info gpulease.Info) (ChainSeat, bool) {
+	if !cfg.Composite() || !info.Held {
+		return ChainSeat{}, false
+	}
+	chain := AgentChain(cfg.Layers, "", 0)
+	if len(chain) < 2 {
+		return ChainSeat{}, false
+	}
+	home := chain[0]
+	if !modelaffinity.ScopeToPins(info, home.Seat.DeviceList()).Held {
+		return ChainSeat{}, false
+	}
+	for _, c := range chain[1:] {
+		if !modelaffinity.ScopeToPins(info, c.Seat.DeviceList()).Held {
+			return c, true
+		}
+	}
+	return ChainSeat{}, false
+}
+
 // LocalSeatCards is RemoteSeatCards for this box: the chain of local agent seats c could run on, each as the lease
 // ids of its cards, its pin resolved against cards (nil when the pin cannot be placed: unknown is every card). ok is
 // false when there is no chain to read: a box that declares no layers, a long-context contract, a layer nobody

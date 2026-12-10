@@ -3,6 +3,7 @@
 package llamaswap
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -439,19 +441,21 @@ func (c *Client) drain(ctx context.Context, model string, isRunning bool, timeou
 		timeout = 30 * time.Second
 	}
 	var notes []string
+	method := "slots"
 	deadline := time.Now().Add(timeout)
 	for {
 		if time.Now().After(deadline) {
-			return "slots", notes, fmt.Errorf("%w: %s still processing after %s", ErrDrainTimeout, model, timeout)
+			return method, notes, fmt.Errorf("%w: %s still processing after %s", ErrDrainTimeout, model, timeout)
 		}
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		slots, status, err := c.mc.Slots(callCtx, model)
 		cancel()
 		if ctx.Err() != nil {
-			return "slots", notes, ctx.Err()
+			return method, notes, ctx.Err()
 		}
 		switch {
 		case err == nil:
+			method = "slots"
 			busy := false
 			for _, s := range slots {
 				if s.IsProcessing {
@@ -462,10 +466,32 @@ func (c *Client) drain(ctx context.Context, model string, isRunning bool, timeou
 			if !busy {
 				return "slots", notes, nil
 			}
-		case status == http.StatusNotFound:
+		case status == http.StatusNotFound || status == http.StatusNotImplemented:
+			// Non-llama.cpp engines (vLLM, Strata) and llama-server without --slots
+			// do not serve /slots. Try /upstream/{model}/metrics with Prometheus Accept
+			// first (Strata emits JSON by default and Prometheus gauges on text/plain);
+			// only fall back to /api/metrics/activity when /metrics is absent or carries
+			// no in-flight gauge.
+			mCtx, mCancel := context.WithTimeout(ctx, 2*time.Second)
+			body, _, merr := c.mc.UpstreamMetrics(mCtx, model)
+			mCancel()
+			if ctx.Err() != nil {
+				return method, notes, ctx.Err()
+			}
+			if merr == nil {
+				if inflight, ok := parseInflightMetrics(body); ok {
+					method = "metrics"
+					notes = appendOnce(notes, "/upstream/"+model+"/slots returned 404; draining via /upstream/"+model+"/metrics")
+					if inflight == 0 {
+						return "metrics", notes, nil
+					}
+					break
+				}
+			}
 			// Endpoint absent (llama-server started without --slots), which is a
 			// different fact from unobservable. Documented fallback: an in-flight
 			// request appears in the activity ring without a terminal status.
+			method = "activity-fallback"
 			notes = appendOnce(notes, "/upstream/"+model+"/slots returned 404 (started without --slots); using the activity-ring fallback")
 			page, ferr := c.mc.Activity(ctx, mirror.ActivityOpts{Model: model, Limit: 25, Sort: "id", Order: "desc"})
 			if ferr != nil {
@@ -482,16 +508,56 @@ func (c *Client) drain(ctx context.Context, model string, isRunning bool, timeou
 				return "activity-fallback", notes, nil
 			}
 		case status >= 500:
-			return "slots", notes, fmt.Errorf("%w: %s (/slots answered HTTP %d)", ErrDrainUnobservable, model, status)
+			return method, notes, fmt.Errorf("%w: %s (/slots answered HTTP %d)", ErrDrainUnobservable, model, status)
 		default:
-			return "slots", notes, fmt.Errorf("%w: %s (/slots did not answer: %v)", ErrDrainUnobservable, model, err)
+			return method, notes, fmt.Errorf("%w: %s (/slots did not answer: %v)", ErrDrainUnobservable, model, err)
 		}
 		select {
 		case <-ctx.Done():
-			return "slots", notes, ctx.Err()
+			return method, notes, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// parseInflightMetrics sums the engine in-flight gauges from a Prometheus
+// exposition (vLLM/Strata running+waiting, llama-server processing+deferred).
+// ok is false when none of the known gauges appeared in body.
+func parseInflightMetrics(body string) (int, bool) {
+	total, found := 0.0, false
+	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name := line
+		if i := strings.IndexAny(line, "{ \t"); i >= 0 {
+			name = line[:i]
+		}
+		switch name {
+		case "vllm:num_requests_running", "vllm:num_requests_waiting",
+			"llamacpp:requests_processing", "llamacpp:requests_deferred":
+		default:
+			continue
+		}
+		rest := line[len(name):]
+		if idx := strings.LastIndex(rest, "}"); idx >= 0 {
+			rest = rest[idx+1:]
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		v, err := strconv.ParseFloat(fields[0], 64)
+		if err != nil {
+			continue
+		}
+		total += v
+		found = true
+	}
+	return int(total + 0.5), found
 }
 
 func appendOnce(list []string, v string) []string {
