@@ -255,6 +255,34 @@ test("quiesce reads a loaded vLLM seat (no /slots) through /metrics and waits fo
   assert.ok(metricsPolls >= 3, `expected to keep polling /metrics while busy, polled ${metricsPolls}`);
 });
 
+test("quiesce requests Prometheus exposition on /metrics so dual-format Strata seats drain instead of reading unknown", async () => {
+  let metricsPolls = 0;
+  let sawAccept = "";
+  const r = await quiesceLlamaSwap(["qwen4-35b-a3b-strata-3card"], {
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/running")) return { ok: true, status: 200, json: async () => ({ running: [{ model: "qwen4-35b-a3b-strata-3card", state: "ready" }] }) };
+      if (u.endsWith("/slots")) return { ok: false, status: 404, json: async () => ({}) };
+      if (u.endsWith("/metrics")) {
+        metricsPolls++;
+        const accept = String((init.headers && (init.headers.Accept || init.headers.accept)) || "");
+        sawAccept = accept;
+        if (!accept.includes("text/plain") && !accept.includes("openmetrics")) {
+          // Mirrors Strata's wants_prometheus() default: JSON when Accept lacks text/plain or openmetrics.
+          return { ok: true, status: 200, text: async () => JSON.stringify({ num_requests_running: 1 }) };
+        }
+        return vllmMetrics(metricsPolls < 3 ? 1 : 0);
+      }
+      throw new Error("unexpected " + u);
+    },
+    pollMs: 1, timeoutMs: 5_000, graceMs: 1,
+  });
+  assert.ok(sawAccept.includes("text/plain"), `expected Accept header requesting Prometheus text, got ${JSON.stringify(sawAccept)}`);
+  assert.equal(r.drained, true, "dual-format Strata seat must drain cleanly once vllm:num_requests_running reaches 0");
+  assert.deepEqual(r.unknown, [], "Strata seat must not be classified as unknown");
+  assert.ok(metricsPolls >= 3, `expected >= 3 /metrics polls while busy, got ${metricsPolls}`);
+});
+
 test("quiesce names a loaded seat unknown when neither /slots nor /metrics answers", async () => {
   const r = await quiesceLlamaSwap(["whisper-stt"], {
     fetchImpl: async (url) => {

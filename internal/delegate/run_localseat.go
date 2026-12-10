@@ -13,6 +13,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/core"
 	"github.com/dmmdea/offload-harness/internal/gpuactivity"
 	"github.com/dmmdea/offload-harness/internal/gpulease"
+	"github.com/dmmdea/offload-harness/internal/gpuprobe"
 	"github.com/dmmdea/offload-harness/internal/hostneed"
 	"github.com/dmmdea/offload-harness/internal/modelaffinity"
 	// Aliased: this file's `placement` struct (a resolved "run it HERE") predates
@@ -520,6 +521,15 @@ func probeSeatBusy(ctx context.Context, cfg config.Config, seat, what string, gu
 			log.Printf("delegate: local seat busy probe of %s/%s is ambiguous (roster unreadable: %v; /running lists %d other model(s)); dealing the local slot as idle", endpoint, seat, rd.RosterErr, rd.RunningOthers)
 			return busyReading{note: "ambiguous: roster unreadable", unknown: true}
 		}
+		// On a composite box where a card-scoped lease holds the home agent seat's cards
+		// (e.g. a 2-card media render on GPUs 1 & 3), contracts fall back to an active
+		// unheld layer seat (e.g. single on free GPU 0). Probe that fallback seat directly
+		// instead of reporting the home seat's unloaded host-RAM block.
+		if what == "agent seat" && strings.EqualFold(strings.TrimSpace(seat), strings.TrimSpace(cfg.AgentPlannerModel(""))) && modelaffinity.EndpointHost(cfg.Endpoint, cfg.FleetNodeID) == "" {
+			if fbRd, handled := probeUnheldFallbackAgentSeat(pctx, cfg, endpoint, guard); handled {
+				return fbRd
+			}
+		}
 		rd := busyReading{note: "local seat not loaded"}
 		if why := localHostShort(cfg, seat); why != "" {
 			rd.busy, rd.hostShort = true, why
@@ -696,6 +706,13 @@ func localHostShort(cfg config.Config, seat string) string {
 	if err != nil {
 		return ""
 	}
+	// On a composite box whose home agent seat sits on leased cards, contracts fall back
+	// to an active unheld fallback layer seat (e.g. single on GPU 0). Judge host RAM by
+	// that fallback seat's declared HostRAMGiB (if any) rather than blocking the whole
+	// node on the home seat's footprint or the other cards' streaming media lease.
+	if fb, ok := placetable.UnheldFallbackAgentSeat(cfg, m.Inspect()); ok {
+		return fallbackHostShort(m, fb.Seat)
+	}
 	// The door's first refusal, in its words: a lane that declared host RAM is live, and a seat is not loaded while a lane streams.
 	for _, l := range m.Leases() {
 		if l.DeclaresHostRAM() {
@@ -707,6 +724,57 @@ func localHostShort(cfg config.Config, seat string) string {
 		return ""
 	}
 	return need.SeatRefusal(chk.Why)
+}
+
+// probeUnheldFallbackAgentSeat handles the composite-box case where the home
+// agent seat is unloaded and its cards are held by a card-scoped foreign lease,
+// while a lower active agent layer (e.g. single on GPU 0) sits on unheld cards.
+func probeUnheldFallbackAgentSeat(ctx context.Context, cfg config.Config, endpoint string, guard func(context.Context, string) seatguard.Verdict) (busyReading, bool) {
+	m, err := gpulease.OpenAt(cfg.GPULockPath, cfg.StateDir)
+	if err != nil {
+		return busyReading{}, false
+	}
+	fb, ok := placetable.UnheldFallbackAgentSeat(cfg, m.Inspect())
+	if !ok || strings.TrimSpace(fb.Seat.Model) == "" {
+		return busyReading{}, false
+	}
+	fbModel := strings.TrimSpace(fb.Seat.Model)
+	fbRd, fbErr := seatload.Inflight(ctx, localBusyClient, endpoint, fbModel)
+	if fbErr != nil {
+		log.Printf("delegate: local seat busy probe of fallback layer seat %s/%s failed; dealing the local slot as idle: %v", endpoint, fbModel, fbErr)
+		return busyReading{note: "fallback layer seat " + fbModel + " busy probe failed: " + fbErr.Error(), unknown: true}, true
+	}
+	if fbRd.Starting {
+		return busyReading{busy: true, loading: true, note: "local fallback layer seat " + fbModel + " " + strings.TrimPrefix(fbRd.Source, "running-state:") + " (a load is in progress)"}, true
+	}
+	if fbRd.Loaded {
+		if fb.Seat.MaxInflight > 0 && fbRd.Inflight >= fb.Seat.MaxInflight {
+			return busyReading{busy: true, inflight: fbRd.Inflight, occupiedBy: fbModel, note: fmt.Sprintf("fallback layer seat %s saturated (%d/%d in flight)", fbModel, fbRd.Inflight, fb.Seat.MaxInflight)}, true
+		}
+		return busyReading{busy: fbRd.Inflight > 0, inflight: fbRd.Inflight, note: "local fallback layer seat " + fbModel + " (" + fbRd.Source + ")"}, true
+	}
+	if guard != nil {
+		if v := guard(ctx, fbModel); v.Protect && v.Seat != "" {
+			return busyReading{busy: true, occupiedBy: v.Seat, note: "local fallback layer seat " + fbModel + " not loaded; " + v.Reason}, true
+		}
+	}
+	if cfg.AgentPlacementWaitSec >= 0 {
+		if why := fallbackHostShort(m, fb.Seat); why != "" {
+			return busyReading{busy: true, hostShort: why, note: "local fallback layer seat " + fbModel + " not loaded; the host cannot take its cold load now"}, true
+		}
+	}
+	return busyReading{note: "local fallback layer seat " + fbModel + " ready on unheld card(s)"}, true
+}
+
+func fallbackHostShort(m *gpulease.Manager, seat config.LayerSeat) string {
+	if seat.HostRAMGiB <= 0 {
+		return ""
+	}
+	chk := m.HostRAMCheckLoad(gpuprobe.HostLoad{TouchGiB: seat.HostRAMGiB, CommitGiB: seat.HostRAMGiB})
+	if chk.OK || chk.Impossible || chk.Unreadable {
+		return ""
+	}
+	return fmt.Sprintf("host RAM: fallback seat %s needs %.1f GiB (%s)", seat.Model, seat.HostRAMGiB, chk.Why)
 }
 
 // dealReadLocalBusy reports whether this run's placement read the local seat busy and

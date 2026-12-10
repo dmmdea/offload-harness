@@ -328,9 +328,16 @@ export async function quiesceLlamaSwap(ids, {
   // metricsBusy: the second signal for a loaded seat without /slots. true/false when the
   // exposition carries an in-flight gauge; null when it does not answer (404/501, a
   // non-exposition body, a timeout), which the caller names unknown.
+  // Send Accept: text/plain (Prometheus exposition) because dual-format engines like Strata
+  // return JSON on /metrics by default and Prometheus text only when text/plain or OpenMetrics
+  // is requested.
+  const PROMETHEUS_ACCEPT = "text/plain; version=0.0.4; charset=utf-8, application/openmetrics-text; version=1.0.0; q=0.5, */*; q=0.1";
   const metricsBusy = async (id) => {
     try {
-      const r = await fetchImpl(`${api}/upstream/${encodeURIComponent(id)}/metrics`, { signal: withTimeout(requestTimeoutMs) });
+      const r = await fetchImpl(`${api}/upstream/${encodeURIComponent(id)}/metrics`, {
+        headers: { Accept: PROMETHEUS_ACCEPT },
+        signal: withTimeout(requestTimeoutMs),
+      });
       if (!r.ok) return null;
       const n = parseInflightMetrics(await r.text());
       return n === null ? null : n > 0;

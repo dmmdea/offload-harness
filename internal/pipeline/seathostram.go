@@ -181,6 +181,22 @@ func SeatColdLoadHostRAMBlocked(cfg config.Config) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
+	// On a composite box where a card-scoped lease holds the home agent seat's
+	// cards (e.g. a 2-card media render on GPUs 1 & 3) while an active fallback
+	// agent layer has unheld cards (e.g. single on GPU 0), contracts fall back to
+	// that layer instead of cold-loading the home seat. Judge host RAM against
+	// that fallback seat's declared HostRAMGiB (if any) rather than marking the
+	// entire node host_ram_blocked for the home seat or the other cards' render.
+	if fb, ok := placement.UnheldFallbackAgentSeat(cfg, m.Inspect()); ok {
+		if fb.Seat.HostRAMGiB <= 0 {
+			return false, ""
+		}
+		chk := m.HostRAMCheckLoad(gpuprobe.HostLoad{TouchGiB: fb.Seat.HostRAMGiB, CommitGiB: fb.Seat.HostRAMGiB})
+		if chk.OK || chk.Unreadable {
+			return false, ""
+		}
+		return true, fmt.Sprintf("host RAM: fallback seat %s needs %.1f GiB (%s)", fb.Seat.Model, fb.Seat.HostRAMGiB, chk.Why)
+	}
 	for _, l := range m.Leases() {
 		if l.DeclaresHostRAM() {
 			return true, fmt.Sprintf("a lane that declared %.1f GiB of host RAM is live (%s lease epoch %d)", max(l.HostRAMGiB, l.HostRAMCommitGiB), l.Class, l.Epoch)

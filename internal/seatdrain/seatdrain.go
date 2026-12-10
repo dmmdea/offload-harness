@@ -74,6 +74,15 @@ func OnEngine(r gpuactivity.Run) bool {
 	return r.Kind == gpuactivity.KindSTT || r.Kind == gpuactivity.KindForecast
 }
 
+// ActiveRuns is Spec.Counts for a holder draining active multi-step runs and
+// admitted single-shot vision calls while its lease carries Draining=true
+// (new runs are cordoned, running ones finish their remaining steps cleanly).
+// Runs still in PhaseAdmission are excluded so a holder never deadlocks waiting
+// on a run that is waiting on the lease itself.
+func ActiveRuns(r gpuactivity.Run) bool {
+	return !OnEngine(r) && r.Phase != gpuactivity.PhaseAdmission
+}
+
 // roster reads the names llama-swap serves; ok is false when it could not be read, and then only the exact ids match.
 func roster(ctx context.Context, client *http.Client, endpoint string) (swapclient.Roster, bool) {
 	rctx, cancel := context.WithTimeout(ctx, rosterTimeout)
