@@ -21,6 +21,10 @@ func TestSeatColdLoadHostRAMBlockedAllowsUnheldCompositeFallback(t *testing.T) {
 		return cards, "", nil
 	})
 	t.Cleanup(restoreCards)
+	restoreMem := gpuprobe.UseHostMemoryReader(func() (gpuprobe.HostMemory, bool) {
+		return gpuprobe.HostMemory{PhysicalGiB: 128, AvailableGiB: 84, CommitLimitGiB: 244, CommitUsedGiB: 80}, true
+	})
+	t.Cleanup(restoreMem)
 
 	root := t.TempDir()
 	m, err := gpulease.OpenAt("", root)
