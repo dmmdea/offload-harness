@@ -7,6 +7,17 @@ Releases before 0.190.0 are archived verbatim under [docs/changelog/](docs/chang
 
 ## [Unreleased]
 
+## [0.250.5] - 2026-12-15 - Protect loaded seats on STT/forecast, scope host_ram_blocked, unify GPU arch, and recognize Strata/sd-server
+
+### Fixed - Protect loaded agent seats from STT/forecast eviction, keep host-RAM-blocked nodes open for single-shot lanes, and fix A2 arch + Strata foreign-GPU classification
+
+- **Prevent STT and forecast auto-route from evicting loaded multi-card agent seats.** `internal/sttremote` and `internal/forecastremote` now check `delegate.LocalSeatBusy` (the same `seatguard` and load probe `internal/visionremote` already uses) when `route=auto` and `delegate_remotes` is configured. When loading whisper or forecast locally would evict a loaded vLLM/Strata seat, the call tries an idle fleet remote once before falling back to local, avoiding repeated cold-load evictions during active sessions.
+- **Scope `host_ram_blocked` to agent placement instead of node-wide saturation.** `internal/fleetnode` no longer folds `hostRAMBlocked` into `saturation.high`, and `internal/delegate/nodeview.go` no longer forces `SaturationHigh` on cached remote host-RAM blocks, while `delegate.hasRoom` and `whyNoRoom` continue excluding `HostRAMBlocked` nodes from agent placement. Idle nodes whose large cold agent seat exceeds free host RAM remain eligible for single-shot STT, vision, text, forecast, and compose lanes instead of being skipped as queue-full.
+- **Scope `visionremote` lease checks to the task's actual seat.** `internal/visionremote` now resolves `ModelPins` against `visionSeatFor(cfg, task)` so OCR pinned to a free card is not treated as leased when only `vision_model`'s cards hold a render lease.
+- **Unify `fleet-serve` GPU architecture detection with `hwdetect`.** `gpuArchFromName` now delegates recognized classes (`blackwell`, `ada`, `ampere`, `volta`) to `hwdetect.ArchFromName`, so data-center and workstation Ampere cards (such as NVIDIA A2 and RTX A-series) advertise `gpu_arch: "ampere"` on `/fleet/health` rather than `"nvidia"`.
+- **Recognize Strata and `sd-server` in foreign-GPU and backend-chain diagnostics.** Added `strata`, `strata-vision`, `strata-q4-lite`, `sd-server`, `local-offload`, and `local-agent` to `foreignDenylist` in `gpu_foreign.go` (clearing false foreign-GPU warnings during active Strata runs) and added `strata.exe` and `sd.cpp` (`sd-server`, marked non-chat) to `internal/backendchain`.
+- **Check.** Verified with `go build ./...`, `go vet ./...`, targeted package tests for the touched packages, and live fleet verification after deployment.
+
 ## [0.250.4] - 2026-12-09 - Fix media lease drain, Strata metrics Accept, composite free-card fallback, and queued multicard waiters
 
 ### Fix media lease drain, Strata `/metrics` probing, composite free-card fallback, and queued multicard waiter GPU placement
