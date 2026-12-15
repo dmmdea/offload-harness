@@ -88,11 +88,12 @@ var HTTPClient = fleetclient.NewHTTPClient(Budget)
 // exactly as agent placement reads it (seatBusy below is the second). A seam so
 // tests drive both branches without a lease directory.
 //
-// The reading is narrowed to the cards the vision seat is pinned to (plan P4): a render on
-// another card is not a reason to send an image off the box. A seat with no declared pin
+// The reading is narrowed to the cards the task's seat is pinned to (plan P4): a render on
+// another card is not a reason to send an image off the box, and OCR pinned to its own card
+// does not read busy when only the vision seat's cards are leased. A seat with no declared pin
 // reads every card, as before.
-var localBusy = func(cfg config.Config) bool {
-	pins, _ := cfg.ModelPins(cfg.VisionModel)
+var localBusy = func(cfg config.Config, task string) bool {
+	pins, _ := cfg.ModelPins(visionSeatFor(cfg, task))
 	return delegate.LocalBusyFor(cfg.GPULockPath, cfg.StateDir, pins)
 }
 
@@ -120,7 +121,7 @@ func visionSeatFor(cfg config.Config, task string) string {
 // no node to choose (callWith would refuse with a config defer and the call would run here), and the round trip to
 // llama-swap would be paid for nothing.
 func laneBusy(ctx context.Context, cfg config.Config, req core.Request) (busy bool, why string) {
-	if localBusy(cfg) {
+	if localBusy(cfg, string(req.Task)) {
 		return true, "local gpu busy"
 	}
 	if len(cfg.DelegateRemotes) == 0 {
@@ -193,12 +194,13 @@ func Run(ctx context.Context, cfg config.Config, runner Runner, req core.Request
 	// runs on whichever frees first (ADR 0105). A busy seat is not a fence (the engine's own queue is
 	// the place in line there): one try, then local at once, as before.
 	var tmpl *lanehold.Place
-	if localBusy(cfg) {
+	task := string(req.Task)
+	if localBusy(cfg, task) {
 		tmpl = &lanehold.Place{
 			Lane:      laneName,
 			LocalWhy:  "this box's card is leased",
-			LocalFree: func(context.Context) bool { return !localBusy(cfg) },
-			Register:  lanehold.SeatWaiter(visionSeatFor(cfg, string(req.Task)), laneName),
+			LocalFree: func(context.Context) bool { return !localBusy(cfg, task) },
+			Register:  lanehold.SeatWaiter(visionSeatFor(cfg, task), laneName),
 		}
 	}
 	res, waited, err := callHold(ctx, cfg, req, h, tmpl)

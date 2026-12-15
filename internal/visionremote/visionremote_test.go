@@ -143,7 +143,7 @@ func pngFile(t *testing.T) string {
 func setBusy(t *testing.T, busy bool) {
 	t.Helper()
 	prev := localBusy
-	localBusy = func(config.Config) bool { return busy }
+	localBusy = func(config.Config, string) bool { return busy }
 	t.Cleanup(func() { localBusy = prev })
 }
 
