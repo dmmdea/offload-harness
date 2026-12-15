@@ -29,14 +29,14 @@ func TestDefaultLocalBusyIsPerSeat(t *testing.T) {
 			{UUID: "GPU-cccc0000", NvidiaIndex: 2, ComfyOrder: -1},
 		}, "", nil
 	}))
-	if localBusy(cfg) {
+	if localBusy(cfg, "") {
 		t.Fatal("nothing is held")
 	}
 	l, err := m.TryAcquire(gpulease.ClassMedia, gpulease.Options{Reason: "render", Devices: []string{"gpu-aaaa0000"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if localBusy(cfg) {
+	if localBusy(cfg, "") {
 		t.Fatal("a render on card 0 must not read as busy for a vision seat pinned to card 2")
 	}
 	_ = l.Release()
@@ -45,7 +45,17 @@ func TestDefaultLocalBusyIsPerSeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Release() })
-	if !localBusy(cfg) {
+	if !localBusy(cfg, "") {
 		t.Fatal("a render on card 2 is on the vision seat's card: busy")
+	}
+	// Separate OCR binding: when vision_model sits on card 0 and ocr_model sits on card 2,
+	// OCR reads card 2's lease while assess_image reads card 0 (free).
+	cfg.VisionModel = "gemma-4-26b-agent"
+	cfg.OCRModel = "qwen3-vl-8b"
+	if localBusy(cfg, "assess_image") {
+		t.Fatal("assess_image on an unleased card must not read busy from ocr_model's card")
+	}
+	if !localBusy(cfg, "ocr") {
+		t.Fatal("ocr on a leased card must read busy")
 	}
 }

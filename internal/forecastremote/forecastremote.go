@@ -90,6 +90,14 @@ var localBlocked = func(cfg config.Config) bool {
 	return delegate.LocalBusyFor(cfg.GPULockPath, cfg.StateDir, pins)
 }
 
+// seatBusy is the auto route's third trigger (mirroring visionremote, ADR 0078): the local forecast
+// seat is busy or loading it would evict a loaded vLLM/Strata seat on this box (delegate.LocalSeatBusy).
+// A seam so tests drive both branches without a llama-swap.
+var seatBusy = func(ctx context.Context, cfg config.Config) (bool, string) {
+	rd := delegate.LocalSeatBusy(ctx, cfg, cfg.ForecastModel, "forecast seat")
+	return rd.Busy, rd.Why
+}
+
 // Runner runs one request in-process; *pipeline.Pipeline satisfies it.
 type Runner interface {
 	Run(ctx context.Context, req core.Request) core.Result
@@ -136,27 +144,43 @@ func Run(ctx context.Context, cfg config.Config, runner Runner, req core.Request
 		h.Finish(res)
 		return res
 	}
-	// auto: the box's own seat when it has one and its card is free.
+	// auto: the box's own seat when it has one and its card and seat are free.
 	hasModel := cfg.ForecastModel != ""
-	if hasModel && !localBlocked(cfg) {
-		res := runner.Run(ctx, req)
-		res.Meta.Placement = "local: gpu idle"
-		return res
-	}
+	fenced := hasModel && localBlocked(cfg)
 	why := "no local forecast model"
 	if hasModel {
-		why = "local gpu busy"
+		if fenced {
+			why = "local gpu busy"
+		} else if len(cfg.DelegateRemotes) > 0 {
+			if seatIsBusy, what := seatBusy(ctx, cfg); seatIsBusy {
+				why = "local forecast seat busy (" + what + ")"
+			} else {
+				res := runner.Run(ctx, req)
+				res.Meta.Placement = "local: gpu idle"
+				return res
+			}
+		} else {
+			res := runner.Run(ctx, req)
+			res.Meta.Placement = "local: gpu idle"
+			return res
+		}
 	}
 	h := core.BeginRemote(runner, req, r)
 	defer core.CloseOnPanic(h) // as above, on the auto route
 	// A lease on this box's card is a place in line: the call holds its place in the fleet's line and
 	// runs on whichever frees first, a node or this box's card (ADR 0105). With no local forecast
-	// model there is nowhere else to go: the call holds for the fleet alone.
-	tmpl := &lanehold.Place{Lane: laneName}
-	if hasModel {
-		tmpl.LocalWhy = "this box's card is leased"
-		tmpl.LocalFree = func(context.Context) bool { return !localBlocked(cfg) }
-		tmpl.Register = lanehold.SeatWaiter(cfg.ForecastModel, laneName)
+	// model there is nowhere else to go: the call holds for the fleet alone. A busy/evicting seat is
+	// not a fence: one try on the fleet, then local at once if no remote can take it.
+	var tmpl *lanehold.Place
+	if !hasModel {
+		tmpl = &lanehold.Place{Lane: laneName}
+	} else if fenced {
+		tmpl = &lanehold.Place{
+			Lane:      laneName,
+			LocalWhy:  "this box's card is leased",
+			LocalFree: func(context.Context) bool { return !localBlocked(cfg) },
+			Register:  lanehold.SeatWaiter(cfg.ForecastModel, laneName),
+		}
 	}
 	res, waited, err := callHold(ctx, cfg, req, h, tmpl)
 	if err == nil {
@@ -186,7 +210,7 @@ func Run(ctx context.Context, cfg config.Config, runner Runner, req core.Request
 	// node leaves nothing behind, one that did leaves a failed card.
 	h.Discard(err.Error())
 	res = runner.Run(ctx, req)
-	res.Meta.Placement = "local: gpu busy, " + err.Error()
+	res.Meta.Placement = "local: " + strings.TrimPrefix(why, "local ") + ", " + err.Error()
 	return res
 }
 

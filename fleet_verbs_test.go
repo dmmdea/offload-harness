@@ -34,6 +34,8 @@ func TestGpuArchFromName(t *testing.T) {
 		{"NVIDIA GeForce RTX 4060 Laptop GPU", "ada"},
 		{"NVIDIA GeForce RTX 3070 Laptop GPU", "ampere"},
 		{"NVIDIA GeForce RTX 3090 Ti", "ampere"},
+		{"NVIDIA A2", "ampere"},
+		{"NVIDIA RTX A5000", "ampere"},
 		{"NVIDIA GeForce RTX 2080 Ti", "turing"},
 		{"NVIDIA GeForce GTX 1660 SUPER", "turing"},
 		{"Tesla V100-SXM2-16GB", "volta"},

@@ -17,6 +17,7 @@ import (
 	"github.com/dmmdea/offload-harness/internal/core"
 	"github.com/dmmdea/offload-harness/internal/fleetnode"
 	"github.com/dmmdea/offload-harness/internal/gpuprobe"
+	"github.com/dmmdea/offload-harness/internal/hwdetect"
 	"github.com/dmmdea/offload-harness/internal/netguard"
 	"github.com/dmmdea/offload-harness/internal/pairworkloads"
 	"github.com/dmmdea/offload-harness/internal/winexec"
@@ -144,18 +145,14 @@ func chooseSamplerKind(source string) samplerKind {
 // (and an empty name from a failed query) fall back to the lowercase vendor
 // "nvidia" — an honest "NVIDIA, generation unknown", never "".
 func gpuArchFromName(name string) string {
+	switch a := hwdetect.ArchFromName(name); a {
+	case "blackwell", "ada", "ampere", "volta":
+		return a
+	}
 	n := strings.ToUpper(name)
 	switch {
-	case strings.Contains(n, "RTX PRO"), strings.Contains(n, "BLACKWELL"), strings.Contains(n, "RTX 50"):
-		return "blackwell"
-	case strings.Contains(n, "RTX 40"):
-		return "ada"
-	case strings.Contains(n, "RTX 30"):
-		return "ampere"
 	case strings.Contains(n, "RTX 20"), strings.Contains(n, "GTX 16"):
 		return "turing"
-	case strings.Contains(n, "V100"):
-		return "volta"
 	default:
 		return "nvidia"
 	}

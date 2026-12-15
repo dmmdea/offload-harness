@@ -321,6 +321,11 @@ func (r *runner) fleetReadForWait(ctx context.Context) (views []NodeView, bases 
 func whyNoRoom(v NodeView, sheddable bool, patience time.Duration, clamp string) string {
 	if !hasRoom(v, sheddable) {
 		switch {
+		case v.HostRAMBlocked:
+			if v.HostRAMBlockReason != "" {
+				return "no room (" + v.HostRAMBlockReason + ")"
+			}
+			return "no room (host RAM cannot admit a cold seat load)"
 		case v.SaturationKnown && v.SaturationHigh:
 			return "no room (the node reports itself saturated)"
 		case v.MaxQueueDepth > 0 && v.QueueDepth >= v.MaxQueueDepth:

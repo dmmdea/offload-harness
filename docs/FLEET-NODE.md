@@ -1602,8 +1602,9 @@ and never listed as agent runs in `/fleet/jobs`.
 ### Placement (delegator side)
 
 The caller is `internal/forecastremote`, the `route` parameter of `offload_forecast` (`local`, `auto` default, `remote`). It
-differs from every other lane in one rule: `auto` FORWARDS from a box that binds no forecast model, or whose card is
-lease-blocked and a node is eligible, where the stt, vision and text lanes defer on a model-less box. `delegate.PlaceForecast`
+differs from every other lane in one rule: `auto` FORWARDS from a box that binds no forecast model, whose card is
+lease-blocked, or whose forecast seat is busy or would evict a loaded vLLM/Strata seat (`delegate.LocalSeatBusy`,
+matching the vision lane) and a node is eligible, where the stt, vision and text lanes defer on a model-less box. `delegate.PlaceForecast`
 ranks the eligible nodes with the agent lane's `betterRemote`; a node is eligible when its health lists `forecast`
 (`NodeView.ServesForecast`, so an older node is never picked) and its card is not leased (`lease.class: text` or `lease.busy`).
 Budget 300 s, a 32 MiB client payload cap, the text lane's poll behaviour, and the node's answer comes back stamped with
@@ -1694,9 +1695,11 @@ parked at the stt gate must not hold a text execution slot while doing no work; 
 
 `route: local` is byte-identical to before the route existed, except that a `gpu_busy` defer gains a hint (the reason ends
 `(route "auto" or "remote" lets a fleet node transcribe this)`) when `delegate_remotes` is configured. `auto` runs local
-unless the local whisper request would actually be held right now: `modelaffinity.WouldBlockUpstream`, the upstream fence's
-own first inspection (a lease fencing the cards over the model and the model not already resident), for the model the
-call uses (`stt_model_hq` for an hq call). With a held whisper it tries a node (`delegate.PlaceSTT`: advertises
+unless the local whisper request would actually be held right now (`modelaffinity.WouldBlockUpstream`, the upstream fence's
+own first inspection: a lease fencing the cards over the model and the model not already resident, for the model the
+call uses — `stt_model_hq` for an hq call) OR, when `delegate_remotes` is configured, the whisper seat is busy or loading
+it would evict a loaded vLLM/Strata seat (`delegate.LocalSeatBusy`, mirroring the vision lane so an active multi-card agent
+seat is not evicted for a short transcription when an idle remote can take it). With a held or evicting whisper it tries a node (`delegate.PlaceSTT`: advertises
 `stt-upload`, has an hq model when hq is asked, publishes an upload cap that fits the file, card not leased; ranked by
 `betterRemote` like vision) and with none eligible it still runs local. `remote` forces a node; none eligible ⇒
 `deferred: true, defer_class: capacity` (or `config` with no `delegate_remotes`), never a local run.

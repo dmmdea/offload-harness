@@ -38,6 +38,8 @@ const (
 	EngineWhisperCpp = "whisper.cpp"
 	// EngineForecast is the time-series forecast server (`forecast-serve`, a Python server).
 	EngineForecast = "forecast"
+	// EngineSDCpp is the stable-diffusion.cpp server (`sd-server`).
+	EngineSDCpp = "sd.cpp"
 	// EngineNone is active_backend when no backend of the chain can serve.
 	EngineNone = "none"
 	// EngineUnknown is the kind of a seat that can serve but whose engine the config does not say (an

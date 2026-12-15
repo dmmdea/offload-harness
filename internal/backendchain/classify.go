@@ -35,12 +35,13 @@ var engineRules = []struct {
 	{EngineVLLM, func(f SeatFacts) bool { return f.DeclaredVLLM }},
 	{EngineStrata, func(f SeatFacts) bool {
 		low := strings.ToLower(f.Cmd)
-		return strings.Contains(low, "strata.py") || strings.Contains(low, "strata-q4-lite") || strings.Contains(low, "/strata ") || strings.Contains(low, `\strata `) || strings.Contains(low, "/strata.cmd") || strings.Contains(low, `\strata.cmd`)
+		return strings.Contains(low, "strata.py") || strings.Contains(low, "strata-q4-lite") || strings.Contains(low, "strata.exe") || strings.Contains(low, "/strata ") || strings.Contains(low, `\strata `) || strings.Contains(low, "/strata.cmd") || strings.Contains(low, `\strata.cmd`)
 	}},
 	{EngineLlamaCpp, cmdNames("llama-server")},
 	{EngineRKLLM, cmdNames("rkllm")},
 	{EngineWhisperCpp, cmdNames("whisper-server")},
 	{EngineForecast, cmdNames("forecast-serve")},
+	{EngineSDCpp, cmdNames("sd-server")},
 }
 
 // ClassifyEngine names the engine kind that serves a seat: the table's first row that matches what the

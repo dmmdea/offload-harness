@@ -842,9 +842,6 @@ func FetchNodeView(ctx context.Context, base, token string) (NodeView, error) {
 		if why, ok := remoteHostRAMBlock(base); ok {
 			v.HostRAMBlocked = true
 			v.HostRAMBlockReason = why
-			v.SaturationKnown = true
-			v.SaturationHigh = true
-			v.IdleSlot = false
 		}
 	}
 	return v, nil

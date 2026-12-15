@@ -790,15 +790,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// me would start immediately", which is false while we refuse. Before
 	// 0.113.27 the two were computed independently, so a draining or leased
 	// node still advertised an idle slot and sheddable work was dealt to it.
-	hostRAMBlocked := false
 	if s.agentLane && s.opts.HostRAMBlock != nil && payload.SeatLoaded != nil && !*payload.SeatLoaded && (payload.SeatStarting == nil || !*payload.SeatStarting) && !s.fallbackAgentLoaded() {
 		if blocked, why := s.readHostRAMBlock(); blocked {
-			hostRAMBlocked = true
 			payload.HostRAMBlocked = true
 			payload.HostRAMBlockReason = why
 		}
 	}
-	refusing := js.draining || leaseClosed || hostRAMBlocked
+	// Host-RAM cold-load blocks apply only to loading the agent seat (already published in
+	// host_ram_blocked and enforced by agent placement). Do not mark the whole node saturated:
+	// single-shot lanes (stt, vision, text, forecast, compose) read saturation.high and can still
+	// run cleanly on an otherwise idle node.
+	refusing := js.draining || leaseClosed
 	sat := saturationOf(queued, running, cappedRunning, admitting, payload.MaxConcurrentJobs, payload.MaxQueueDepth,
 		refusing, js.idleSlot && !refusing)
 	payload.Saturation = &sat

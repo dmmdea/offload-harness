@@ -340,7 +340,7 @@ func Saturated(v NodeView) bool { return saturated(v) }
 // publish: provablyStartsNow answers "idle slot" for a sheddable contract
 // (unknown is never a yes), and !saturated answers it for a band-0 one.
 func hasRoom(v NodeView, sheddable bool) bool {
-	if saturated(v) {
+	if v.HostRAMBlocked || saturated(v) {
 		return false
 	}
 	if !sheddable {

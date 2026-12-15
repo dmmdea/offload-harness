@@ -550,7 +550,7 @@ func (s *state) hasChatRoute(seat string) bool {
 		return false
 	}
 	engine := s.engineOf(seat)
-	return engine != EngineWhisperCpp && engine != EngineForecast
+	return engine != EngineWhisperCpp && engine != EngineForecast && engine != EngineSDCpp
 }
 
 // completionVerdict runs the explicit 1-token completion probe on a seat the cheap probe passed.
