@@ -75,9 +75,10 @@ func probeStrata(ctx context.Context, def *compDef, dir string) (id string, ok b
 	return "", true, truncate(strings.TrimSpace(firstLine(out)), 80)
 }
 
-// checkStrataEngines verifies that the staged Strata generation carries both the
-// GGUF engine (`strata`) and standalone `.strata` host (`strata-q4-lite`) and
-// that `strata-q4-lite --features` starts cleanly offline.
+// checkStrataEngines verifies that the staged Strata generation carries the main
+// engine (`strata`) and starts cleanly offline. Older split generations also ship
+// `strata-q4-lite`, which is probed with `--features`; unified generations probe
+// `strata --version`.
 func checkStrataEngines(ctx context.Context, dir string) (string, error) {
 	ext := ""
 	if runtime.GOOS == "windows" {
@@ -88,17 +89,24 @@ func checkStrataEngines(ctx context.Context, dir string) (string, error) {
 		return "", fmt.Errorf("self-check: staged strata generation is missing %s", filepath.Base(ggufBin))
 	}
 	liteBin := filepath.Join(dir, "strata-q4-lite"+ext)
-	if st, err := os.Stat(liteBin); err != nil || st.IsDir() {
-		return "", fmt.Errorf("self-check: staged strata generation is missing %s", filepath.Base(liteBin))
+	if st, err := os.Stat(liteBin); err == nil && !st.IsDir() {
+		out, code, err := runIn(ctx, liteBin, "--features")
+		if err != nil {
+			return "", fmt.Errorf("self-check: staged %s --features failed: %w", filepath.Base(liteBin), err)
+		}
+		if code != 0 {
+			return "", fmt.Errorf("self-check: staged %s --features exited %d: %s", filepath.Base(liteBin), code, truncate(strings.TrimSpace(out), 120))
+		}
+		return "engine: " + truncate(strings.TrimSpace(firstLine(out)), 80), nil
 	}
-	out, code, err := runIn(ctx, liteBin, "--features")
+	out, code, err := runIn(ctx, ggufBin, "--version")
 	if err != nil {
-		return "", fmt.Errorf("self-check: staged %s --features failed: %w", filepath.Base(liteBin), err)
+		return "", fmt.Errorf("self-check: staged %s --version failed: %w", filepath.Base(ggufBin), err)
 	}
 	if code != 0 {
-		return "", fmt.Errorf("self-check: staged %s --features exited %d: %s", filepath.Base(liteBin), code, truncate(strings.TrimSpace(out), 120))
+		return "", fmt.Errorf("self-check: staged %s --version exited %d: %s", filepath.Base(ggufBin), code, truncate(strings.TrimSpace(out), 120))
 	}
-	return "engine: " + truncate(strings.TrimSpace(firstLine(out)), 80), nil
+	return "engine (unified): " + truncate(strings.TrimSpace(firstLine(out)), 80), nil
 }
 
 // strataProbeEnv isolates Strata's bundled Python from host PYTHONPATH/PYTHONHOME
