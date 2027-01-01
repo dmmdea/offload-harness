@@ -68,18 +68,46 @@ func rawText(r json.RawMessage) string {
 	return string(r)
 }
 
-// Load reads sessions, messages and parts from an opened copy. Rows whose data does not
-// parse are counted in Store.Unparsed, never silently dropped.
+// Load reads sessions, messages and parts from an opened copy. It supports both
+// opencode v2 (session_v2, session_message, session_part) and v1 (session, message,
+// part) schemas. Rows whose data does not parse are counted in Store.Unparsed,
+// never silently dropped.
 func Load(db *sql.DB) (*Store, error) {
-	for _, table := range []string{"session", "message", "part"} {
+	hasTable := func(name string) (bool, error) {
 		var n int
-		if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&n); err != nil {
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&n); err != nil {
+			return false, err
+		}
+		return n > 0, nil
+	}
+	v2Session, err := hasTable("session_v2")
+	if err != nil {
+		return nil, err
+	}
+	v2Msg, err := hasTable("session_message")
+	if err != nil {
+		return nil, err
+	}
+	v2Part, err := hasTable("session_part")
+	if err != nil {
+		return nil, err
+	}
+	if v2Session && v2Msg {
+		return loadV2(db, v2Part)
+	}
+	for _, table := range []string{"session", "message", "part"} {
+		ok, err := hasTable(table)
+		if err != nil {
 			return nil, err
 		}
-		if n == 0 {
+		if !ok {
 			return nil, fmt.Errorf("not an opencode session store: no %q table", table)
 		}
 	}
+	return loadV1(db)
+}
+
+func loadV1(db *sql.DB) (*Store, error) {
 	s := &Store{Messages: map[string][]Message{}}
 
 	rows, err := db.Query("SELECT id, COALESCE(parent_id, ''), title, time_created FROM session ORDER BY time_created, id")
@@ -162,6 +190,245 @@ func Load(db *sql.DB) (*Store, error) {
 		if md.Tokens != nil {
 			m.Tokens = Tokens{Input: md.Tokens.Input, Output: md.Tokens.Output, Reasoning: md.Tokens.Reasoning,
 				CacheRead: md.Tokens.Cache.Read, CacheWrite: md.Tokens.Cache.Write, Total: md.Tokens.Total}
+		}
+		s.Messages[sid] = append(s.Messages[sid], m)
+	}
+	return s, rows.Err()
+}
+
+// v2 message.data / part.data JSON shapes (packages/schema/src/session-message.ts).
+type v2MessageData struct {
+	Agent string `json:"agent"`
+	Model *struct {
+		ID         string `json:"id"`
+		ProviderID string `json:"providerID"`
+	} `json:"model"`
+	Text    string             `json:"text"`
+	Summary string             `json:"summary"`
+	Reason  string             `json:"reason"`
+	Status  string             `json:"status"`
+	Content []v2AssistantPart  `json:"content"`
+	Tokens  *struct {
+		Input     int `json:"input"`
+		Output    int `json:"output"`
+		Reasoning int `json:"reasoning"`
+		Cache     struct {
+			Read  int `json:"read"`
+			Write int `json:"write"`
+		} `json:"cache"`
+	} `json:"tokens"`
+	Time *struct {
+		Created    int64 `json:"created"`
+		FirstToken int64 `json:"firstToken"`
+		Streamed   int64 `json:"streamed"`
+		Completed  int64 `json:"completed"`
+	} `json:"time"`
+}
+
+type v2AssistantPart struct {
+	Type  string `json:"type"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Text  string `json:"text"`
+	State *struct {
+		Status  string          `json:"status"`
+		Content json.RawMessage `json:"content"`
+		Error   json.RawMessage `json:"error"`
+	} `json:"state"`
+	Time *struct {
+		Created   int64 `json:"created"`
+		Ran       int64 `json:"ran"`
+		Completed int64 `json:"completed"`
+	} `json:"time"`
+}
+
+func v2ContentText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var items []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &items); err == nil {
+		var b strings.Builder
+		for _, it := range items {
+			if it.Text != "" {
+				b.WriteString(it.Text)
+			}
+		}
+		return b.String()
+	}
+	return rawText(raw)
+}
+
+func v2PartFromContent(id string, created int64, p v2AssistantPart) Part {
+	out := Part{ID: id, Type: p.Type, Created: fromMillis(created), Text: p.Text, Tool: p.Name}
+	if p.Time != nil {
+		if p.Time.Created > 0 {
+			out.Created = fromMillis(p.Time.Created)
+		}
+		if p.Time.Ran > 0 {
+			out.Start = fromMillis(p.Time.Ran)
+		}
+	}
+	if p.Type == "tool" && p.State != nil {
+		if p.State.Status == "error" {
+			out.ToolOut = rawText(p.State.Error)
+		} else {
+			out.ToolOut = v2ContentText(p.State.Content)
+		}
+	}
+	return out
+}
+
+func loadV2(db *sql.DB, hasPartTable bool) (*Store, error) {
+	s := &Store{Messages: map[string][]Message{}}
+
+	rows, err := db.Query("SELECT id, COALESCE(parent_id, ''), COALESCE(title, ''), time_created FROM session_v2 ORDER BY time_created, id")
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var ss Session
+		var created int64
+		if err := rows.Scan(&ss.ID, &ss.ParentID, &ss.Title, &created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ss.Created = fromMillis(created)
+		s.Sessions = append(s.Sessions, ss)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	parts := map[string][]Part{}
+	if hasPartTable {
+		rows, err = db.Query("SELECT message_id, ordinal, COALESCE(call_id, ''), time_created, data FROM session_part ORDER BY message_id, ordinal")
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var mid, callID, data string
+			var ordinal int
+			var created int64
+			if err := rows.Scan(&mid, &ordinal, &callID, &created, &data); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var pd v2AssistantPart
+			if err := json.Unmarshal([]byte(data), &pd); err != nil {
+				s.Unparsed++
+				continue
+			}
+			pid := pd.ID
+			if pid == "" {
+				pid = callID
+			}
+			if pid == "" {
+				pid = fmt.Sprintf("%s#%d", mid, ordinal)
+			}
+			parts[mid] = append(parts[mid], v2PartFromContent(pid, created, pd))
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err = db.Query("SELECT id, session_id, type, time_created, data FROM session_message ORDER BY session_id, seq, id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, sid, mtype, data string
+		var created int64
+		if err := rows.Scan(&id, &sid, &mtype, &created, &data); err != nil {
+			return nil, err
+		}
+		var md v2MessageData
+		if err := json.Unmarshal([]byte(data), &md); err != nil {
+			s.Unparsed++
+			continue
+		}
+		role := mtype
+		switch mtype {
+		case "assistant", "user":
+			role = mtype
+		case "synthetic", "system", "skill":
+			role = "user"
+		case "compaction":
+			role = "assistant"
+		default:
+			continue // metadata rows (idle, agent-switched, model-switched, etc.)
+		}
+		m := Message{
+			ID:        id,
+			SessionID: sid,
+			Role:      role,
+			Agent:     md.Agent,
+			Created:   fromMillis(created),
+			Summary:   mtype == "compaction" && md.Status == "completed",
+			Parts:     parts[id],
+		}
+		if md.Model != nil {
+			m.Provider = md.Model.ProviderID
+			m.Model = md.Model.ID
+		}
+		if mtype == "compaction" && m.Agent == "" {
+			m.Agent = "compaction"
+		}
+		if md.Time != nil {
+			if md.Time.Created > 0 {
+				m.Created = fromMillis(md.Time.Created)
+			}
+			if md.Time.Completed > 0 {
+				m.Completed = fromMillis(md.Time.Completed)
+			}
+			if md.Time.FirstToken > 0 {
+				firstTok := fromMillis(md.Time.FirstToken)
+				if len(m.Parts) > 0 && m.Parts[0].Start.IsZero() {
+					m.Parts[0].Start = firstTok
+				} else if len(m.Parts) == 0 {
+					m.Parts = append(m.Parts, Part{ID: id + "#ft", Type: "text", Created: m.Created, Start: firstTok})
+				}
+			}
+		}
+		if md.Tokens != nil {
+			total := md.Tokens.Input + md.Tokens.Output + md.Tokens.Reasoning + md.Tokens.Cache.Read + md.Tokens.Cache.Write
+			m.Tokens = Tokens{
+				Input:      md.Tokens.Input,
+				Output:     md.Tokens.Output,
+				Reasoning:  md.Tokens.Reasoning,
+				CacheRead:  md.Tokens.Cache.Read,
+				CacheWrite: md.Tokens.Cache.Write,
+				Total:      total,
+			}
+		}
+		if len(m.Parts) == 0 {
+			switch mtype {
+			case "user", "system", "skill":
+				if md.Text != "" {
+					m.Parts = []Part{{ID: id + "#0", Type: "text", Created: m.Created, Text: md.Text}}
+				}
+			case "synthetic":
+				if md.Text != "" {
+					m.Parts = []Part{{ID: id + "#0", Type: "text", Created: m.Created, Text: md.Text, Synthetic: true}}
+				}
+			case "compaction":
+				m.Parts = []Part{{ID: id + "#0", Type: "compaction", Created: m.Created, Auto: md.Reason == "auto"}}
+			case "assistant":
+				for i, cp := range md.Content {
+					pid := cp.ID
+					if pid == "" {
+						pid = fmt.Sprintf("%s#%d", id, i)
+					}
+					m.Parts = append(m.Parts, v2PartFromContent(pid, created, cp))
+				}
+			}
 		}
 		s.Messages[sid] = append(s.Messages[sid], m)
 	}

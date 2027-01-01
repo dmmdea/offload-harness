@@ -262,6 +262,9 @@ local-agent --root . --base http://127.0.0.1:11436 --max-steps 4 "list the files
 | `--allow-shell` | `run_shell` in an **OS sandbox** (**Linux only**; no network, FS-confined, syscall-limited). |
 | `--allow-github` | `github_api` / `create_repo` / `upload_file`; token from `$GITHUB_TOKEN`. |
 | `--allow-browse` (+ `--browse-hosts host1,host2`) | `browse` — drive your own running browser through the opt-in browse lane ([ADR 0060](architecture/decisions/0060-opt-in-browse-lane-drives-the-operators-browser.md)). `--browse-hosts` is required (the CLI always builds unattended). `agent_run` / `agent_delegate` take `allow_browse` + `browse_hosts` and are unattended the same way (node opt-in `agent_allow_browse`); only MCP `offload_browse` is attended. |
+| `agent_skills_dir` (+ contract `skills`) | `list_skills`, `read_skill` — `os.Root`-confined curated on-demand skills directory; contract `skills` preloads named skills (capped at 32 KiB total). |
+| `agent_notes_dir` | `read_project_notes`, `save_project_note` — `os.Root`-confined per-workspace notes outside the worktree (16 KiB cap). |
+| `agent_allow_run` / `agent_allow_web` | Gates contract `allow_run` and `allow_web` (+ `egress_hosts`) on `agent_run` / `agent_delegate`. |
 
 **Built-in tools for reading code** (available by default, read-only):
 

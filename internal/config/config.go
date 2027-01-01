@@ -397,6 +397,18 @@ type Config struct {
 	// opted in, an agent-door run needs a non-empty host allowlist and the browse
 	// lane configured (BrowseConfigured); the deny-list cannot be lifted there.
 	AgentAllowBrowse bool `json:"agent_allow_browse,omitempty"`
+	// AgentSkillsDir points at an operator-curated directory of <name>/SKILL.md
+	// folders exposed on demand via list_skills / read_skill (os.Root-confined).
+	AgentSkillsDir string `json:"agent_skills_dir,omitempty"`
+	// AgentNotesDir points at a directory outside any worktree storing compact
+	// per-project cross-run markdown notes (read_project_notes / save_project_note).
+	AgentNotesDir string `json:"agent_notes_dir,omitempty"`
+	// AgentAllowRun opens opt-in sandboxed allowlisted direct execution (run tool)
+	// when a caller passes allow_run:true on a local agent door with an audit trail.
+	AgentAllowRun bool `json:"agent_allow_run,omitempty"`
+	// AgentAllowWeb opens opt-in web_search (and web_fetch when egress_hosts are
+	// supplied) when a caller passes allow_web:true on an agent door.
+	AgentAllowWeb bool `json:"agent_allow_web,omitempty"`
 	// AuditAllDoors (register SF-02) attaches the broker decision audit trail
 	// (<home>/.local-offload/agent-audit.jsonl) to EVERY agent door: agent_run,
 	// agent_delegate and fleet contracts, not only to a run that asks for browse.

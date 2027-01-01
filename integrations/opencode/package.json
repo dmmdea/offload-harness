@@ -1,6 +1,6 @@
 {
   "name": "@offload-harness/opencode",
-  "version": "0.91.0",
+  "version": "0.92.0",
   "private": true,
   "description": "The local-offload harness's opencode integration path (lives in the offload-harness repo, versioned with it): plan-time dispatch protocol, read-only task rerouting to a free local subagent, H14/H15 nudges, dispatch instrument, bundled offload agent + commands.",
   "type": "module",
@@ -13,7 +13,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode-ai/plugin": "latest"
+    "@opencode/plugin": "latest"
   },
   "devDependencies": {
     "@types/bun": "latest",

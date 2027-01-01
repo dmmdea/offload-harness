@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { classifyLeg } from "../src/classify.ts";
 import { PROTOCOL_MARKER } from "../src/protocol.ts";
 import { appendDispatchLog, newInstrumentStats } from "../src/instrument.ts";
-import { createHooks, DEFAULTS, delegateDigest, LocalOffloadPlugin, ranLocally, resolveOptions, taskEscalated, taskFailed, type Options } from "../src/plugin.ts";
+import { createHooks, createLocalOffloadHooks, DEFAULTS, delegateDigest, LocalOffloadPlugin, ranLocally, resolveOptions, taskEscalated, taskFailed, type Options } from "../src/plugin.ts";
 
 const tmpLog = () => join(mkdtempSync(join(tmpdir(), "olo-")), "dispatch-log.jsonl");
 const opts = (over: Partial<Options> = {}): Options => ({ ...DEFAULTS, dispatchLog: tmpLog(), ...over });
@@ -183,11 +183,27 @@ describe("hooks", () => {
     await h.event!({ event: { type: "session.created", properties: { info: { id: "sess-abc" } } } as any });
     expect(lines(o.dispatchLog)[0]).toMatchObject({ event: "session", harness: "opencode", sid: "sess-abc" });
   });
-  it("plugin entry returns hooks and the status tool executes", async () => {
-    const hooks: any = await LocalOffloadPlugin({} as any, { dispatchLog: tmpLog() });
+  it("plugin entry exports a v2 Plugin.define object and status tool executes", async () => {
+    expect(LocalOffloadPlugin.id).toBe("opencode-local-offload");
+    expect(typeof LocalOffloadPlugin.setup).toBe("function");
+    const hooks: any = await createLocalOffloadHooks({ dispatchLog: tmpLog() });
     expect(typeof hooks["tool.execute.before"]).toBe("function");
     const res = await hooks.tool.offload_plugin_status.execute({}, { sessionID: "none" } as any);
     expect(JSON.parse(res as string).plugin).toBe("opencode-local-offload");
+  });
+  it("v2 subagent tool name is rerouted and annotated just like task", async () => {
+    const o = opts();
+    const h = createHooks(o);
+    const def = { description: "Launch a subagent.", parameters: {} };
+    await h["tool.definition"]!({ toolID: "subagent" }, def);
+    expect(def.description).toContain('subagent_type "offload"');
+    const out = { args: { description: "Doc sweep", prompt: "read the files under docs and list every decision.", subagent_type: "general" } };
+    await h["tool.execute.before"]!({ tool: "subagent", sessionID: "sv2", callID: "cv2" }, out);
+    expect(out.args.subagent_type).toBe("offload");
+    await h.event!({ event: { type: "session.created", properties: { info: { id: "ch-v2", parentID: "sv2", agent: "offload" } } } } as any);
+    const after = { title: "", output: "ok", metadata: { sessionId: "ch-v2" } };
+    await h["tool.execute.after"]!({ tool: "subagent", sessionID: "sv2", callID: "cv2", args: out.args }, after);
+    expect(after.output).toContain("ran on the free local");
   });
 });
 
@@ -257,7 +273,7 @@ describe("review-round fixes", () => {
   });
   it("malformed env options are surfaced in the status tool diagnostics", async () => {
     process.env.OPENCODE_LOCAL_OFFLOAD_OPTIONS = "{not json";
-    const hooks: any = await LocalOffloadPlugin({} as any, { dispatchLog: tmpLog() });
+    const hooks: any = await createLocalOffloadHooks({ dispatchLog: tmpLog() });
     delete process.env.OPENCODE_LOCAL_OFFLOAD_OPTIONS;
     const res = JSON.parse((await hooks.tool.offload_plugin_status.execute({}, { sessionID: "none" } as any)) as string);
     expect(res.diagnostics.envOptionsError).toContain("OPENCODE_LOCAL_OFFLOAD_OPTIONS ignored");
@@ -434,9 +450,9 @@ describe("review round 2", () => {
   });
   it("diagnostics and instrument stats are per plugin instance", async () => {
     process.env.OPENCODE_LOCAL_OFFLOAD_OPTIONS = "{bad";
-    const a: any = await LocalOffloadPlugin({} as any, { dispatchLog: tmpLog() });
+    const a: any = await createLocalOffloadHooks({ dispatchLog: tmpLog() });
     delete process.env.OPENCODE_LOCAL_OFFLOAD_OPTIONS;
-    const b: any = await LocalOffloadPlugin({} as any, { dispatchLog: tmpdir() }); // log path is a dir → writes fail
+    const b: any = await createLocalOffloadHooks({ dispatchLog: tmpdir() }); // log path is a dir → writes fail
     await b.event({ event: { type: "session.created", properties: { info: { id: "zz" } } } });
     const ra = JSON.parse(await a.tool.offload_plugin_status.execute({}, { sessionID: "n" }));
     const rb = JSON.parse(await b.tool.offload_plugin_status.execute({}, { sessionID: "n" }));

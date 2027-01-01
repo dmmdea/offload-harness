@@ -400,6 +400,14 @@ type AgentContract struct {
 	// it only on route "local".
 	AllowBrowse bool     `json:"allow_browse,omitempty"`
 	BrowseHosts []string `json:"browse_hosts,omitempty"`
+	// Skills optionally preloads curated SKILL.md entries from the executing box's
+	// agent_skills_dir into the run preamble.
+	Skills []string `json:"skills,omitempty"`
+	// AllowRun / AllowWeb / EgressHosts are opt-in capability asks gated on the
+	// executing box's agent_allow_run / agent_allow_web config flags.
+	AllowRun    bool     `json:"allow_run,omitempty"`
+	AllowWeb    bool     `json:"allow_web,omitempty"`
+	EgressHosts []string `json:"egress_hosts,omitempty"`
 	// ContextClass (ADR 0052, 0.116.0) is the caller's explicit ask for a
 	// long-window seat: "" (the placement table decides from the token
 	// estimate) or ContextClassLong. It is an INPUT to placement, never a seat

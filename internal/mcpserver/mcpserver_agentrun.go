@@ -187,6 +187,10 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 		// opt-in, a configured lane and a non-empty host list are all required.
 		AllowBrowse bool     `json:"allow_browse"`
 		BrowseHosts []string `json:"browse_hosts"`
+		Skills      []string `json:"skills"`
+		AllowRun    bool     `json:"allow_run"`
+		AllowWeb    bool     `json:"allow_web"`
+		EgressHosts []string `json:"egress_hosts"`
 	}
 	if bad := parseArgs(req.Params.Arguments, &in); bad != nil {
 		return bad, nil
@@ -345,7 +349,13 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 	// holds the bbolt lock, so re-opening by path here would lose a lock race
 	// against itself and silently fall back to no cache on every agent_run.
 	offload := pipeline.NewInLoopOffloadForPlanner(cfg, model, timeout, s.p.Cache())
-	audit := doorAuditFor(cfg, in.AllowBrowse)
+	if in.AllowRun && !cfg.AgentAllowRun {
+		return deferSized(map[string]any{"deferred": true, "defer_class": string(core.DeferClassConfig), "reason": "this node does not open the run door (agent_allow_run is false)"})
+	}
+	if in.AllowWeb && !cfg.AgentAllowWeb {
+		return deferSized(map[string]any{"deferred": true, "defer_class": string(core.DeferClassConfig), "reason": "this node does not open the web door (agent_allow_web is false)"})
+	}
+	audit := doorAuditFor(cfg, in.AllowBrowse || in.AllowRun || in.AllowWeb)
 	if audit.Refuse != "" {
 		return deferSized(map[string]any{"deferred": true, "defer_class": string(core.DeferClassConfig), "reason": audit.Refuse})
 	}
@@ -374,6 +384,16 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 		Browse:          pipeline.NewLoopBrowse(cfg, "agent_run"),
 		BrowseTimeout:   pipeline.LoopBrowseTimeout(cfg),
 		BrowseAgentDoor: true,
+		AllowRun:        in.AllowRun,
+		AllowSearch:     in.AllowWeb,
+		AllowFetch:      in.AllowWeb && len(in.EgressHosts) > 0,
+		EgressHosts:     in.EgressHosts,
+		SkillsDir:       cfg.AgentSkillsDir,
+		PreloadSkills:   in.Skills,
+		NotesDir:        cfg.AgentNotesDir,
+		ProjectKey:      agent.ProjectKey(absRoot),
+		Depth:           0,
+		FleetDelegate:   pipeline.NewLoopFleetDelegate(cfg, 0, timeout),
 		AuditPath:       audit.Path,
 		AuditAdvisory:   audit.Advisory,
 		ReadFloor:       cfg.AgentReadFloor,

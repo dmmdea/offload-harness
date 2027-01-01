@@ -844,10 +844,18 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		}
 		browseFn = NewLoopBrowse(p.cfg, "agent_delegate")
 	}
+	if contract.AllowRun && !p.cfg.AgentAllowRun {
+		return deferWire(core.DeferClassConfig,
+			"this node does not open the run door: agent_allow_run is false in the config it loaded")
+	}
+	if contract.AllowWeb && !p.cfg.AgentAllowWeb {
+		return deferWire(core.DeferClassConfig,
+			"this node does not open the web door: agent_allow_web is false in the config it loaded")
+	}
 	// The broker audit trail (register SF-02): with audit_all_doors off (the
 	// default) only a browse run attaches one, exactly as before; warn attaches an
 	// advisory trail to every delegated and fleet contract, enforce an enforcing one.
-	audit := agent.DoorAudit(p.cfg.AuditAllDoorsMode(), contract.AllowBrowse, p.cfg.BaseDir())
+	audit := agent.DoorAudit(p.cfg.AuditAllDoorsMode(), contract.AllowBrowse || contract.AllowRun || contract.AllowWeb, p.cfg.BaseDir())
 	if audit.Refuse != "" {
 		return deferWire(core.DeferClassConfig, audit.Refuse)
 	}
@@ -907,6 +915,16 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		BrowseHosts:     contract.BrowseHosts,
 		Browse:          browseFn,
 		BrowseTimeout:   LoopBrowseTimeout(p.cfg),
+		AllowRun:        contract.AllowRun,
+		AllowSearch:     contract.AllowWeb,
+		AllowFetch:      contract.AllowWeb && len(contract.EgressHosts) > 0,
+		EgressHosts:     contract.EgressHosts,
+		SkillsDir:       p.cfg.AgentSkillsDir,
+		PreloadSkills:   contract.Skills,
+		NotesDir:        p.cfg.AgentNotesDir,
+		ProjectKey:      agent.ProjectKey(contextDir),
+		Depth:           contract.Depth,
+		FleetDelegate:   NewLoopFleetDelegate(p.cfg, contract.Depth, wall),
 		AuditPath:       browseAudit,
 		AuditAdvisory:   audit.Advisory,
 		ReadFloor:       p.cfg.AgentReadFloor,
@@ -931,6 +949,9 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		return deferWire(core.DeferClassConfig, "browse was asked for but not granted: "+strings.Join(built.Notes, "; "))
 	}
 	defer built.EndAudit() // close this run's chain on the trail (SF-08, audit_chain)
+	if built.Worktree != "" {
+		built.Loop.WithWorktree(built.Worktree)
+	}
 
 	// Window budgeting parity with handleAgentRun: the SERVED window (probed and
 	// resolved above, on the admission budget; conservative fallback when

@@ -32,13 +32,32 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Hooks, Plugin, PluginInput } from "@opencode-ai/plugin";
-import { tool } from "@opencode-ai/plugin";
-import { classifyLeg, MEDIA_LEG, READ_TOOLS, type LegClass } from "./classify.ts";
+import { Plugin } from "@opencode/plugin";
+import { classifyLeg, MEDIA_LEG, READ_TOOLS, SUBAGENT_TOOLS, type LegClass } from "./classify.ts";
 import { appendDispatchLog, DEFAULT_LOG, newInstrumentStats, type InstrumentStats } from "./instrument.ts";
 import { PROTOCOL_MARKER, protocolText, taskDescriptionAddendum } from "./protocol.ts";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
+
+// Minimal structural hook surface retained for pure unit tests and adapted cleanly
+// from @opencode/plugin v2's domain hooks inside `setup(ctx)`.
+export type Hooks = {
+  config?: (config: Record<string, any>) => Promise<void>;
+  dispose?: () => Promise<void>;
+  event?: (arg: any) => Promise<void>;
+  "experimental.chat.system.transform"?: (input: { sessionID?: string; model?: any }, output: { system: string[] }) => Promise<void>;
+  "chat.params"?: (input: { sessionID?: string; agent?: string; model?: any; provider?: any; message?: any }, output: { options?: Record<string, any>; maxOutputTokens?: number }) => Promise<void>;
+  "tool.definition"?: (input: { toolID?: string }, output: { description?: string; parameters?: any }) => Promise<void>;
+  "tool.execute.before"?: (input: { tool: string; sessionID: string; callID: string }, output: { args?: Record<string, any> }) => Promise<void>;
+  "tool.execute.after"?: (input: { tool: string; sessionID: string; callID: string; args?: Record<string, any> }, output: { title?: string; output?: any; content?: any; metadata?: any }) => Promise<void>;
+  tool?: {
+    offload_plugin_status: {
+      description: string;
+      args: Record<string, unknown>;
+      execute: (args: Record<string, unknown>, ctx: { sessionID: string }) => Promise<string>;
+    };
+  };
+};
 
 export type Options = {
   /** MCP server name the harness is registered under in opencode.jsonc (tool prefix). */
@@ -92,6 +111,7 @@ export const RECON_TOOLS = [
   "offload_ask",
   "offload_status",
   "offload_research",
+  "offload_browse",
   "offload_summarize",
   "offload_classify",
   "offload_extract",
@@ -114,6 +134,7 @@ export const COMPACTION_MAX_OUTPUT_TOKENS = 16384;
 // The first sentence of opencode 1.18.32's title and compaction agent prompts. Those requests
 // carry nothing but that prompt as their system text, so the protocol would be pure cost there.
 export const TITLE_PROMPT_HEAD = "You are a title generator. You output ONLY a thread title.";
+export const TITLE_PROMPT_HEAD_V2 = "You name conversations so the user can find them later in a list of past sessions.";
 export const COMPACTION_PROMPT_HEAD = "You are a context summarization agent.";
 
 /**
@@ -259,7 +280,7 @@ export function offloadAgentDefinition(o: Options) {
     // Read-only by construction; reading OUTSIDE the project directory is this agent's whole
     // purpose (recon over local files anywhere), so the external_directory gate is opened for
     // it alone — the primary agent keeps opencode's default ask.
-    permission: { edit: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" },
+    permission: { edit: "deny", shell: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" },
   };
 }
 
@@ -277,7 +298,7 @@ export function offloadMediaAgentDefinition(o: Options) {
       "If a leg needs the web, writes, or a judgment call, start a line with the exact marker [needs-primary] saying what is needed, and return what you could establish.",
       "You never edit files, never run shell commands, never publish.",
     ].join("\n"),
-    permission: { edit: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" },
+    permission: { edit: "deny", shell: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" },
   };
 }
 
@@ -417,7 +438,7 @@ export function replaceGlobalInstructions(text: string, paths: string[], read: (
 
 export function auxRequestKind(system: string[]): "title" | "compaction" | null {
   const first = typeof system[0] === "string" ? system[0] : "";
-  if (first.startsWith(TITLE_PROMPT_HEAD)) return "title";
+  if (first.startsWith(TITLE_PROMPT_HEAD) || first.startsWith(TITLE_PROMPT_HEAD_V2)) return "title";
   if (first.startsWith(COMPACTION_PROMPT_HEAD)) return "compaction";
   return null;
 }
@@ -633,7 +654,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
 
     "tool.definition": async (input, output) => {
       try {
-        if (input?.toolID === "task" && typeof output?.description === "string" && !output.description.includes("OFFLOAD ROUTE:")) {
+        if (input?.toolID && SUBAGENT_TOOLS.has(input.toolID) && typeof output?.description === "string" && !output.description.includes("OFFLOAD ROUTE:")) {
           output.description += taskDescriptionAddendum(o.offloadAgent, o.mcp, o.primaryTools, o.offloadTools);
         }
       } catch (e) {
@@ -643,7 +664,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
 
     "tool.execute.before": async (input, output) => {
       try {
-        if (input.tool !== "task") return;
+        if (!SUBAGENT_TOOLS.has(input.tool)) return;
         const args = output?.args as Record<string, any> | undefined;
         if (!args || typeof args !== "object") return;
         const current = String(args.subagent_type ?? args.agent ?? "");
@@ -684,7 +705,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
     "tool.execute.after": async (input, output) => {
       try {
         const s = st(input.sessionID);
-        if (input.tool === "task" && s.rerouted.has(input.callID)) {
+        if (SUBAGENT_TOOLS.has(input.tool) && s.rerouted.has(input.callID)) {
           s.rerouted.delete(input.callID); // consumed
           const text = String(output.output ?? "");
           // The stamp claims where the leg ran, so it needs proof: the child session the task
@@ -747,7 +768,7 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
     },
 
     tool: {
-      offload_plugin_status: tool({
+      offload_plugin_status: {
         description: "Report the opencode-local-offload plugin's version, active options, per-session counters (reads, reroutes, delegate calls) and whether the harness MCP prefix is configured. Call this to confirm the plugin is loaded.",
         args: {},
         async execute(_args, ctx) {
@@ -758,14 +779,14 @@ export function createHooks(o: Options, diagnostics: Diagnostics = newDiagnostic
               version: VERSION,
               options: { ...o, dispatchLog: o.dispatchLog },
               session: s ? { reads: s.reads, rerouted: s.rerouted.size, delegateCalls: s.delegateCalls, nudged: [...s.nudged] } : null,
-              hooks: ["experimental.chat.system.transform", "chat.params", "tool.definition", "tool.execute.before", "tool.execute.after", "config", "event"],
+              hooks: ["session.context", "session.title", "session.compaction", "tool.transform", "tool.execute.before", "tool.execute.after", "agent.transform", "command.transform", "event.subscribe"],
               diagnostics: JSON.parse(JSON.stringify(diagnostics)),
             },
             null,
             2,
           );
         },
-      }),
+      },
     },
   };
   return hooks;
@@ -851,7 +872,246 @@ function warn(where: string, e: unknown) {
   }
 }
 
-export const LocalOffloadPlugin: Plugin = async (_input: PluginInput, options?: Record<string, unknown>) => {
+// Convert a { [action]: effect } permission map into v2 Permission.Rule[] entries,
+// preserving existing user rules placed after our namespace block.
+function mergeV2AgentRules(
+  existing: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>,
+  defaults: Array<[string, "allow" | "deny" | "ask"]>,
+  mcp: string,
+): Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }> {
+  const seen = new Set(existing.map((r) => `${r.action}\0${r.resource}`));
+  const add = defaults
+    .filter(([k]) => !seen.has(`${k}\0*`))
+    .map(([action, effect]) => ({ action, resource: "*", effect }));
+  if (add.length === 0) return existing;
+  const ns = `${mcp}_`;
+  const at = existing.findIndex((r) => r.action.startsWith(ns));
+  return at < 0 ? [...existing, ...add] : [...existing.slice(0, at), ...add, ...existing.slice(at)];
+}
+
+function modelRefFromString(spec: string): { id: any; providerID: any } | undefined {
+  const idx = spec.indexOf("/");
+  if (idx <= 0 || idx === spec.length - 1) return undefined;
+  return { providerID: spec.slice(0, idx) as any, id: spec.slice(idx + 1) as any };
+}
+
+function v2SystemToStrings(parts: Array<{ type: string; text: string }>): string[] {
+  return parts.map((p) => (typeof p?.text === "string" ? p.text : ""));
+}
+
+function applyV2SystemStrings(parts: Array<{ type: "text"; text: string }>, next: string[]): void {
+  for (let i = 0; i < Math.min(parts.length, next.length); i++) {
+    parts[i].text = next[i];
+  }
+  for (let i = parts.length; i < next.length; i++) {
+    parts.push({ type: "text", text: next[i] });
+  }
+}
+
+export const LocalOffloadPlugin = Plugin.define({
+  id: "opencode-local-offload",
+  async setup(ctx) {
+    const diagnostics = newDiagnostics();
+    const o = resolveOptions(ctx.options, diagnostics);
+    const h = createHooks(o, diagnostics);
+    const abort = new AbortController();
+
+    // 1) Agents + tool-scope permissions (v2 Agent.Info.permissions array).
+    await ctx.agent.transform((editor) => {
+      try {
+        const offloadDef = offloadAgentDefinition(o);
+        editor.update(o.offloadAgent as any, (ag) => {
+          if (!ag.description) ag.description = offloadDef.description;
+          ag.mode = "subagent";
+          if (!ag.model) {
+            const m = modelRefFromString(o.offloadModel);
+            if (m) ag.model = m;
+          }
+          if (!ag.system) ag.system = offloadDef.prompt;
+          const baseRules: Array<[string, "allow" | "deny" | "ask"]> = [
+            ["edit", "deny"],
+            ["shell", "deny"],
+            ["bash", "deny"],
+            ["webfetch", "deny"],
+            ["external_directory", "allow"],
+          ];
+          const scopeRules: Array<[string, "allow" | "deny" | "ask"]> =
+            o.offloadTools === "recon"
+              ? [[`${o.mcp}_*`, "deny"], ...RECON_TOOLS.map((t): [string, "allow"] => [`${o.mcp}_${t}`, "allow"])]
+              : o.primaryTools === "tier1"
+                ? [[`${o.mcp}_*`, "allow"]]
+                : [];
+          ag.permissions = mergeV2AgentRules(ag.permissions ?? [], [...baseRules, ...scopeRules], o.mcp);
+        });
+
+        if (o.offloadTools === "recon") {
+          const mediaDef = offloadMediaAgentDefinition(o);
+          editor.update(mediaAgentName(o) as any, (ag) => {
+            if (!ag.description) ag.description = mediaDef.description;
+            ag.mode = "subagent";
+            if (!ag.model) {
+              const m = modelRefFromString(o.offloadModel);
+              if (m) ag.model = m;
+            }
+            if (!ag.system) ag.system = mediaDef.prompt;
+            const rules: Array<[string, "allow" | "deny" | "ask"]> = [
+              ["edit", "deny"],
+              ["shell", "deny"],
+              ["bash", "deny"],
+              ["webfetch", "deny"],
+              ["external_directory", "allow"],
+              [`${o.mcp}_*`, "allow"],
+              ...RECON_TOOLS.map((t): [string, "deny"] => [`${o.mcp}_${t}`, "deny"]),
+            ];
+            ag.permissions = mergeV2AgentRules(ag.permissions ?? [], rules, o.mcp);
+          });
+        }
+
+        if (o.primaryTools === "tier1") {
+          const tier1Rules: Array<[string, "allow" | "deny" | "ask"]> = [
+            [`${o.mcp}_*`, "deny"],
+            ...TIER1_TOOLS.map((t): [string, "allow"] => [`${o.mcp}_${t}`, "allow"]),
+          ];
+          const offloadNames = new Set([o.offloadAgent, mediaAgentName(o)]);
+          for (const ag of editor.list()) {
+            if (offloadNames.has(ag.id)) continue;
+            ag.permissions = mergeV2AgentRules(ag.permissions ?? [], tier1Rules, o.mcp);
+          }
+        }
+      } catch (e) {
+        diagnostics.configStepFailed.push(`agent.transform: ${(e as Error)?.message ?? e}`);
+        warn("agent.transform", e);
+      }
+    });
+
+    // 2) Commands (offload-recon, offload-digest, offload-pair).
+    await ctx.command.transform((editor) => {
+      try {
+        for (const [name, def] of Object.entries(offloadCommands(o))) {
+          editor.add({
+            name,
+            description: def.description,
+            async execute(input) {
+              const argText = typeof input.prompt === "string" ? input.prompt : JSON.stringify(input.prompt);
+              const text = def.template.replace(/\$ARGUMENTS/g, argText);
+              await ctx.session.prompt({
+                sessionID: input.sessionID,
+                text,
+                delivery: input.delivery,
+              } as any);
+            },
+          });
+        }
+      } catch (e) {
+        diagnostics.configStepFailed.push(`command.transform: ${(e as Error)?.message ?? e}`);
+        warn("command.transform", e);
+      }
+    });
+
+    // 3) Tool transform: annotate subagent/task + register offload_plugin_status.
+    await ctx.tool.transform((editor) => {
+      try {
+        for (const tid of SUBAGENT_TOOLS) {
+          editor.update(tid, (t) => {
+            if (typeof t.description === "string" && !t.description.includes("OFFLOAD ROUTE:")) {
+              t.description += taskDescriptionAddendum(o.offloadAgent, o.mcp, o.primaryTools, o.offloadTools);
+            }
+          });
+        }
+        const statusTool = h.tool!.offload_plugin_status;
+        editor.add({
+          name: "offload_plugin_status",
+          description: statusTool.description,
+          input: { type: "object", properties: {} } as any,
+          async execute(args, tctx) {
+            const text = await statusTool.execute(args as Record<string, unknown>, { sessionID: tctx.sessionID });
+            return { content: text };
+          },
+        });
+      } catch (e) {
+        diagnostics.configStepFailed.push(`tool.transform: ${(e as Error)?.message ?? e}`);
+        warn("tool.transform", e);
+      }
+    });
+
+    // 4) Session hooks: dispatch protocol + child rules digest + Qwen aux thinking cap.
+    await ctx.session.hook("context", async (input) => {
+      const strs = v2SystemToStrings(input.system);
+      await h["experimental.chat.system.transform"]!({ sessionID: input.sessionID, model: input.model }, { system: strs });
+      applyV2SystemStrings(input.system, strs);
+    });
+
+    await ctx.session.hook("title", async (input) => {
+      const out: { options?: Record<string, any>; maxOutputTokens?: number } = {
+        options: input.options,
+        maxOutputTokens: typeof input.options.maxOutputTokens === "number" ? input.options.maxOutputTokens : undefined,
+      };
+      await h["chat.params"]!({ sessionID: input.sessionID, agent: "title", model: input.model }, out);
+      if (out.options?.chat_template_kwargs) input.options.chat_template_kwargs = out.options.chat_template_kwargs;
+      if (typeof out.maxOutputTokens === "number") input.options.maxOutputTokens = out.maxOutputTokens;
+    });
+
+    await ctx.session.hook("compaction", async (input) => {
+      const out: { options?: Record<string, any>; maxOutputTokens?: number } = {
+        options: input.options,
+        maxOutputTokens: typeof input.options.maxOutputTokens === "number" ? input.options.maxOutputTokens : undefined,
+      };
+      await h["chat.params"]!({ sessionID: input.sessionID, agent: "compaction", model: input.model }, out);
+      if (out.options?.chat_template_kwargs) input.options.chat_template_kwargs = out.options.chat_template_kwargs;
+      if (typeof out.maxOutputTokens === "number") input.options.maxOutputTokens = out.maxOutputTokens;
+    });
+
+    // 5) Tool hooks: reroute read-only subagent/task legs, digest delegate results, H14 nudges.
+    await ctx.tool.hook("execute.before", async (event) => {
+      if (event.input && typeof event.input === "object") {
+        await h["tool.execute.before"]!({ tool: event.tool, sessionID: event.sessionID, callID: event.id }, { args: event.input as Record<string, any> });
+      }
+    });
+
+    await ctx.tool.hook("execute.after", async (event) => {
+      if (event.status !== "completed") return;
+      const res = event.result as any;
+      const isArrayContent = Array.isArray(res?.content);
+      const shimOut: { title?: string; output?: any; content?: any; metadata?: any } = isArrayContent
+        ? { content: res.content, metadata: res.metadata }
+        : { output: typeof res?.content === "string" ? res.content : "", metadata: res?.metadata };
+      await h["tool.execute.after"]!(
+        { tool: event.tool, sessionID: event.sessionID, callID: event.id, args: (event.input ?? {}) as Record<string, any> },
+        shimOut,
+      );
+      if (!isArrayContent && typeof shimOut.output === "string") {
+        event.result = { ...res, content: shimOut.output };
+      }
+    });
+
+    // 6) Event subscription: session heartbeats + child-session -> agent map.
+    void (async () => {
+      try {
+        for await (const ev of ctx.event.subscribe({ signal: abort.signal } as any)) {
+          if (abort.signal.aborted) break;
+          const e = ev as any;
+          if (e?.type === "session.created") {
+            const d = e.data ?? e.properties ?? {};
+            await h.event!({ event: { type: "session.created", properties: d.info ? d : { info: d.session ?? d } } });
+          } else if (e?.type === "session.deleted") {
+            const d = e.data ?? e.properties ?? {};
+            await h.event!({ event: { type: "session.deleted", properties: d.info ? d : { info: d.session ?? d, sessionID: d.sessionID ?? d.id } } });
+          }
+        }
+      } catch (e) {
+        if (!abort.signal.aborted) warn("event.subscribe", e);
+      }
+    })();
+
+    return async () => {
+      abort.abort();
+      await h.dispose?.();
+    };
+  },
+});
+
+// Pure factory export kept for callers/tests expecting the legacy async factory shape.
+export const createLocalOffloadHooks = async (options?: Record<string, unknown>) => {
   const diagnostics = newDiagnostics();
   const o = resolveOptions(options, diagnostics);
   return createHooks(o, diagnostics);

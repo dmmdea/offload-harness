@@ -126,6 +126,20 @@ type BuildConfig struct {
 	// no human watches that run's browser.
 	BrowseAgentDoor bool
 
+	// SkillsDir / PreloadSkills expose operator-curated SKILL.md files on demand
+	// (list_skills / read_skill) and optional preloaded procedures.
+	SkillsDir     string
+	PreloadSkills []string
+
+	// NotesDir / ProjectKey expose local cross-run project notes outside the
+	// worktree (read_project_notes / save_project_note). No external server.
+	NotesDir   string
+	ProjectKey string
+
+	// Depth / FleetDelegate expose delegate_fleet ONLY on origin runs (Depth==0).
+	Depth         int
+	FleetDelegate FleetDelegateFunc
+
 	Memory Memory // optional mem0 layer; nil => no memory
 }
 
@@ -448,6 +462,30 @@ func Build(cfg BuildConfig) (*BuildResult, error) {
 		}
 	}
 
+	hasSkills := false
+	if strings.TrimSpace(cfg.SkillsDir) != "" {
+		if stools, serr := SkillTools(cfg.SkillsDir); serr == nil {
+			tools = append(tools, stools...)
+			hasSkills = true
+		} else {
+			res.Notes = append(res.Notes, "agent_skills_dir ignored: "+serr.Error())
+		}
+	}
+	hasNotes := false
+	if strings.TrimSpace(cfg.NotesDir) != "" && strings.TrimSpace(cfg.ProjectKey) != "" {
+		if ntools, nerr := NotesTools(cfg.NotesDir, cfg.ProjectKey); nerr == nil {
+			tools = append(tools, ntools...)
+			hasNotes = true
+		} else {
+			res.Notes = append(res.Notes, "agent_notes_dir ignored: "+nerr.Error())
+		}
+	}
+	hasFleet := false
+	if cfg.Depth == 0 && cfg.FleetDelegate != nil {
+		tools = append(tools, FleetTools(readScope, cfg.FleetDelegate)...)
+		hasFleet = true
+	}
+
 	client := NewLLMClient(cfg.PlannerBase, cfg.Model, "", timeout).WithStreamTokenIDs(cfg.StreamTokenIDs) // local planner, keyless
 	// The system prompt advertises only what was actually granted — ShellGranted,
 	// not the raw flag, so a cage-refused shell is never advertised to the model. A
@@ -460,6 +498,9 @@ func Build(cfg BuildConfig) (*BuildResult, error) {
 		RunGranted:     res.RunGranted,
 		AllowSearch:    cfg.AllowSearch,
 		AllowGitHub:    cfg.AllowGitHub,
+		HasSkills:      hasSkills,
+		HasNotes:       hasNotes,
+		HasFleet:       hasFleet,
 	})
 	if res.BrowseGranted {
 		sys += "\n- browse: drive the operator's own browser toward a goal (start url + goal with every value to type). " +
@@ -468,7 +509,11 @@ func Build(cfg BuildConfig) (*BuildResult, error) {
 	if cfg.SystemPromptOverride != "" {
 		sys = cfg.SystemPromptOverride
 	}
-	loop := NewLoop(client, tools, maxSteps).WithSystem(sys).WithMaxTokens(maxTokens).WithParkHighRisk(cfg.Unattended)
+	loop := NewLoop(client, tools, maxSteps).WithSystem(sys).WithMaxTokens(maxTokens).WithParkHighRisk(cfg.Unattended).
+		WithReadRootAgentMD(absRoot)
+	if hasSkills && len(cfg.PreloadSkills) > 0 {
+		loop = loop.WithPreloadedSkills(cfg.SkillsDir, cfg.PreloadSkills)
+	}
 	if askQueue != nil {
 		// Parked high-risk calls land in the SAME reviewable queue as deferred
 		// asks — they are the highest-signal deferred asks the system produces.

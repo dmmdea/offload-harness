@@ -29,7 +29,7 @@ const logRows = (p: string) => {
 // The harness MCP server's tools/list, measured 2026-09-22 (34 tools, harness 0.133.0).
 const MEASURED_HARNESS_TOOLS = [
   "agent_delegate", "agent_rig", "agent_run", "offload_animate_character", "offload_ask", "offload_assess_image",
-  "offload_classify", "offload_classify_image", "offload_edit_image", "offload_edit_image_generative", "offload_extract",
+  "offload_browse", "offload_classify", "offload_classify_image", "offload_edit_image", "offload_edit_image_generative", "offload_extract",
   "offload_extract_image", "offload_generate_audio", "offload_generate_image", "offload_generate_svg",
   "offload_generate_video", "offload_image_embed", "offload_inpaint_image", "offload_media", "offload_nim",
   "offload_object_detect", "offload_ocr", "offload_research", "offload_review_diff", "offload_run_graph",
@@ -37,7 +37,7 @@ const MEASURED_HARNESS_TOOLS = [
   "offload_upscale_image", "offload_video_describe", "offload_video_watch", "offload_vqa",
 ].map((t) => `harness_${t}`);
 const RECON_EXPECTED = [
-  "agent_delegate", "agent_run", "offload_ask", "offload_status", "offload_research", "offload_summarize",
+  "agent_delegate", "agent_run", "offload_ask", "offload_status", "offload_research", "offload_browse", "offload_summarize",
   "offload_classify", "offload_extract", "offload_triage", "offload_ocr", "offload_vqa", "offload_extract_image",
 ].map((t) => `harness_${t}`);
 const TIER1_EXPECTED = ["offload_summarize", "offload_classify", "offload_extract", "offload_triage"].map((t) => `harness_${t}`);
@@ -243,7 +243,7 @@ describe("O1: offloadTools recon | all, and the offload-media subagent", () => {
     const m = cfg.agent["offload-media"];
     expect(m.mode).toBe("subagent");
     expect(m.model).toBe("prov/seat");
-    expect(m.permission).toMatchObject({ edit: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" });
+    expect(m.permission).toMatchObject({ edit: "deny", shell: "deny", bash: "deny", webfetch: "deny", external_directory: "allow" });
   });
 
   it("all: offload keeps the whole harness and no offload-media agent is provided", async () => {
