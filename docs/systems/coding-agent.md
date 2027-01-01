@@ -20,6 +20,21 @@ weak enough to get stuck.
 The agent loop, its tools, the policy broker, budgets and circuit breakers, profiles, two-tier
 architect/editor mode, transcript compaction, worktree memory, and the OpenAI-compatible server.
 
+Opt-in capabilities added for parity with standalone coding agents (each gated on box config and
+strictly narrow-only — never advertised unless enabled):
+
+- **Curated on-demand skills** (`agent_skills_dir` + contract `skills: [...]`): `os.Root`-confined
+  `list_skills` and `read_skill` tools plus bounded preload of explicitly requested skills.
+- **Cross-run project notes** (`agent_notes_dir`): `os.Root`-confined `read_project_notes` and
+  `save_project_note` scoped to a deterministic per-workspace file outside the worktree (16 KiB cap),
+  alongside read-root `AGENT.md` / `AGENTS.md` loading on read-only runs.
+- **In-loop fleet fan-out** (`delegate_fleet`): on `depth == 0` runs with `agent_delegation_enabled`,
+  dispatches 1–4 non-recursive (`depth: 1`, `route: "remote"`, sheddable) read-only sub-legs to idle
+  remote fleet nodes, returning a deferred JSON payload when no remote node is free.
+- **Opt-in run/web/egress doors**: contract `allow_run`, `allow_web`, and `egress_hosts` gated on
+  box config `agent_allow_run` and `agent_allow_web`; `offload_vqa` and `offload_ocr` are also
+  included in the `edit` and `build` profiles (when wired on the box).
+
 ## Non-scope
 
 - The cascade the agent's `offload_*` tools call → [offload-pipeline.md](offload-pipeline.md)

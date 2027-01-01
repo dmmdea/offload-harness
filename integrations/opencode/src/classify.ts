@@ -40,3 +40,6 @@ export function classifyLeg(description: string | undefined, prompt: string | un
 
 // Built-in opencode tools whose calls count as "reading" for the H14-style meter.
 export const READ_TOOLS = new Set(["read", "glob", "grep", "list", "ls", "webfetch"]);
+
+// Both v2 ("subagent") and v1 ("task") launcher tool names.
+export const SUBAGENT_TOOLS = new Set(["subagent", "task"]);

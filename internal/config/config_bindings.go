@@ -503,6 +503,7 @@ func pathFields(c *Config) []*string {
 		&c.ConfHeadPath, &c.RouterLabelsPath, &c.ConfHeadLabelsPath,
 		&c.ConfHeadThresholdsPath, &c.ExemplarsDir,
 		&c.ShadowQueuePath, &c.AgentTrajectoryQueuePath, &c.AgentTrajectoryLabelsPath,
+		&c.AgentSkillsDir, &c.AgentNotesDir,
 		&c.KNNIndexPath, &c.EmbedMemoPath,
 		&c.ServingConfigPath,
 	}

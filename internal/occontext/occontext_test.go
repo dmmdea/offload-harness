@@ -521,3 +521,53 @@ func TestParseCutoff(t *testing.T) {
 		t.Error("an unparseable cutoff must be an error")
 	}
 }
+
+func TestLoadV2Schema(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "opencode-v2.db")
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stmts := []string{
+		`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, time_created INTEGER)`,
+		`CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)`,
+		`CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal))`,
+		`INSERT INTO session_v2 VALUES ('ses_p', NULL, 'V2 Root', 1700000000000)`,
+		`INSERT INTO session_v2 VALUES ('ses_c', 'ses_p', 'V2 Child', 1700000060000)`,
+		`INSERT INTO session_message VALUES ('msg_u1', 'ses_p', 'user', 1, 1700000000000, '{"text":"hello v2"}')`,
+		`INSERT INTO session_message VALUES ('msg_a1', 'ses_p', 'assistant', 2, 1700000001000, '{"agent":"build","model":{"id":"qwen4","providerID":"llamacpp"},"tokens":{"input":1000,"output":50,"reasoning":20,"cache":{"read":800,"write":0}},"content":[],"time":{"created":1700000001000,"firstToken":1700000002000,"completed":1700000005000}}')`,
+		`INSERT INTO session_part VALUES ('msg_a1', 'ses_p', 0, 'tool', 'call_1', 1700000002000, '{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","content":[{"type":"text","text":"ok-out"}]}}')`,
+		`INSERT INTO session_message VALUES ('msg_cmp', 'ses_p', 'compaction', 3, 1700000010000, '{"status":"completed","reason":"auto","summary":"trimmed","tokens":{"input":500,"output":100,"reasoning":0,"cache":{"read":0,"write":0}}}')`,
+		`INSERT INTO session_message VALUES ('msg_idle', 'ses_p', 'idle', 4, 1700000015000, '{"outcome":"succeeded"}')`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec %q: %v", s, err)
+		}
+	}
+	store, err := Load(db)
+	if err != nil {
+		t.Fatalf("Load(v2): %v", err)
+	}
+	if len(store.Sessions) != 2 || store.Sessions[1].ParentID != "ses_p" {
+		t.Fatalf("unexpected sessions: %+v", store.Sessions)
+	}
+	msgs := store.Messages["ses_p"]
+	if len(msgs) != 3 { // user, assistant, compaction (idle skipped)
+		t.Fatalf("got %d messages, want 3: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != "user" || msgs[0].Parts[0].Text != "hello v2" {
+		t.Fatalf("unexpected user msg: %+v", msgs[0])
+	}
+	a := msgs[1]
+	if a.Agent != "build" || a.Model != "qwen4" || a.Tokens.Input != 1000 || a.Tokens.CacheRead != 800 || a.Tokens.Total != 1870 {
+		t.Fatalf("unexpected assistant msg: %+v", a)
+	}
+	if len(a.Parts) != 1 || a.Parts[0].Tool != "shell" || a.Parts[0].ToolOut != "ok-out" {
+		t.Fatalf("unexpected assistant parts: %+v", a.Parts)
+	}
+	if !msgs[2].Summary || msgs[2].Agent != "compaction" || !msgs[2].Parts[0].Auto {
+		t.Fatalf("unexpected compaction msg: %+v", msgs[2])
+	}
+}

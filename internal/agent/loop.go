@@ -335,8 +335,11 @@ type Loop struct {
 	system       string
 	systemSuffix string
 	mem          Memory
-	worktree     string // RW worktree root for durable working memory (AGENT.md + .agent/plan.md); "" disables it
-	exemplars    []Msg  // trusted few-shot messages injected after system, before recall/objective (Task C6)
+	worktree        string // RW worktree root for durable working memory (AGENT.md + .agent/plan.md); "" disables it
+	readRootAgentMD string // read-only fallback root to load AGENT.md/AGENTS.md even when worktree is empty
+	skillsDir       string // curated skills directory for preloaded contract skills
+	preloadSkills   []string
+	exemplars       []Msg // trusted few-shot messages injected after system, before recall/objective (Task C6)
 	// tok is the REAL-tokenizer seam for the token-exact middle cut (TO-4,
 	// cutmiddle.go). Non-nil replaces the estimate-driven whole-turn-drop rung;
 	// wrapped sticky by WithTokenizer so a classified /tokenize failure
@@ -589,6 +592,21 @@ func (l *Loop) WithWorktree(root string) *Loop {
 			l.specs = append(l.specs, t.ToolSpec)
 		}
 	}
+	return l
+}
+
+// WithReadRootAgentMD lets read-only runs (no RW worktree) still load
+// <root>/AGENT.md or <root>/AGENTS.md as fenced untrusted workspace context.
+func (l *Loop) WithReadRootAgentMD(root string) *Loop {
+	l.readRootAgentMD = root
+	return l
+}
+
+// WithPreloadedSkills injects explicitly requested curated skill bodies from
+// skillsDir before the objective (capped at skillPreloadMaxBytes).
+func (l *Loop) WithPreloadedSkills(skillsDir string, names []string) *Loop {
+	l.skillsDir = skillsDir
+	l.preloadSkills = append([]string(nil), names...)
 	return l
 }
 
@@ -1136,7 +1154,14 @@ func (l *Loop) run(ctx context.Context, objective string, bs *budgetState) (Resu
 	// UNTRUSTED DATA exactly like recall (same threat model — a file on disk any
 	// process could have written), so it goes into a USER message, never system.
 	// Absent/empty/no-worktree => nothing added.
-	if m, ok := loadAgentMD(l.worktree); ok {
+	agentRoot := l.worktree
+	if agentRoot == "" {
+		agentRoot = l.readRootAgentMD
+	}
+	if m, ok := loadAgentMD(agentRoot); ok {
+		msgs = append(msgs, m)
+	}
+	if m, ok := LoadPreloadedSkills(l.skillsDir, l.preloadSkills); ok {
 		msgs = append(msgs, m)
 	}
 	msgs = append(msgs, Msg{Role: "user", Content: objective})

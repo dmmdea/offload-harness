@@ -64,6 +64,10 @@ func (s *Server) handleAgentDelegate(ctx context.Context, req *mcp.CallToolReque
 			Layer        string                  `json:"layer"`
 			AllowBrowse  bool                    `json:"allow_browse"`
 			BrowseHosts  []string                `json:"browse_hosts"`
+			Skills       []string                `json:"skills"`
+			AllowRun     bool                    `json:"allow_run"`
+			AllowWeb     bool                    `json:"allow_web"`
+			EgressHosts  []string                `json:"egress_hosts"`
 		} `json:"subtasks"`
 		Route     string   `json:"route"`
 		PinReason string   `json:"pin_reason"`
@@ -147,6 +151,10 @@ func (s *Server) handleAgentDelegate(ctx context.Context, req *mcp.CallToolReque
 				Layer:        st.Layer,
 				AllowBrowse:  st.AllowBrowse,
 				BrowseHosts:  st.BrowseHosts,
+				Skills:       st.Skills,
+				AllowRun:     st.AllowRun,
+				AllowWeb:     st.AllowWeb,
+				EgressHosts:  st.EgressHosts,
 				Door:         "agent_delegate",
 			},
 			ContextPaths: st.ContextPaths,
