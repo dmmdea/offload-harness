@@ -1,4 +1,4 @@
-# setup/detect.tests.ps1 — unit-style assertions for detect.ps1's classifier.
+﻿# setup/detect.tests.ps1 — unit-style assertions for detect.ps1's classifier.
 # Runs the pure classification helpers (Get-GpuArch / Get-RamTier / Get-Profile)
 # against synthetic tuples and asserts the expected profile ids. This is a thin
 # wrapper: it invokes detect.ps1 -SelfTest, which owns the assertion table so the
@@ -22,18 +22,32 @@ function Assert {
 }
 
 Write-Host '== accelerators in the emitted verdict =='
-$json = (& $psHost -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'detect.ps1') |
-  Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1) | ConvertFrom-Json
-Assert ($null -ne $json -and $null -ne $json.PSObject.Properties['accelerators']) 'verdict carries an accelerators array (may be empty)'
-
-$env:OFFLOAD_ACCELERATORS = 'hailo-8l'
-try {
-  $json2 = (& $psHost -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'detect.ps1') |
-    Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1) | ConvertFrom-Json
-} finally {
-  Remove-Item Env:OFFLOAD_ACCELERATORS -ErrorAction SilentlyContinue
+# When OFFLOAD_HOME is unset, detect.ps1 checks the profile drive (C:) for >=25GB free,
+# which can fail on hosted CI runners whose OS volume sits below that threshold even when
+# a larger data volume exists. Point OFFLOAD_HOME at the roomiest filesystem drive for
+# this accelerators wiring check without relaxing detect.ps1's disk floor.
+$prevOffloadHome = $env:OFFLOAD_HOME
+if (-not $prevOffloadHome) {
+  $bestDrive = Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
+  if ($bestDrive) { $env:OFFLOAD_HOME = "$($bestDrive.Name):\offload-detect-test" }
 }
-Assert ($null -ne $json2 -and (@($json2.accelerators) -contains 'hailo-8l')) 'OFFLOAD_ACCELERATORS override lands in the verdict'
+try {
+  $json = (& $psHost -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'detect.ps1') |
+    Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1) | ConvertFrom-Json
+  Assert ($null -ne $json -and $null -ne $json.PSObject.Properties['accelerators']) 'verdict carries an accelerators array (may be empty)'
+
+  $env:OFFLOAD_ACCELERATORS = 'hailo-8l'
+  try {
+    $json2 = (& $psHost -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'detect.ps1') |
+      Where-Object { $_ -match '^\s*\{.*\}\s*$' } | Select-Object -Last 1) | ConvertFrom-Json
+  } finally {
+    Remove-Item Env:OFFLOAD_ACCELERATORS -ErrorAction SilentlyContinue
+  }
+  Assert ($null -ne $json2 -and (@($json2.accelerators) -contains 'hailo-8l')) 'OFFLOAD_ACCELERATORS override lands in the verdict'
+} finally {
+  if ($null -eq $prevOffloadHome) { Remove-Item Env:OFFLOAD_HOME -ErrorAction SilentlyContinue }
+  else { $env:OFFLOAD_HOME = $prevOffloadHome }
+}
 
 if ($fail -eq 0) { exit 0 }
 Write-Host "FAILURES: $fail"
