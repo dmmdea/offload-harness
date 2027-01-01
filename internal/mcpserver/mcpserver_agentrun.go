@@ -393,7 +393,7 @@ func (s *Server) handleAgentRun(ctx context.Context, req *mcp.CallToolRequest) (
 		NotesDir:        cfg.AgentNotesDir,
 		ProjectKey:      agent.ProjectKey(absRoot),
 		Depth:           0,
-		FleetDelegate:   pipeline.NewLoopFleetDelegate(cfg, 0, timeout),
+		FleetDelegate:   pipeline.NewLoopFleetDelegate(cfg, 0, timeout, s.rescueFunc()),
 		AuditPath:       audit.Path,
 		AuditAdvisory:   audit.Advisory,
 		ReadFloor:       cfg.AgentReadFloor,

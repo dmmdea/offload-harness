@@ -15,7 +15,7 @@ import (
 // box has at least one configured remote fleet node. Sub-tasks are always sent
 // with route "remote", Depth 1 (non-recursive), Priority -1 (sheddable: take
 // idle fleet capacity only), and never touch this box's local seat.
-func NewLoopFleetDelegate(cfg config.Config, depth int, wall time.Duration) agent.FleetDelegateFunc {
+func NewLoopFleetDelegate(cfg config.Config, depth int, wall time.Duration, rescue delegate.RescueFunc) agent.FleetDelegateFunc {
 	if depth != 0 || len(cfg.DelegateRemotes) == 0 {
 		return nil
 	}
@@ -42,6 +42,7 @@ func NewLoopFleetDelegate(cfg config.Config, depth int, wall time.Duration) agen
 		results, sum, err := delegate.RunWith(ctx, cfg, nil, contracts, "remote", nil, &delegate.RunOptions{
 			Priority:       -1, // sheddable: use idle remote capacity only
 			PinNeedsReason: false,
+			Rescue:         rescue,
 			RosterOnly:     true,
 		})
 		if err != nil {

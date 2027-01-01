@@ -924,7 +924,7 @@ func (p *Pipeline) runAgentTask(ctx context.Context, req core.Request, meta core
 		NotesDir:        p.cfg.AgentNotesDir,
 		ProjectKey:      agent.ProjectKey(contextDir),
 		Depth:           contract.Depth,
-		FleetDelegate:   NewLoopFleetDelegate(p.cfg, contract.Depth, wall),
+		FleetDelegate:   NewLoopFleetDelegate(p.cfg, contract.Depth, wall, p.RescueRepack),
 		AuditPath:       browseAudit,
 		AuditAdvisory:   audit.Advisory,
 		ReadFloor:       p.cfg.AgentReadFloor,
